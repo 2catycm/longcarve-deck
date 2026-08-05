@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+
+# 构建产物与本地状态
+export/
+*.flat.html
+edits.json
+
+# Agent 状态
+.omc/
+.claude/
+
+# OS
+.DS_Store

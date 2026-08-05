@@ -1,0 +1,204 @@
+/* ============================================================
+   RePro Deck — Tsinghua University (清华 / THU) Theme · "Modern 紫荆"
+   A refined LIGHT theme with depth: purple gradient-mesh background,
+   gradient-clipped headings, glassmorphism panels, glow accents.
+   Projector-first (dark text on light), Tsinghua-purple identity.
+   Toggle: document.documentElement.dataset.theme = 'thu'
+   All rules scoped under [data-theme="thu"].
+
+   Signature 清华紫 (Tsinghua purple) = Pantone 259 C = #660874
+   Source: atomiechen/THU-PPT-Theme; official Tsinghua VI purple.
+   ============================================================ */
+
+/* ---------- palette ---------- */
+:root[data-theme="thu"] {
+  --bg:        #fbf9fe;   /* soft lavender-white base */
+  --bg-2:      #ffffff;   /* glass panel base (used with alpha) */
+  --bg-3:      #f1e9f6;   /* raised purple-tint block */
+  --ink:       #1c1330;   /* near-black violet-ink */
+  --ink-dim:   #5a4a6b;   /* muted purple-grey */
+  --ink-faint: #8f82a0;   /* faint / captions */
+  --line:      #e6dcef;   /* soft purple border */
+  --accent:    #660874;   /* 清华紫 — primary */
+  --accent-2:  #a21caf;   /* plum/fuchsia — secondary */
+  --accent-3:  #0d9488;   /* teal — positive */
+  --danger:    #dc2626;   /* red — negative */
+  /* signature gradient reused everywhere */
+  --thu-grad:  linear-gradient(100deg, #4a0d5c 0%, #660874 32%, #a21caf 68%, #c026d3 100%);
+  --thu-glow:  rgba(102,8,116,.28);
+}
+
+/* ---------- base surface: layered purple gradient mesh + dot grid ---------- */
+[data-theme="thu"] html,
+[data-theme="thu"] body { background: var(--bg); color: var(--ink); }
+
+[data-theme="thu"] .slide {
+  background:
+    radial-gradient(1100px 620px at 82% -14%, rgba(162,28,175,.14), transparent 58%),
+    radial-gradient(900px 560px at 4% 8%,   rgba(102,8,116,.12),  transparent 55%),
+    radial-gradient(1000px 700px at 60% 120%, rgba(192,38,211,.10), transparent 60%),
+    /* faint dot-grid texture for depth */
+    radial-gradient(rgba(102,8,116,.05) 1px, transparent 1px),
+    var(--bg);
+  background-size: auto, auto, auto, 22px 22px, auto;
+}
+/* thin gradient hairline across the very top of every slide */
+[data-theme="thu"] .slide::before {
+  content: "";
+  position: absolute; top: 0; left: 0; right: 0; height: 4px;
+  background: var(--thu-grad);
+  opacity: .9;
+}
+
+/* ---------- headings: gradient-clipped + glowing animated underline ---------- */
+[data-theme="thu"] .slide h2 {
+  color: transparent;
+  background: linear-gradient(92deg, #4a0d5c, #660874 40%, #a21caf 85%);
+  -webkit-background-clip: text; background-clip: text;
+  border-bottom: 1px solid var(--line);
+}
+[data-theme="thu"] .slide h2::after {
+  height: 4px; width: 120px;
+  background: var(--thu-grad);
+  background-size: 200% 100%;
+  border-radius: 3px;
+  box-shadow: 0 0 14px 1px var(--thu-glow);
+  animation: thu-shimmer 5.5s ease-in-out infinite;
+}
+@keyframes thu-shimmer { 0%,100%{ background-position:0% 0 } 50%{ background-position:100% 0 } }
+[data-theme="thu"] .slide h3 { color: var(--accent-2); }
+
+/* ---------- text & inline ---------- */
+[data-theme="thu"] .slide strong { color: var(--accent); }
+[data-theme="thu"] .slide em     { color: var(--accent-2); font-style: italic; }
+[data-theme="thu"] .slide li::marker { color: var(--accent-2); }
+[data-theme="thu"] .slide code,
+[data-theme="thu"] .m {
+  background: rgba(102,8,116,.07);
+  border: 1px solid var(--line);
+  color: var(--accent);
+}
+
+/* ---------- citation ---------- */
+[data-theme="thu"] .cite { color: var(--accent-2); opacity: .95; }
+
+/* ---------- glass helper look for panels ---------- */
+[data-theme="thu"] .q,
+[data-theme="thu"] .eq,
+[data-theme="thu"] .kpi {
+  background: rgba(255,255,255,.62);
+  -webkit-backdrop-filter: blur(9px); backdrop-filter: blur(9px);
+  border: 1px solid rgba(102,8,116,.14);
+  box-shadow: 0 10px 30px -12px var(--thu-glow), inset 0 1px 0 rgba(255,255,255,.7);
+}
+
+/* ---------- research-question callout ---------- */
+[data-theme="thu"] .q {
+  border-left: 4px solid transparent;
+  border-image: var(--thu-grad) 1;
+  color: var(--ink);
+}
+[data-theme="thu"] .q::before { color: var(--accent-2); }
+
+/* ---------- equation block ---------- */
+[data-theme="thu"] .eq { color: var(--ink); }
+
+/* ---------- KPI: gradient number + glow ---------- */
+[data-theme="thu"] .kpi-num {
+  background: var(--thu-grad);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 3px 10px var(--thu-glow));
+}
+
+/* ---------- badge ---------- */
+[data-theme="thu"] .badge {
+  background: linear-gradient(120deg, rgba(102,8,116,.12), rgba(162,28,175,.10));
+  color: var(--accent);
+  border: 1px solid rgba(102,8,116,.28);
+}
+
+/* ---------- takeaway: gradient wash + accent bar ---------- */
+[data-theme="thu"] .takeaway {
+  background: linear-gradient(90deg, rgba(102,8,116,.14), rgba(192,38,211,.05) 70%, transparent);
+  border-left: 5px solid transparent;
+  border-image: var(--thu-grad) 1;
+  color: var(--accent);
+  box-shadow: 0 8px 24px -14px var(--thu-glow);
+}
+
+/* ---------- note ---------- */
+[data-theme="thu"] .note { color: var(--ink-dim); }
+
+/* ---------- figures ---------- */
+[data-theme="thu"] figure img,
+[data-theme="thu"] .slide img {
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 18px 44px -18px var(--thu-glow);
+}
+[data-theme="thu"] figcaption { color: var(--ink-faint); }
+
+/* ---------- tables: gradient header, glass body, glow hover ---------- */
+[data-theme="thu"] table {
+  background: rgba(255,255,255,.7);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 34px -18px var(--thu-glow);
+}
+[data-theme="thu"] th,
+[data-theme="thu"] td { border-bottom: 1px solid var(--line); }
+[data-theme="thu"] thead th {
+  background: var(--thu-grad);
+  color: #fff;
+  letter-spacing: .01em;
+}
+[data-theme="thu"] tbody tr:nth-child(even) { background: rgba(102,8,116,.035); }
+[data-theme="thu"] tbody tr:hover           { background: rgba(162,28,175,.10); }
+[data-theme="thu"] td strong                { color: var(--accent-3); }
+
+/* ---------- title slide: glowing gradient headline ---------- */
+[data-theme="thu"] .slide.title { text-align: center; }
+[data-theme="thu"] .slide.title h1 {
+  color: transparent;
+  background: var(--thu-grad);
+  -webkit-background-clip: text; background-clip: text;
+  filter: drop-shadow(0 6px 22px var(--thu-glow));
+}
+[data-theme="thu"] .slide.title h1 .accent {
+  background: linear-gradient(90deg, #c026d3, #a21caf);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+[data-theme="thu"] .slide.title .subtitle { color: var(--ink-dim); }
+[data-theme="thu"] .slide.title .kicker    {
+  color: var(--accent-2);
+  letter-spacing: .22em;
+}
+/* soft glowing orb behind the title for atmosphere */
+[data-theme="thu"] .slide.title::after {
+  content: "";
+  position: absolute; z-index: -1;
+  width: 60vw; height: 60vw; max-width: 760px; max-height: 760px;
+  left: 50%; top: 44%; transform: translate(-50%,-50%);
+  background: radial-gradient(circle, rgba(162,28,175,.20), rgba(102,8,116,.08) 45%, transparent 68%);
+  filter: blur(6px);
+  pointer-events: none;
+}
+
+/* ---------- chrome: progress bar + counter ---------- */
+[data-theme="thu"] #deck-progress {
+  background: var(--thu-grad);
+  box-shadow: 0 0 12px 1px var(--thu-glow);
+}
+[data-theme="thu"] #deck-counter {
+  color: var(--ink-dim);
+  background: rgba(255,255,255,.7);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px -10px var(--thu-glow);
+}
+[data-theme="thu"] #deck-counter b { color: var(--accent); }
+
+/* respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="thu"] .slide h2::after { animation: none; }
+}

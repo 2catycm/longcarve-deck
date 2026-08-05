@@ -1,0 +1,479 @@
+/* ============================================================
+   RePro Deck — Dark-Tech Academic Theme
+   Projector-first: big type, high contrast, one message/slide.
+   ============================================================ */
+
+:root {
+  /* palette */
+  --bg:        #0c1017;   /* near-black slate */
+  --bg-2:      #121826;   /* panel */
+  --bg-3:      #1a2233;   /* raised */
+  --ink:       #e8edf5;   /* primary text */
+  --ink-dim:   #9aa7bd;   /* muted */
+  --ink-faint: #64748b;   /* faint / captions */
+  --line:      #263145;   /* borders */
+  --accent:    #f0b429;   /* amber — primary accent */
+  --accent-2:  #38bdf8;   /* cyan — secondary */
+  --accent-3:  #34d399;   /* green — positive */
+  --danger:    #f87171;   /* red — negative/contradict */
+
+  /* type */
+  --font-sans: "Iowan Old Style", "Charter", "Palatino", ui-sans-serif,
+               "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-body: ui-sans-serif, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+               system-ui, -apple-system, sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua",
+                Georgia, "Songti SC", serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", Menlo,
+               Consolas, monospace;
+
+  --fs-base: 26px;
+  --radius: 14px;
+  --pad: 5.5vh 6vw;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: var(--fs-base);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+/* ---------- slide container ---------- */
+.slide {
+  position: fixed;
+  inset: 0;
+  display: flex;                 /* always laid out so slides can cross-fade */
+  flex-direction: column;
+  justify-content: center;
+  padding: var(--pad);
+  background:
+    radial-gradient(1200px 700px at 78% -10%, rgba(56,189,248,.10), transparent 60%),
+    radial-gradient(1000px 600px at 8% 115%, rgba(240,180,41,.08), transparent 60%),
+    var(--bg);
+  overflow: hidden;
+  /* hidden resting state; the active slide cross-fades in over the outgoing one */
+  opacity: 0;
+  transform: translateY(14px) scale(.995);
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity .34s ease, transform .34s cubic-bezier(.2,.7,.2,1);
+}
+.slide.active {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  z-index: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .slide { transition: opacity .12s linear; transform: none; }
+}
+
+/* ---------- headings ---------- */
+.slide h2 {
+  font-family: var(--font-serif);
+  font-size: 40px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -.01em;
+  color: #fff;
+  margin-bottom: .7em;
+  padding-bottom: .35em;
+  position: relative;
+}
+.slide h2::after {
+  content: "";
+  position: absolute;
+  left: 0; bottom: 0;
+  width: 84px; height: 4px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+}
+.slide h3 {
+  font-family: var(--font-serif);
+  font-size: 28px;
+  color: var(--accent-2);
+  margin-bottom: .4em;
+}
+
+/* ---------- lists & text ---------- */
+.slide ul, .slide ol { padding-left: 1.3em; margin: .3em 0; }
+.slide li { margin: .5em 0; }
+.slide li::marker { color: var(--accent); }
+.slide p { margin: .5em 0; }
+.slide strong { color: #fff; }
+.slide em { color: var(--accent); font-style: italic; }
+.slide code {
+  font-family: var(--font-mono);
+  font-size: .85em;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: .08em .4em;
+  color: var(--accent-2);
+}
+
+/* ---------- 2-column layout ---------- */
+.cols {
+  display: flex;
+  gap: 3vw;
+  align-items: flex-start;   /* top-align: unequal columns must not center-overflow */
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.col { flex: 1 1 0; min-width: 0; }
+.cols .col > *:first-child { margin-top: 0; }
+
+/* two = simple side-by-side small blocks */
+.two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1.4em;
+}
+
+/* ---------- citation ---------- */
+.cite {
+  font-family: var(--font-mono);
+  font-size: .62em;
+  color: var(--accent);
+  opacity: .9;
+  white-space: nowrap;
+  vertical-align: .08em;
+}
+
+/* ---------- takeaway bar ---------- */
+.takeaway {
+  margin-top: auto;
+  margin-bottom: 0;
+  padding: .7em 1.1em;
+  background: linear-gradient(90deg, rgba(240,180,41,.16), rgba(240,180,41,.03));
+  border-left: 5px solid var(--accent);
+  border-radius: 0 10px 10px 0;
+  font-size: .95em;
+  font-weight: 600;
+  color: #fff;
+}
+
+/* ---------- KPI big-stat ---------- */
+.kpi {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  padding: .6em 1em;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 4em;
+}
+.kpi-num {
+  font-family: var(--font-serif);
+  font-size: 3.4em;
+  font-weight: 800;
+  line-height: 1;
+  background: linear-gradient(180deg, var(--accent), var(--accent-2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.kpi > span:not(.kpi-num), .kpi small {
+  margin-top: .35em;
+  font-size: .5em;
+  color: var(--ink-dim);
+  text-align: center;
+}
+
+/* ---------- badge ---------- */
+.badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: .6em;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  padding: .3em .7em;
+  border-radius: 999px;
+  background: rgba(56,189,248,.14);
+  color: var(--accent-2);
+  border: 1px solid rgba(56,189,248,.35);
+  vertical-align: middle;
+}
+
+/* ---------- equation block ---------- */
+.eq {
+  font-family: var(--font-serif);
+  font-size: 1.35em;
+  text-align: center;
+  padding: .9em 1.2em;
+  margin: .6em auto;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: #fff;
+}
+.eq .cite { display: block; margin-top: .5em; }
+
+/* ---------- note ---------- */
+.note {
+  font-size: .8em;
+  color: var(--ink-dim);
+  font-style: italic;
+}
+
+/* ---------- research-question callout ---------- */
+.q {
+  position: relative;
+  padding: 1em 1.2em 1em 2.8em;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-left: 5px solid var(--accent-2);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  font-size: 1.05em;
+  color: #fff;
+  margin: .4em 0;
+}
+.q::before {
+  content: "❓";
+  position: absolute;
+  left: .7em; top: .8em;
+  font-size: 1.2em;
+}
+
+/* ---------- figures ---------- */
+figure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+figure img, .slide img {
+  max-width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 14px 40px rgba(0,0,0,.45);
+}
+figcaption {
+  margin-top: .6em;
+  font-size: .68em;
+  color: var(--ink-faint);
+  text-align: center;
+  line-height: 1.35;
+}
+
+/* ---------- tables ---------- */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .82em;
+  margin: .4em 0;
+  background: var(--bg-2);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+th, td {
+  padding: .55em .8em;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+thead th {
+  background: var(--bg-3);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: .9em;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+}
+tbody tr:nth-child(even) { background: rgba(255,255,255,.025); }
+tbody tr:hover { background: rgba(56,189,248,.06); }
+td strong { color: var(--accent-3); }
+
+/* ---------- title slide ---------- */
+.slide.title { text-align: center; align-items: center; }
+.slide.title h1 {
+  font-family: var(--font-serif);
+  font-size: 64px;
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -.02em;
+  color: #fff;
+  max-width: 20ch;
+}
+.slide.title h1 .accent {
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.slide.title .subtitle {
+  margin-top: 1.2em;
+  font-size: .95em;
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  letter-spacing: .02em;
+}
+.slide.title .kicker {
+  font-family: var(--font-mono);
+  font-size: .62em;
+  letter-spacing: .35em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 1.4em;
+}
+
+/* ---------- chrome: progress bar + counter ---------- */
+#deck-progress {
+  position: fixed;
+  top: 0; left: 0; height: 4px;
+  width: 0;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  box-shadow: 0 0 12px rgba(56,189,248,.6);
+  z-index: 100;
+  transition: width .35s cubic-bezier(.2,.7,.2,1);
+}
+#deck-counter {
+  position: fixed;
+  right: 18px; bottom: 14px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--ink-faint);
+  z-index: 100;
+  background: rgba(12,16,23,.6);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  backdrop-filter: blur(6px);
+}
+#deck-counter b { color: var(--accent); }
+
+@media (max-width: 900px) {
+  :root { --fs-base: 18px; }
+  .slide h2 { font-size: 30px; }
+  .slide.title h1 { font-size: 40px; }
+  .cols { flex-direction: column; gap: 1.5em; }
+}
+
+/* ---- laser pointer (toggled with 'l') ---- */
+body.laser-on { cursor: none; }
+#deck-laser {
+  position: fixed;
+  width: 18px; height: 18px;
+  margin-left: -9px; margin-top: -9px;
+  border-radius: 50%;
+  background: radial-gradient(circle, #ff2d2d 0%, #ff2d2d 35%, rgba(255,45,45,0.45) 55%, rgba(255,45,45,0) 75%);
+  box-shadow: 0 0 14px 6px rgba(255,45,45,0.7), 0 0 3px 1px #fff inset;
+  pointer-events: none;
+  z-index: 99999;
+}
+
+/* ---- inline math (use inside flowing text; .eq stays a block equation box) ---- */
+.m {
+  font-family: var(--font-serif);
+  background: var(--bg-3);
+  padding: .04em .45em;
+  border-radius: 6px;
+  color: var(--accent-2);
+  white-space: nowrap;
+}
+/* Once KaTeX has rendered a .m span, drop the pill chrome so the math sits
+   inline like normal text (KaTeX supplies its own glyphs/spacing). */
+.m[data-tex-done] {
+  background: none; padding: 0; border-radius: 0; white-space: normal;
+  color: inherit;
+}
+
+/* ---- KaTeX: inherit theme ink; size block equations to the .eq box ---- */
+.katex { color: inherit; }
+.eq .katex,
+.eq .katex-display { font-size: 1em; margin: 0; color: #fff; }
+.eq .katex-display > .katex { white-space: normal; }
+.eq[data-tex-done] { line-height: 1.1; }
+/* light themes: block-equation ink follows theme (overridden by scoped theme css if needed) */
+[data-theme="thu"] .eq .katex,
+[data-theme="minimal"] .eq .katex { color: var(--ink); }
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: .15em 0; }
+
+/* ---- highlight.js code blocks: <pre><code class="language-xxx"> ---- */
+.slide pre {
+  margin: .6em 0;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  overflow: auto;
+  max-height: 60vh;
+  box-shadow: 0 8px 26px rgba(0,0,0,.35);
+}
+.slide pre code,
+.slide pre code.hljs {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: .74em;
+  line-height: 1.55;
+  padding: .9em 1.1em;
+  /* let long lines wrap instead of forcing a scrollbar off-slide */
+  white-space: pre-wrap;
+  word-break: break-word;
+  tab-size: 2;
+}
+/* block code must NOT inherit the inline-code amber pill styling */
+.slide pre code {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+}
+
+/* ---- speaker notes: hidden from audience, shown only in edit mode ---- */
+.notes { display: none; }
+html.editing .notes {
+  display: block;
+  margin-top: .8em;
+  padding: .6em .9em;
+  border-left: 4px dashed var(--accent-2);
+  background: rgba(56,189,248,.08);
+  border-radius: 0 8px 8px 0;
+  font-size: .82em;
+  color: var(--ink-dim);
+  font-style: italic;
+}
+.notes::before { content: "🗒 讲者备注（仅编辑可见）："; font-weight: 700; font-style: normal; color: var(--accent-2); }
+
+/* ============================================================
+   FRAGMENTS — reveal.js-style incremental reveals
+   Hidden states use opacity/transform (NEVER display:none) so a
+   fragment still OCCUPIES layout space while hidden — deck.js's
+   autofit measures the full slide once and the layout never jumps
+   as steps appear. deck.js toggles .visible (stepped-in) and
+   .current-fragment (most recently revealed group).
+   ============================================================ */
+.fragment {
+  transition: opacity .34s ease,
+              transform .34s cubic-bezier(.2,.7,.2,1),
+              color .3s ease;
+}
+/* default (fade-in): hidden until revealed, but keeps its box */
+.fragment:not(.visible) { opacity: 0; }
+.fragment.visible       { opacity: 1; }
+/* fade-out: shown first, hides on its own step */
+.fragment.fade-out:not(.visible) { opacity: 1; }
+.fragment.fade-out.visible       { opacity: 0; }
+/* fade-up: rise into place (transform => no layout reflow) */
+.fragment.fade-up:not(.visible) { opacity: 0; transform: translateY(26px); }
+.fragment.fade-up.visible       { opacity: 1; transform: none; }
+/* grow: scale up on reveal */
+.fragment.grow:not(.visible) { opacity: 0; transform: scale(.92); }
+.fragment.grow.visible       { opacity: 1; transform: scale(1.12); }
+/* highlight-*: text stays in-flow & visible; reveal only recolors it */
+.fragment.highlight-red,
+.fragment.highlight-current-red { opacity: 1; }
+.fragment.highlight-red.visible               { color: var(--danger); }
+.fragment.highlight-current-red.current-fragment { color: var(--danger); }
+/* while EDITING, every fragment is fully shown so authors can see/arrange content */
+html.editing .fragment { opacity: 1 !important; transform: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .fragment { transition: opacity .12s linear; }
+}

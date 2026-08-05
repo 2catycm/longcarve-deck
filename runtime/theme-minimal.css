@@ -1,0 +1,189 @@
+/* ============================================================
+   RePro Deck — Minimal-White Academic Theme
+   Keynote / LaTeX-beamer "clean minimal" light variant.
+   Toggle via: document.documentElement.dataset.theme = 'minimal'
+   All rules scoped under [data-theme="minimal"].
+
+   Palette
+     bg        #ffffff  crisp white slide base
+     bg-2      #f7f8fa  near-white panel
+     bg-3      #eef1f5  raised block
+     ink       #0b1220  near-black text
+     ink-dim   #475569  muted slate
+     ink-faint #94a3b8  faint / captions
+     line      #e2e8f0  hairline border
+     accent    #2563eb  restrained blue — primary
+     accent-2  #1d4ed8  deeper blue — secondary
+     accent-3  #0f766e  teal — positive
+     danger    #dc2626  red — negative/contradict
+   ============================================================ */
+
+/* ---------- palette overrides ---------- */
+:root[data-theme="minimal"] {
+  --bg:        #ffffff;
+  --bg-2:      #f7f8fa;
+  --bg-3:      #eef1f5;
+  --ink:       #0b1220;
+  --ink-dim:   #475569;
+  --ink-faint: #94a3b8;
+  --line:      #e2e8f0;
+  --accent:    #2563eb;
+  --accent-2:  #1d4ed8;
+  --accent-3:  #0f766e;
+  --danger:    #dc2626;
+
+  /* sans-serif headings for the clean minimal look */
+  --font-sans: ui-sans-serif, "Inter", "Segoe UI", "Helvetica Neue", Arial,
+               "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: ui-sans-serif, "Inter", "Segoe UI", "Helvetica Neue", Arial,
+               "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+/* ---------- base surface ---------- */
+[data-theme="minimal"] html,
+[data-theme="minimal"] body {
+  background: var(--bg);
+  color: var(--ink);
+}
+
+/* flat white — no radial glows, maximum projector contrast */
+[data-theme="minimal"] .slide {
+  background: var(--bg);
+}
+
+/* ---------- headings ---------- */
+[data-theme="minimal"] .slide h2 {
+  font-family: var(--font-sans);
+  font-weight: 700;
+  letter-spacing: -.015em;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);   /* thin hairline rule */
+}
+[data-theme="minimal"] .slide h2::after {
+  /* short solid accent tick */
+  width: 56px;
+  height: 3px;
+  background: var(--accent);
+}
+[data-theme="minimal"] .slide h3 {
+  font-family: var(--font-sans);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ---------- text & inline ---------- */
+[data-theme="minimal"] .slide strong { color: var(--ink); }
+[data-theme="minimal"] .slide em     { color: var(--accent); }
+[data-theme="minimal"] .slide li::marker { color: var(--accent); }
+[data-theme="minimal"] .slide code {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  color: var(--accent-2);
+}
+
+/* ---------- citation ---------- */
+[data-theme="minimal"] .cite { color: var(--accent); opacity: .85; }
+
+/* ---------- takeaway bar ---------- */
+[data-theme="minimal"] .takeaway {
+  background: var(--bg-2);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 8px 8px 0;
+  color: var(--ink);
+}
+
+/* ---------- KPI ---------- */
+[data-theme="minimal"] .kpi {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+[data-theme="minimal"] .kpi-num {
+  /* flat solid accent — crisp, no gradient fill */
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  color: var(--accent);
+}
+[data-theme="minimal"] .kpi > span:not(.kpi-num),
+[data-theme="minimal"] .kpi small { color: var(--ink-dim); }
+
+/* ---------- badge ---------- */
+[data-theme="minimal"] .badge {
+  background: rgba(37,99,235,.08);
+  color: var(--accent-2);
+  border: 1px solid rgba(37,99,235,.28);
+}
+
+/* ---------- equation block ---------- */
+[data-theme="minimal"] .eq {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+/* ---------- note ---------- */
+[data-theme="minimal"] .note { color: var(--ink-dim); }
+
+/* ---------- research-question callout ---------- */
+[data-theme="minimal"] .q {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  color: var(--ink);
+}
+
+/* ---------- figures ---------- */
+[data-theme="minimal"] figure img,
+[data-theme="minimal"] .slide img {
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 6px 22px rgba(15,23,42,.10);
+}
+[data-theme="minimal"] figcaption { color: var(--ink-faint); }
+
+/* ---------- tables ---------- */
+[data-theme="minimal"] table {
+  background: #fff;
+  border: 1px solid var(--line);
+}
+[data-theme="minimal"] th,
+[data-theme="minimal"] td {
+  border-bottom: 1px solid var(--line);
+}
+[data-theme="minimal"] thead th {
+  background: var(--bg-3);
+  color: var(--ink);
+  border-bottom: 2px solid var(--accent);   /* beamer-style header rule */
+}
+[data-theme="minimal"] tbody tr:nth-child(even) { background: var(--bg-2); }
+[data-theme="minimal"] tbody tr:hover           { background: rgba(37,99,235,.06); }
+[data-theme="minimal"] td strong                { color: var(--accent-3); }
+
+/* ---------- title slide ---------- */
+[data-theme="minimal"] .slide.title h1 {
+  font-family: var(--font-sans);
+  color: var(--ink);
+}
+[data-theme="minimal"] .slide.title h1 .accent {
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  color: var(--accent);
+}
+[data-theme="minimal"] .slide.title .subtitle { color: var(--ink-dim); }
+[data-theme="minimal"] .slide.title .kicker    { color: var(--accent); }
+
+/* ---------- chrome: progress bar + counter ---------- */
+[data-theme="minimal"] #deck-progress {
+  background: var(--accent);
+  box-shadow: none;
+}
+[data-theme="minimal"] #deck-counter {
+  color: var(--ink-dim);
+  background: rgba(255,255,255,.8);
+  border: 1px solid var(--line);
+}
+[data-theme="minimal"] #deck-counter b { color: var(--accent); }
+
+/* ---------- accent helper ---------- */
+[data-theme="minimal"] .accent { color: var(--accent); }

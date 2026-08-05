@@ -1,0 +1,1845 @@
+// RePro Deck runtime — vanilla ES module, zero deps, file:// safe.
+// Paginates <section class="slide">, keyboard nav, progress bar,
+// slide counter, deep-link via location.hash.
+
+const slides = Array.from(document.querySelectorAll('section.slide'));
+let idx = 0;
+
+// ===========================================================================
+// SLIDE TRANSITIONS — reveal.js/Slidev-style, direction-aware (see x-transitions.css)
+// ---------------------------------------------------------------------------
+// Modes: 'fade' (default — theme.css's cross-fade, untouched), 'slide'
+// (horizontal, fwd = new enters from right / old exits left; bwd = reverse),
+// 'zoom' (fwd = zoom-in, bwd = zoom-out), 'none' (instant). GLOBAL default is
+// read from the FIRST slide's data-transition (else 'fade'); any slide may
+// OVERRIDE via its own data-transition="…". The effective mode is the INCOMING
+// slide's, applied to <html data-transition-mode>; direction to <html data-nav>.
+// 'X' cycles the global default live (present mode). Transitions fire only on a
+// SLIDE change (fragment/code steps never trigger one — they don't call render).
+const TRANSITIONS = ['fade', 'slide', 'zoom', 'none'];
+const TRANSITION_MS = 460;                 // must cover the longest x-transitions.css duration
+let deckTransition = (() => {
+  const t = slides[0] && slides[0].dataset.transition;
+  return TRANSITIONS.includes(t) ? t : 'fade';
+})();
+let prevActiveIdx = null;                  // last rendered active slide (null = first render)
+let pendingDir = null;                     // 'forward' | 'backward' set by go(); else derived
+let settleTimer = null;
+function prefersReducedMotion() {
+  try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (_) { return false; }
+}
+function effectiveTransition(slide) {
+  const t = slide && slide.dataset.transition;
+  return TRANSITIONS.includes(t) ? t : deckTransition;
+}
+// Swap .active from the outgoing to the incoming slide, driving the chosen
+// transition. Directional modes (slide/zoom) PARK the incoming off-screen
+// (.deck-entering, no transition), force a reflow so that start pos registers,
+// then animate it IN while the outgoing animates OUT (.deck-leaving) — this
+// two-class dance is what lets enter/leave use OPPOSITE directions with a single
+// shared stylesheet. 'fade'/'none' just toggle .active (theme.css / instant).
+function applyTransitionSwap() {
+  const root = document.documentElement;
+  let mode = effectiveTransition(slides[idx]);
+  if (prefersReducedMotion() && mode !== 'none') mode = 'fade';   // reduced-motion => quick fade
+  root.dataset.transitionMode = mode;
+  let dir = pendingDir;
+  if (!dir && prevActiveIdx != null) dir = (idx >= prevActiveIdx) ? 'forward' : 'backward';
+  root.dataset.nav = (dir === 'backward') ? 'bwd' : 'fwd';
+  pendingDir = null;
+
+  const incoming = slides[idx];
+  const outgoing = (prevActiveIdx != null && prevActiveIdx !== idx) ? slides[prevActiveIdx] : null;
+  const directional = (mode === 'slide' || mode === 'zoom') && !!outgoing;
+
+  // clear any stale swap classes (e.g. a swap that was interrupted by a fast nav)
+  slides.forEach((s) => { if (s !== outgoing) s.classList.remove('deck-leaving', 'deck-entering'); });
+
+  if (directional) {
+    incoming.classList.remove('active');
+    incoming.classList.add('deck-entering');       // park at off-screen start, transition:none
+    void incoming.offsetWidth;                      // reflow: lock the start position
+    incoming.classList.remove('deck-entering');
+    incoming.classList.add('active');               // now animate IN to identity
+    outgoing.classList.remove('active');
+    outgoing.classList.add('deck-leaving');         // still at identity => animates OUT cleanly
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      outgoing.classList.remove('deck-leaving');
+      if (slides[idx] === incoming) autofit(incoming);   // re-fit at settled scale (zoom-safe)
+    }, TRANSITION_MS);
+  } else {
+    if (outgoing) outgoing.classList.remove('active', 'deck-leaving');
+    slides.forEach((s, i) => { if (i !== idx) s.classList.remove('active'); });
+    incoming.classList.add('active');
+  }
+  prevActiveIdx = idx;
+}
+// expose for headless verification / tooling
+window.__deckSetTransition = (m) => { if (TRANSITIONS.includes(m)) { deckTransition = m; render(); } };
+window.__deckGetTransition = () => deckTransition;
+// 'X' key: advance the global default and flash a tiny toast. render() re-applies
+// the mode to <html> (same slide => no animation, just the dataset flips).
+let transToastEl = null, transToastTimer = null;
+function cycleTransition() {
+  deckTransition = TRANSITIONS[(TRANSITIONS.indexOf(deckTransition) + 1) % TRANSITIONS.length];
+  render();
+  showTransitionToast(deckTransition);
+}
+function showTransitionToast(mode) {
+  if (!transToastEl) {
+    transToastEl = document.createElement('div');
+    transToastEl.id = 'deck-transition-toast';
+    transToastEl.setAttribute('data-editor-chrome', 'skip');   // present-only aid
+    document.body.appendChild(transToastEl);
+  }
+  transToastEl.innerHTML = `切换动画 · <b>${mode}</b>`;
+  transToastEl.classList.add('show');
+  clearTimeout(transToastTimer);
+  transToastTimer = setTimeout(() => transToastEl.classList.remove('show'), 1100);
+}
+
+// --- chrome ---
+const progress = document.createElement('div');
+progress.id = 'deck-progress';
+const counter = document.createElement('div');
+counter.id = 'deck-counter';
+document.body.append(progress, counter);
+
+function clamp(n) { return Math.max(0, Math.min(slides.length - 1, n)); }
+
+function render() {
+  applyTransitionSwap();           // swap .active + drive the chosen slide transition
+  const total = slides.length;
+  counter.innerHTML = `<b>${idx + 1}</b> / ${total}`;
+  progress.style.width = total > 1 ? `${(idx / (total - 1)) * 100}%` : '100%';
+  const h = `#${idx + 1}`;
+  if (location.hash !== h) history.replaceState(null, '', h);
+  document.title = (slides[idx]?.dataset.title
+    ? slides[idx].dataset.title + ' — ' : '') + 'RePro Deck';
+  enhance(slides[idx]);            // math/code must render BEFORE autofit measures
+  applyFrags(slides[idx], fragStep);   // reveal-state BEFORE autofit (frags occupy layout regardless)
+  autofit(slides[idx]);
+  renderStrokes();                 // show THIS slide's annotations (per-slide store)
+  syncOut();                       // drive the audience window (guarded vs. remote)
+  if (presenterOpen) renderPresenter();   // keep the console previews/notes live
+}
+
+// --- shrink-to-fit: dense slides scale down so nothing overflows/overlaps ---
+// .slide is a flex-CENTER column with overflow:hidden, so tall content clips at
+// BOTH ends. We compute a single zoom ratio from the union box of all descendants
+// (content can overflow a nested .cols box, so we must walk descendants, not just
+// direct children). Deterministic + synchronous (getBoundingClientRect forces layout).
+function contentBox(slide) {
+  let minTop = Infinity, maxBot = -Infinity;
+  slide.querySelectorAll('*').forEach(el => {
+    if (/^deck-/.test(el.id || '')) return;
+    const r = el.getBoundingClientRect();
+    if (r.height === 0 || r.width === 0) return;
+    if (r.top < minTop) minTop = r.top;
+    if (r.bottom > maxBot) maxBot = r.bottom;
+  });
+  return { minTop, maxBot };
+}
+function autofit(slide) {
+  if (!slide || slide.style.display === 'none') return;
+  slide.style.zoom = '';                              // measure at natural scale
+  const cs = getComputedStyle(slide);
+  const avail = slide.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+  const { minTop, maxBot } = contentBox(slide);
+  if (!isFinite(minTop)) return;
+  const need = maxBot - minTop;
+  if (need > avail + 1) {
+    // 0.95 safety factor so scaled content clears the edges (avoids ~1-line clipping)
+    slide.style.zoom = Math.max(0.5, (avail / need) * 0.95).toFixed(3);
+  }
+}
+window.addEventListener('resize', () => autofit(slides[idx]));
+window.addEventListener('load', () => autofit(slides[idx]));
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { reRenderMermaid(); autofit(slides[idx]); });
+// re-fit when any image in the deck finishes loading (async images change height)
+document.querySelectorAll('section.slide img').forEach(img => {
+  if (!img.complete) img.addEventListener('load', () => { if (img.closest('section.slide') === slides[idx]) autofit(slides[idx]); });
+});
+
+// ===========================================================================
+// MATH (KaTeX) + CODE (highlight.js) enhancement pass
+// ---------------------------------------------------------------------------
+// Vendored globals `katex` / `hljs` are defined by classic <script>s that run
+// before this ES module. We render math INTO the DOM (HTML+CSS) so the layout
+// is final BEFORE autofit measures heights — enhanceAll() runs at boot ahead of
+// the first render(), and render() re-enhances the active slide (cheap: every
+// processed node is marked done) so autofit always sees the real height. The
+// exported standalone .html keeps the pre-rendered KaTeX DOM + inlined CSS/fonts,
+// so it renders offline even though enhance() also re-runs there harmlessly.
+//
+// Delimiters: $$…$$ / \[…\] = display, $…$ / \(…\) = inline. Legacy unicode
+// equations (.eq / .m WITHOUT any $ or \(,\[ ) are left untouched.
+const MATH_RE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g;
+function hasMathDelim(s) { return s.indexOf('$') >= 0 || s.indexOf('\\(') >= 0 || s.indexOf('\\[') >= 0; }
+function renderTexTextNode(node) {
+  const text = node.nodeValue;
+  MATH_RE.lastIndex = 0;
+  let m, last = 0, any = false;
+  const frag = document.createDocumentFragment();
+  while ((m = MATH_RE.exec(text))) {
+    const disp = m[1] != null || m[2] != null;
+    const tex = m[1] ?? m[2] ?? m[3] ?? m[4];
+    if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const span = document.createElement('span');
+    try {
+      window.katex.render(tex, span, { throwOnError: false, displayMode: disp });
+      any = true;
+    } catch (_) { span.textContent = m[0]; }
+    frag.appendChild(span);
+    last = MATH_RE.lastIndex;
+  }
+  if (!any) return;
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  const parent = node.parentNode;
+  parent.replaceChild(frag, node);
+  if (parent.setAttribute) parent.setAttribute('data-tex-done', '');
+}
+function renderMathIn(root) {
+  if (!window.katex || !root || !root.querySelectorAll) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      if (!n.nodeValue || !hasMathDelim(n.nodeValue)) return NodeFilter.FILTER_REJECT;
+      const p = n.parentNode;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      const tag = p.nodeName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
+      if (p.closest && p.closest('.katex')) return NodeFilter.FILTER_REJECT;
+      if (p.hasAttribute && p.hasAttribute('data-tex-done')) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const targets = [];
+  let n; while ((n = walker.nextNode())) targets.push(n);
+  targets.forEach(renderTexTextNode);
+}
+function highlightIn(root) {
+  if (!window.hljs || !root || !root.querySelectorAll) return;
+  root.querySelectorAll('pre code:not([data-hl-done])').forEach((el) => {
+    // mermaid diagrams are handled by renderMermaidIn (which runs first and
+    // removes them); belt-and-braces skip so hljs never tokenizes diagram source.
+    if (el.classList.contains('language-mermaid')) return;
+    try { window.hljs.highlightElement(el); } catch (_) {}
+    el.setAttribute('data-hl-done', '');
+    // Code line-step opt-in: after tokenizing, wrap each SOURCE line so it is
+    // addressable for stepping (see CODE LINE-STEPS below). Only blocks that
+    // opt in via data-line-steps are wrapped, so normal code is untouched.
+    const pre = el.closest('pre');
+    if (pre && pre.hasAttribute('data-line-steps') && !el.hasAttribute('data-lines-done')) {
+      wrapCodeLines(el);
+      el.setAttribute('data-lines-done', '');
+    }
+  });
+}
+// Wrap each SOURCE LINE of a (highlighted) <code> in <span class="hl-line"> so
+// lines become addressable for stepping. Walks the token DOM and RE-OPENS any
+// currently-open hljs span on each newline, so multi-line tokens (block comments,
+// strings) keep their styling and nothing is dropped. The wrapped DOM is static
+// (survives export); stepping only toggles classes on these spans.
+function wrapCodeLines(code) {
+  const lines = [];
+  let line = null, stack = [];       // stack = open styled spans on the current line
+  const newLine = () => {
+    line = document.createElement('span');
+    line.className = 'hl-line';
+    lines.push(line);
+    let parent = line;               // re-open the ancestor spans inside the fresh line
+    stack = stack.map((s) => {
+      const c = s.orig.cloneNode(false);
+      parent.appendChild(c); parent = c;
+      return { orig: s.orig, clone: c };
+    });
+  };
+  const sink = () => (stack.length ? stack[stack.length - 1].clone : line);
+  const walk = (node) => {
+    node.childNodes.forEach((child) => {
+      if (child.nodeType === 3) {
+        const parts = child.nodeValue.split('\n');
+        parts.forEach((p, i) => { if (i > 0) newLine(); if (p) sink().appendChild(document.createTextNode(p)); });
+      } else if (child.nodeType === 1) {
+        const c = child.cloneNode(false);
+        sink().appendChild(c);
+        stack.push({ orig: child, clone: c });
+        walk(child);
+        stack.pop();
+      }
+    });
+  };
+  newLine();                         // first line
+  walk(code);
+  code.textContent = '';
+  lines.forEach((ln, i) => {
+    ln.setAttribute('data-line', String(i + 1));
+    code.appendChild(ln);
+    if (i < lines.length - 1) code.appendChild(document.createTextNode('\n'));
+  });
+}
+function enhance(root) { renderMermaidIn(root); renderMathIn(root); highlightIn(root); }
+function enhanceAll() { enhance(document); }
+// expose so editor.js can re-enhance freshly rendered markdown/html blocks
+window.__deckEnhance = enhance;
+
+// ===========================================================================
+// MERMAID diagrams — vendored offline (window.mermaid from a classic <script>)
+// ---------------------------------------------------------------------------
+// Renders every ```mermaid block to inline SVG so the diagram size is known
+// BEFORE autofit measures the slide. Sources may appear as:
+//   · <pre class="mermaid">…</pre>  /  <div class="mermaid">…</div>   (authored)
+//   · <pre><code class="language-mermaid">…</code></pre>                (mini-md)
+// Each source is replaced by a <div class="mermaid-rendered" data-mermaid-src>
+// holding the SVG; the kept source lets us RE-RENDER on theme change (dark deck
+// => mermaid 'dark'; light themes thu/minimal => mermaid 'default') so labels
+// stay legible. mermaid.render is async: we launch it synchronously (the raw
+// source node is removed at once, so highlight.js never sees it) and re-fit the
+// active slide when the SVG lands. Rendered blocks carry data-mermaid-done so the
+// pass is idempotent — the inline SVG survives export (exportHtml keeps content)
+// and re-boot won't re-render it. All guarded: no window.mermaid => no-op.
+let mermaidReady = false, mermaidSeq = 0;
+function mermaidTheme() {
+  const t = document.documentElement.dataset.theme || '';
+  return (t === 'thu' || t === 'minimal') ? 'default' : 'dark';
+}
+function initMermaid() {
+  if (mermaidReady || !window.mermaid) return;
+  try {
+    const fam = (getComputedStyle(document.body).getPropertyValue('--font-body') || '').trim();
+    window.mermaid.initialize({
+      startOnLoad: false, securityLevel: 'loose', theme: mermaidTheme(),
+      flowchart: { htmlLabels: false, useMaxWidth: true },
+      fontFamily: fam || 'system-ui, sans-serif',
+    });
+    mermaidReady = true;
+  } catch (_) {}
+}
+function renderInto(box, code) {
+  if (!window.mermaid) return;
+  const id = 'mermaid-svg-' + (++mermaidSeq);
+  try {
+    const p = window.mermaid.render(id, code);
+    if (p && typeof p.then === 'function') {
+      p.then(({ svg, bindFunctions }) => {
+        box.innerHTML = svg;
+        if (bindFunctions) { try { bindFunctions(box); } catch (_) {} }
+        if (box.closest('section.slide') === slides[idx]) autofit(slides[idx]);
+      }).catch(() => {
+        box.classList.add('mermaid-error');
+        box.textContent = code;
+      });
+    }
+  } catch (_) { box.classList.add('mermaid-error'); box.textContent = code; }
+}
+function renderMermaidIn(root) {
+  if (!window.mermaid || !root || !root.querySelectorAll) return;
+  initMermaid();
+  const blocks = [];
+  root.querySelectorAll('pre.mermaid:not([data-mermaid-done]), div.mermaid:not([data-mermaid-done])')
+    .forEach((el) => blocks.push({ host: el, src: el.getAttribute('data-mermaid-src') || el.textContent }));
+  root.querySelectorAll('code.language-mermaid').forEach((code) => {
+    const pre = code.closest('pre') || code;
+    if (pre.hasAttribute('data-mermaid-done')) return;
+    blocks.push({ host: pre, src: code.textContent });
+  });
+  blocks.forEach(({ host, src }) => {
+    const code = String(src || '').trim();
+    host.setAttribute('data-mermaid-done', '');   // mark original before swap (idempotent)
+    if (!code) return;
+    const box = document.createElement('div');
+    box.className = 'mermaid-rendered';
+    box.setAttribute('data-mermaid-done', '');
+    box.setAttribute('data-mermaid-src', code);   // keep source for theme re-render
+    host.replaceWith(box);                          // synchronous: hljs won't see the code
+    renderInto(box, code);
+  });
+}
+// Re-render every diagram with a theme matching the deck when [data-theme] flips.
+function reRenderMermaid() {
+  if (!mermaidReady || !window.mermaid) return;
+  try {
+    window.mermaid.initialize({
+      startOnLoad: false, securityLevel: 'loose', theme: mermaidTheme(),
+      flowchart: { htmlLabels: false, useMaxWidth: true },
+    });
+  } catch (_) {}
+  document.querySelectorAll('.mermaid-rendered[data-mermaid-src]')
+    .forEach((box) => renderInto(box, box.getAttribute('data-mermaid-src')));
+}
+try {
+  new MutationObserver((muts) => {
+    if (muts.some((m) => m.attributeName === 'data-theme')) reRenderMermaid();
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+} catch (_) {}
+
+
+
+
+// ===========================================================================
+// FRAGMENTS — reveal.js-style incremental reveals inside a single slide
+// ---------------------------------------------------------------------------
+// Authoring: any element with class "fragment" is hidden until stepped in.
+//   · data-fragment-index="N" orders/GROUPS fragments (same N reveals together);
+//     fragments without it take their DOM order. Distinct indices => discrete steps.
+//   · variants (extra class): fade-in (default) · fade-out (shown first, hides on
+//     its step) · fade-up · grow · highlight-red · highlight-current-red.
+// Fragments hide with opacity/transform (NEVER display:none) so they OCCUPY layout
+// space even while hidden — autofit therefore measures the FULL slide once and the
+// layout never jumps between steps. `fragStep` = how many step-groups are revealed
+// on the active slide (0 = none .. total = all). A slide with no .fragment behaves
+// exactly as before (fragTotal 0 => next()/prev() fall straight through to go()).
+// `fragStep` is the slide's position in a COMBINED step timeline that interleaves
+// element fragments AND code line-step groups (see CODE LINE-STEPS below) in DOM
+// order. fragTotal()/applyFrags() keep their names (many call sites) but now walk
+// that unified timeline; a slide with neither .fragment nor a stepped code block
+// has total 0 and next()/prev() fall straight through to go().
+let fragStep = 0;
+function fragEls(slide) { return slide ? Array.from(slide.querySelectorAll('.fragment')) : []; }
+
+// ---------------------------------------------------------------------------
+// CODE LINE-STEPS — Slidev-style ` ```ts {1|2-5|all} ` line-highlight stepping.
+// Authoring contract (our sections are HTML, not md):
+//   <pre data-line-steps="1|2-5|all"><code class="language-ts">…</code></pre>
+// Pipe-separated groups; EACH group is one forward step. A group is a comma list
+// of line numbers / ranges (a-b), or the keyword `all`. Lines are 1-based over the
+// block's source lines. The block joins the slide's step timeline in DOM position.
+function codeStepBlocks(slide) { return slide ? Array.from(slide.querySelectorAll('pre[data-line-steps]')) : []; }
+function parseLineGroups(spec) {
+  return String(spec || '').split('|').map((s) => s.trim()).filter(Boolean).map((g) => {
+    if (g.toLowerCase() === 'all') return 'all';
+    const set = new Set();
+    g.split(',').forEach((part) => {
+      part = part.trim();
+      const m = /^(\d+)\s*-\s*(\d+)$/.exec(part);
+      if (m) { const a = +m[1], b = +m[2]; for (let i = Math.min(a, b); i <= Math.max(a, b); i++) set.add(i); }
+      else if (/^\d+$/.test(part)) set.add(+part);
+    });
+    return set;
+  });
+}
+
+// Unified per-slide STEP TIMELINE: element fragments (grouped by data-fragment-index)
+// + code line-step groups, ORDERED BY DOM POSITION. Each returned entry = ONE
+// forward step. frag entry: { kind:'frag', els:[…] }  ·  code: { kind:'code', pre, gi }.
+function stepUnits(slide) {
+  if (!slide) return [];
+  const units = [];
+  const fEls = fragEls(slide);
+  if (fEls.length) {
+    const withIdx = fEls.map((el, i) => ({
+      el,
+      idx: el.hasAttribute('data-fragment-index')
+        ? (parseInt(el.getAttribute('data-fragment-index'), 10) || 0) : i,
+    }));
+    const distinct = [...new Set(withIdx.map((f) => f.idx))].sort((a, b) => a - b);
+    distinct.forEach((v) => {
+      const els = withIdx.filter((f) => f.idx === v).map((f) => f.el);
+      units.push({ kind: 'frag', els, anchor: els[0] });
+    });
+  }
+  const codes = codeStepBlocks(slide);
+  // fast path: fragment-only slide keeps the EXACT legacy order (frag idx order)
+  if (!codes.length) return units;
+  codes.forEach((pre) => {
+    const n = parseLineGroups(pre.getAttribute('data-line-steps')).length;
+    for (let gi = 0; gi < n; gi++) units.push({ kind: 'code', pre, gi, anchor: pre });
+  });
+  // order the combined timeline by DOM position of each unit's anchor element
+  units.sort((a, b) =>
+    (a.anchor.compareDocumentPosition(b.anchor) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+  return units;
+}
+function fragTotal(slide) { return stepUnits(slide).length; }
+// expose the combined step count for headless verification/tooling
+window.__deckStepTotal = fragTotal;
+
+// Apply the combined step state. Fragments reveal when their step index < step
+// (CSS decides the visual per variant). For each code block, light up the LAST
+// revealed group and dim the rest; step 0 (none of its groups revealed) => neutral
+// (all lines plain & fully visible — also the exported / not-yet-stepped state).
+function applyFrags(slide, step) {
+  const units = stepUnits(slide);
+  const codeActive = new Map();                 // pre -> highest revealed group index
+  units.forEach((u, si) => {
+    if (u.kind === 'frag') {
+      const on = si < step;
+      u.els.forEach((el) => {
+        el.classList.toggle('visible', on);
+        el.classList.toggle('current-fragment', si === step - 1);
+      });
+    } else if (si < step) {
+      codeActive.set(u.pre, u.gi);
+    }
+  });
+  codeStepBlocks(slide).forEach((pre) =>
+    applyCodeStep(pre, codeActive.has(pre) ? codeActive.get(pre) : -1));
+}
+// Toggle .is-active / .hl-dim on the wrapped .hl-line spans for group `gi`
+// (gi < 0 => neutral: clear all, leaving every line visible). Class-only: no
+// layout change, so autofit never re-flows between steps.
+function applyCodeStep(pre, gi) {
+  const code = pre.querySelector('code');
+  if (!code) return;
+  const lines = code.querySelectorAll('.hl-line');
+  if (!lines.length) return;
+  const groups = parseLineGroups(pre.getAttribute('data-line-steps'));
+  if (gi < 0 || gi >= groups.length) {
+    pre.classList.remove('is-stepping');
+    lines.forEach((l) => l.classList.remove('is-active', 'hl-dim'));
+    return;
+  }
+  pre.classList.add('is-stepping');
+  const grp = groups[gi];
+  lines.forEach((l, i) => {
+    const on = grp === 'all' || grp.has(i + 1);
+    l.classList.toggle('is-active', on);
+    l.classList.toggle('hl-dim', !on);
+  });
+}
+
+function go(n, dir) {
+  const c = clamp(n);
+  if (c !== idx || !slides[idx]?.classList.contains('active')) {
+    idx = c;
+    pendingDir = (dir === 'backward') ? 'backward' : 'forward';   // drive the transition direction
+    // enter forward => 0 fragments shown; enter backward => ALL shown (reveal.js parity)
+    fragStep = (dir === 'backward') ? fragTotal(slides[idx]) : 0;
+    render();
+  }
+}
+// forward: reveal the next fragment on this slide; only when all are shown advance.
+function next() {
+  const slide = slides[idx];
+  if (fragStep < fragTotal(slide)) { fragStep++; applyFrags(slide, fragStep); afterStep(); return; }
+  go(idx + 1, 'forward');
+}
+// back: hide the last-shown fragment; if none shown, go to prev slide FULLY revealed.
+function prev() {
+  const slide = slides[idx];
+  if (fragStep > 0) { fragStep--; applyFrags(slide, fragStep); afterStep(); return; }
+  go(idx - 1, 'backward');
+}
+// a same-slide fragment step leaves idx untouched: just re-sync + refresh the console.
+function afterStep() { syncOut(); if (presenterOpen) renderPresenter(); }
+
+// --- deep link ---
+function fromHash() {
+  const m = /^#(\d+)$/.exec(location.hash);
+  if (m) { idx = clamp(parseInt(m[1], 10) - 1); fragStep = 0; }   // deep-link enters forward
+}
+window.addEventListener('hashchange', () => { fromHash(); render(); });
+
+// --- edit-mode guard ---
+// editor.js sets document.body.dataset.edit='1' while editing. When editing, or
+// when focus is inside an editable/text field, deck.js must NOT paginate so the
+// user can type, drag, and use arrow keys for the caret. Present mode = default.
+function navSuspended(e) {
+  if (document.body.dataset.edit === '1') return true;
+  const t = e && e.target;
+  return !!(t && (t.isContentEditable ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')));
+}
+
+// --- keyboard ---
+document.addEventListener('keydown', (e) => {
+  // '?' (Shift+/) toggles the shortcut help — PRESENT mode only. Handle before the
+  // navSuspended guard so it also works with focus nowhere; but never in edit mode.
+  if (e.key === '?' && document.body.dataset.edit !== '1') {
+    e.preventDefault(); toggleHelp(); return;
+  }
+  if (helpOpen) {                              // while help is open, Esc closes it
+    if (e.key === 'Escape') { e.preventDefault(); toggleHelp(false); }
+    return;                                    // swallow other keys so nav stays put
+  }
+  // PALETTE (jump/search) owns the keyboard while open. Its <input> has its own
+  // keydown listener (Enter/Esc/↑↓ + stopPropagation), and focus-in-INPUT also
+  // trips navSuspended below — this guard is belt-and-braces so slide nav never
+  // fires behind the palette even if focus is lost.
+  if (paletteOpen) { if (e.key === 'Escape') { e.preventDefault(); closePalette(); } return; }
+  // OVERVIEW owns the keyboard while open: arrows move the cursor, Enter jumps,
+  // 'o'/Esc close. Swallow everything else so slide nav stays put behind it.
+  if (overviewOpen) {
+    if (navSuspended(e)) return;
+    e.preventDefault();
+    switch (e.key) {
+      case 'o': case 'O': case 'Escape': toggleOverview(false); break;
+      case 'ArrowRight': ovMove(1); break;
+      case 'ArrowLeft': ovMove(-1); break;
+      case 'ArrowDown': ovMove(ovColumns()); break;
+      case 'ArrowUp': ovMove(-ovColumns()); break;
+      case 'Home': ovSetSel(0); break;
+      case 'End': ovSetSel(slides.length - 1); break;
+      case 'Enter': ovJump(ovSel); break;
+    }
+    return;
+  }
+  if (navSuspended(e)) return;   // let editor/inputs own keys in edit mode
+  // Undo the last annotation while the drawing tools are active (Ctrl/Cmd+Z).
+  if (drawOn && (e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
+    e.preventDefault(); undoStroke(); return;
+  }
+  // While blanked (pause), any non-pause key resumes (reveal parity) and is consumed
+  // so it doesn't also navigate. 'b'/'.'/'w' fall through to their toggle cases.
+  if (pauseMode && e.key !== 'b' && e.key !== 'B' && e.key !== 'w' && e.key !== 'W' && e.key !== '.') {
+    e.preventDefault(); setPause(null); return;
+  }
+  switch (e.key) {
+    case 'ArrowRight': case ' ': case 'PageDown':
+      e.preventDefault(); next(); break;
+    case 'ArrowLeft': case 'PageUp':
+      e.preventDefault(); prev(); break;
+    case 'Home': e.preventDefault(); go(0); break;
+    case 'End': e.preventDefault(); go(slides.length - 1, 'backward'); break;
+    case 'f': case 'F':
+      e.preventDefault();
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+      else document.exitFullscreen?.();
+      break;
+    case 'l': case 'L':
+      e.preventDefault(); toggleLaser(); break;
+    case 'd': case 'D':
+      // Drawing tools — present-mode only (help/overview/palette handled above).
+      e.preventDefault(); toggleDraw(); break;
+    case 'p': case 'P':
+      // Presenter console — present-mode only, and never in the audience window.
+      if (!AUDIENCE) { e.preventDefault(); togglePresenter(); }
+      break;
+    case 'o': case 'O':
+      // Overview grid — not while the presenter console is up (avoid stacking chrome).
+      if (!presenterOpen) { e.preventDefault(); toggleOverview(true); }
+      break;
+    case 'Escape':
+      // Esc opens the overview when nothing else owns it (presenter has its own
+      // Esc handler that closes the console first; help/overview handled above).
+      if (!presenterOpen) { e.preventDefault(); toggleOverview(true); }
+      break;
+    case 'b': case 'B': case '.':
+      e.preventDefault(); togglePause('black'); break;
+    case 'w': case 'W':
+      e.preventDefault(); togglePause('white'); break;
+    case 'g': case 'G':
+      // Jump-to-slide: tiny centered input, number + Enter => go(n-1).
+      e.preventDefault(); openPalette('jump'); break;
+    case '/':
+      // Search palette: match against slide titles, ↑/↓ pick, Enter jumps.
+      e.preventDefault(); openPalette('search'); break;
+    case 'x': case 'X':
+      // Cycle the GLOBAL slide-transition style (present mode): fade→slide→zoom→none.
+      e.preventDefault(); cycleTransition(); break;
+  }
+});
+
+// --- click / tap: right half = next, left half = prev ---
+document.addEventListener('click', (e) => {
+  if (document.body.dataset.edit === '1') return; // no tap-nav while editing/dragging
+  if (overviewOpen || e.target.closest('#deck-overview')) return;  // overview owns its own clicks
+  if (pauseMode) { setPause(null); return; }      // blanked: a click resumes, no nav
+  if (helpOpen) return;                           // help open: clicks manage the modal
+  if (laserOn) return;                            // clicks are for pointing, not nav
+  if (drawOn) return;                             // drawing tools own pointer input
+  if (e.target.closest('a')) return;
+  (e.clientX < window.innerWidth * 0.32) ? prev() : next();
+});
+
+// --- scroll-wheel / trackpad paging (debounced, present-mode only) ---
+let wheelCooldown = false, wheelAccum = 0;
+window.addEventListener('wheel', (e) => {
+  if (navSuspended(e)) return;                     // never page while editing/typing
+  // ignore wheels inside a genuinely scrollable element (e.g. a tall html block)
+  const sc = e.target.closest('.scrollable, [data-scroll]');
+  if (sc && sc.scrollHeight > sc.clientHeight + 2) return;
+  e.preventDefault();
+  if (wheelCooldown) return;
+  wheelAccum += e.deltaY;
+  if (Math.abs(wheelAccum) < 30) return;           // require a deliberate scroll
+  (wheelAccum > 0) ? next() : prev();
+  wheelAccum = 0;
+  wheelCooldown = true;
+  setTimeout(() => { wheelCooldown = false; }, 420);
+}, { passive: false });
+
+// --- laser pointer ('l' toggles) : a glowing red dot follows the cursor ---
+let laserOn = false;
+const laser = document.createElement('div');
+laser.id = 'deck-laser';
+laser.style.display = 'none';
+document.body.appendChild(laser);
+// Pointer moves are broadcast so the red dot lands on the AUDIENCE screen (the one
+// the room sees). Coords are normalized (fraction of viewport) so they map across
+// differently sized windows; the stream is throttled to ~60ms to avoid flooding.
+let lastLaserSend = 0;
+function moveLaser(e) {
+  laser.style.left = e.clientX + 'px';
+  laser.style.top = e.clientY + 'px';
+  const now = Date.now();
+  if (now - lastLaserSend >= 60) {
+    lastLaserSend = now;
+    post({ type: 'lasermove', x: e.clientX / window.innerWidth, y: e.clientY / window.innerHeight });
+  }
+}
+function toggleLaser() {
+  laserOn = !laserOn;
+  document.body.classList.toggle('laser-on', laserOn);
+  laser.style.display = laserOn ? 'block' : 'none';
+  if (laserOn) window.addEventListener('mousemove', moveLaser);
+  else window.removeEventListener('mousemove', moveLaser);
+  post({ type: 'laser', on: laserOn });   // mirror on/off to the audience window
+}
+// Remote laser (driven by a peer window): reuse the same #deck-laser dot, positioned
+// from normalized coords. Independent of local laserOn so an audience window that
+// never pressed 'l' still shows the presenter's pointer.
+function showRemoteLaser(on) { laser.style.display = on ? 'block' : 'none'; }
+function moveRemoteLaser(x, y) {
+  if (typeof x !== 'number' || typeof y !== 'number') return;
+  laser.style.display = 'block';
+  laser.style.left = (x * window.innerWidth) + 'px';
+  laser.style.top = (y * window.innerHeight) + 'px';
+}
+
+// --- '?' help overlay (present-mode shortcut cheat-sheet) --------------------
+// A centered modal listing every shortcut. Toggled with '?', closed with '?',
+// Esc, or a click on the backdrop. Themed via CSS vars so it reads in all 4
+// themes. Independent of edit mode (hidden while editing via html.editing rule).
+let helpOpen = false;
+const helpStyle = document.createElement('style');
+helpStyle.textContent = `
+#deck-help {
+  position: fixed; inset: 0; z-index: 9998; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(4,7,12,.62); backdrop-filter: blur(4px);
+  font-family: var(--font-body, system-ui);
+}
+#deck-help.open { display: flex; }
+html.editing #deck-help { display: none !important; }
+#deck-help .hh-card {
+  width: min(760px, 92vw); max-height: 86vh; overflow: auto;
+  background: var(--bg-2, #121826); color: var(--ink, #e8edf5);
+  border: 1px solid var(--line, #263145); border-radius: 16px;
+  box-shadow: 0 24px 70px rgba(0,0,0,.55); padding: 26px 30px 30px;
+}
+#deck-help h3 {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 26px; color: #fff; margin: 0 0 2px;
+}
+#deck-help .hh-sub {
+  font-family: var(--font-mono, monospace); font-size: 12px;
+  letter-spacing: .12em; text-transform: uppercase;
+  color: var(--accent, #f0b429); margin-bottom: 18px;
+}
+#deck-help .hh-cols {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 18px 26px;
+}
+#deck-help .hh-group h4 {
+  font-size: 13px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--accent-2, #38bdf8); margin: 0 0 8px;
+  border-bottom: 1px solid var(--line, #263145); padding-bottom: 5px;
+}
+#deck-help dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; }
+#deck-help dt { text-align: right; font-size: 13px; color: var(--ink-dim, #9aa7bd); align-self: center; }
+#deck-help dd { margin: 0; font-size: 14px; color: var(--ink-dim, #9aa7bd); align-self: center; }
+#deck-help kbd {
+  font-family: var(--font-mono, monospace); font-size: 12px; line-height: 1;
+  color: var(--ink, #e8edf5); background: var(--bg-3, #1a2233);
+  border: 1px solid var(--line, #263145); border-bottom-width: 2px;
+  border-radius: 6px; padding: 3px 6px; white-space: nowrap;
+}
+#deck-help .hh-foot {
+  margin-top: 20px; font-size: 12px; color: var(--ink-faint, #64748b);
+  text-align: center;
+}
+/* subtle present-mode affordance: bottom-left "? 快捷键" */
+#deck-help-hint {
+  position: fixed; left: 16px; bottom: 14px; z-index: 100;
+  font-family: var(--font-mono, monospace); font-size: 12px;
+  color: var(--ink-faint, #64748b); background: rgba(12,16,23,.55);
+  border: 1px solid var(--line, #263145); border-radius: 999px;
+  padding: 4px 10px; cursor: pointer; opacity: .72; transition: opacity .2s, color .2s;
+  user-select: none;
+}
+#deck-help-hint:hover { opacity: 1; color: var(--accent, #f0b429); }
+#deck-help-hint kbd {
+  font-family: var(--font-mono, monospace); color: var(--accent, #f0b429); font-weight: 700;
+}
+html.editing #deck-help-hint, body.laser-on #deck-help-hint { display: none; }
+`;
+document.head.appendChild(helpStyle);
+
+const helpEl = document.createElement('div');
+helpEl.id = 'deck-help';
+helpEl.setAttribute('data-editor-chrome', 'skip');   // present-only aid; not persisted
+const kb = (...keys) => keys.map(k => `<kbd>${k}</kbd>`).join(' / ');
+helpEl.innerHTML = `
+<div class="hh-card" role="dialog" aria-modal="true" aria-label="快捷键帮助">
+  <h3>快捷键 · Keyboard Shortcuts</h3>
+  <div class="hh-sub">RePro Deck</div>
+  <div class="hh-cols">
+    <div class="hh-group">
+      <h4>演示 Present</h4>
+      <dl>
+        <dt>${kb('→', 'Space', 'PgDn')}</dt><dd>下一步 / 下一页 next step / slide</dd>
+        <dt>${kb('←', 'PgUp')}</dt><dd>上一步 / 上一页 prev step / slide</dd>
+        <dt>片段 fragment</dt><dd><code>class="fragment"</code> 逐步显示；全部显示后翻页</dd>
+        <dt>${kb('Home', 'End')}</dt><dd>首页 / 末页</dd>
+        <dt>${kb('F')}</dt><dd>全屏 fullscreen</dd>
+        <dt>${kb('L')}</dt><dd>激光笔 laser</dd>
+        <dt>${kb('D')}</dt><dd>画笔标注 draw / annotate（<kbd>Ctrl/⌘+Z</kbd> 撤销）</dd>
+        <dt>${kb('P')}</dt><dd>演讲者模式 presenter</dd>
+        <dt>${kb('O', 'Esc')}</dt><dd>总览网格 overview grid</dd>
+        <dt>${kb('G')}</dt><dd>跳转到第 N 页 jump to slide</dd>
+        <dt>${kb('/')}</dt><dd>搜索标题 search titles</dd>
+        <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
+        <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
+        <dt>滚轮 wheel</dt><dd>翻页 page</dd>
+        <dt>点击 click</dt><dd>右半下一页 / 左半上一页</dd>
+        <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
+      </dl>
+    </div>
+    <div class="hh-group">
+      <h4>全局 Global</h4>
+      <dl>
+        <dt>${kb('E')}</dt><dd>编辑模式 edit</dd>
+        <dt>${kb('T')}</dt><dd>切换主题 theme</dd>
+        <dt>${kb('?')}</dt><dd>本帮助 this help</dd>
+      </dl>
+      <h4 style="margin-top:16px">编辑 Edit</h4>
+      <dl>
+        <dt>${kb('→', 'PgDn')}</dt><dd>下一页</dd>
+        <dt>${kb('←', 'PgUp')}</dt><dd>上一页</dd>
+        <dt>${kb('Esc')}</dt><dd>退出编辑 exit</dd>
+      </dl>
+    </div>
+  </div>
+  <div class="hh-foot">
+    主题 Themes：Dark-Tech · 清华紫 THU · 清华紫·夜 · Minimal　|
+    编辑工具栏：＋Markdown ＋Image ＋HTML ＋备注 · 分页增删/复制/拖拽排序 · 导出/导入 JSON · 导出 HTML
+  </div>
+  <div class="hh-foot">按 <kbd>?</kbd> 或 <kbd>Esc</kbd> 关闭 · 点击空白处关闭</div>
+</div>`;
+document.body.appendChild(helpEl);
+helpEl.addEventListener('click', (e) => {
+  if (e.target === helpEl) { e.stopPropagation(); toggleHelp(false); }  // backdrop click closes
+});
+
+const helpHint = document.createElement('div');
+helpHint.id = 'deck-help-hint';
+helpHint.setAttribute('data-editor-chrome', 'skip');
+helpHint.innerHTML = `<kbd>?</kbd> 快捷键`;
+helpHint.addEventListener('click', (e) => { e.stopPropagation(); toggleHelp(true); });
+document.body.appendChild(helpHint);
+
+function toggleHelp(force) {
+  helpOpen = (typeof force === 'boolean') ? force : !helpOpen;
+  if (document.body.dataset.edit === '1') helpOpen = false;   // never in edit mode
+  helpEl.classList.toggle('open', helpOpen);
+}
+
+// ===========================================================================
+// OVERVIEW / 总览网格 ('o' or Esc)  — reveal.js-style thumbnail grid
+// ---------------------------------------------------------------------------
+// A scrollable grid of ALL slides as scaled-down live clones (reusing the
+// presenter console's makePreview() DOM-snapshot technique — zero-dep, no
+// iframe, file:// safe). The current slide is outlined; a keyboard cursor
+// (arrows + Enter) or a click jumps to a slide and closes the overview.
+// Present-mode only chrome: tagged data-editor-chrome so exportHtml() strips
+// it, hidden while editing (html.editing rule), and independent of autofit
+// (the real slides underneath are untouched). Built lazily on first open and
+// re-rendered each open so highlight/cursor always reflect the live index.
+let overviewOpen = false;
+let overviewEl = null, ovGrid = null, ovSel = 0;
+
+function buildOverview() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');   // stripped on export
+  style.textContent = `
+#deck-overview {
+  position: fixed; inset: 0; z-index: 9996; display: none; overflow: auto;
+  background: var(--bg-1, #0b0f16); font-family: var(--font-body, system-ui);
+  padding: 62px 40px 64px; box-sizing: border-box;
+}
+#deck-overview.open { display: block; }
+html.editing #deck-overview { display: none !important; }
+#deck-overview .ov-head {
+  position: fixed; top: 0; left: 0; right: 0; height: 52px; z-index: 2;
+  display: flex; align-items: center; gap: 14px; padding: 0 26px; box-sizing: border-box;
+  background: linear-gradient(var(--bg-1, #0b0f16) 60%, transparent);
+}
+#deck-overview .ov-title-main { font-family: var(--font-serif, Georgia, serif); font-size: 21px; color: #fff; }
+#deck-overview .ov-sub {
+  font-family: var(--font-mono, monospace); font-size: 11px; letter-spacing: .14em;
+  text-transform: uppercase; color: var(--accent, #f0b429);
+}
+#deck-overview .ov-spacer { flex: 1 1 auto; }
+#deck-overview .ov-tip { font-family: var(--font-mono, monospace); font-size: 11px; color: var(--ink-faint, #64748b); }
+#deck-overview .ov-tip kbd {
+  font-family: var(--font-mono, monospace); color: var(--ink, #e8edf5);
+  background: var(--bg-3, #1a2233); border: 1px solid var(--line, #263145);
+  border-radius: 5px; padding: 2px 5px;
+}
+#deck-overview .ov-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 22px 20px; max-width: 1560px; margin: 0 auto;
+}
+#deck-overview .ov-cell {
+  cursor: pointer; border-radius: 11px; padding: 6px;
+  border: 2px solid transparent; transition: border-color .15s, transform .15s, background .15s;
+}
+#deck-overview .ov-cell:hover { transform: translateY(-2px); background: var(--bg-2, #121826); }
+#deck-overview .ov-cell.is-sel { border-color: var(--accent-2, #38bdf8); }
+#deck-overview .ov-cell.is-current .pv-box { outline: 2px solid var(--accent, #f0b429); outline-offset: -1px; }
+#deck-overview .pv-box {
+  position: relative; overflow: hidden; width: 100%; aspect-ratio: 16 / 9;
+  border-radius: 7px; background: var(--bg-3, #0e131c); border: 1px solid var(--line, #263145);
+}
+#deck-overview .pv-stage { transform-origin: top left; position: absolute; overflow: hidden; }
+#deck-overview .ov-cap { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; padding: 0 3px; }
+#deck-overview .ov-num { font-family: var(--font-mono, monospace); font-size: 12px; font-weight: 700; color: var(--accent, #f0b429); flex: 0 0 auto; }
+#deck-overview .ov-cell.is-current .ov-num { color: #fff; }
+#deck-overview .ov-title { font-size: 13px; color: var(--ink-dim, #9aa7bd); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+`;
+  document.head.appendChild(style);
+
+  const el = document.createElement('div');
+  el.id = 'deck-overview';
+  el.setAttribute('data-editor-chrome', '1');
+  const head = document.createElement('div');
+  head.className = 'ov-head';
+  head.innerHTML = `<span class="ov-title-main">总览</span>`
+    + `<span class="ov-sub">Overview</span><span class="ov-spacer"></span>`
+    + `<span class="ov-tip"><kbd>↑↓←→</kbd> 选择 · <kbd>Enter</kbd> 跳转 · <kbd>O</kbd>/<kbd>Esc</kbd> 关闭</span>`;
+  ovGrid = document.createElement('div');
+  ovGrid.className = 'ov-grid';
+  el.append(head, ovGrid);
+  document.body.appendChild(el);
+  overviewEl = el;
+}
+
+function renderOverview() {
+  if (!ovGrid) return;
+  ovGrid.innerHTML = '';
+  slides.forEach((s, i) => {
+    const cell = document.createElement('div');
+    cell.className = 'ov-cell' + (i === idx ? ' is-current' : '');
+    cell.dataset.i = String(i);
+    const box = document.createElement('div');
+    box.className = 'pv-box';
+    const cap = document.createElement('div');
+    cap.className = 'ov-cap';
+    const num = document.createElement('span');
+    num.className = 'ov-num'; num.textContent = String(i + 1);
+    const title = document.createElement('span');
+    title.className = 'ov-title'; title.textContent = s.dataset.title || '';
+    cap.append(num, title);
+    cell.append(box, cap);
+    cell.addEventListener('click', () => ovJump(i));
+    ovGrid.appendChild(cell);
+  });
+  ovSel = idx;
+  // fill scaled previews AFTER layout so pv-box has real dimensions (aspect-ratio
+  // resolves its height from the grid-computed width). rAF guarantees a layout pass.
+  requestAnimationFrame(() => {
+    if (!overviewOpen) return;
+    slides.forEach((s, i) => {
+      const box = ovGrid.children[i] && ovGrid.children[i].querySelector('.pv-box');
+      if (box) makePreview(box, s);
+    });
+    ovSetSel(idx);
+  });
+}
+
+function ovColumns() {
+  const cells = ovGrid ? ovGrid.children : [];
+  if (cells.length < 2) return 1;
+  const t0 = cells[0].offsetTop; let c = 0;
+  for (const cell of cells) { if (cell.offsetTop === t0) c++; else break; }
+  return Math.max(1, c);
+}
+function ovSetSel(i) {
+  if (!ovGrid || !ovGrid.children.length) return;
+  ovSel = clamp(i);
+  Array.from(ovGrid.children).forEach((c, k) => c.classList.toggle('is-sel', k === ovSel));
+  const cur = ovGrid.children[ovSel];
+  if (cur) cur.scrollIntoView({ block: 'nearest' });
+}
+function ovMove(delta) { ovSetSel(ovSel + delta); }
+function ovJump(i) { toggleOverview(false); go(clamp(i)); }   // go(forward) resets frags
+
+function toggleOverview(force) {
+  if (document.body.dataset.edit === '1') return;   // never over the editor
+  overviewOpen = (typeof force === 'boolean') ? force : !overviewOpen;
+  if (overviewOpen && !overviewEl) buildOverview();
+  if (overviewEl) overviewEl.classList.toggle('open', overviewOpen);
+  if (overviewOpen) renderOverview();
+}
+
+// ===========================================================================
+// PAUSE / 黑屏 ('b' / '.' = black, 'w' = white)  — reveal.js blank-screen
+// ---------------------------------------------------------------------------
+// A full-viewport opaque overlay so the room's attention returns to the
+// speaker. Toggled with 'b'/'.' (black) or 'w' (white); any nav key or a click
+// resumes. The blank state is mirrored to the audience window over the existing
+// BroadcastChannel ('pause' message) so the projector blanks in lock-step.
+// Present-mode chrome (data-editor-chrome, hidden while editing).
+let pauseMode = null;          // null | 'black' | 'white'
+let pauseEl = null;
+function buildPause() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');
+  style.textContent = `
+#deck-pause { position: fixed; inset: 0; z-index: 10000; display: none; background: #000; }
+#deck-pause.open { display: block; }
+#deck-pause.is-white { background: #fff; }
+html.editing #deck-pause { display: none !important; }
+`;
+  document.head.appendChild(style);
+  const el = document.createElement('div');
+  el.id = 'deck-pause';
+  el.setAttribute('data-editor-chrome', '1');
+  document.body.appendChild(el);
+  pauseEl = el;
+}
+function setPause(mode) {
+  mode = (mode === 'white' || mode === 'black') ? mode : null;
+  if (pauseMode === mode) return;                 // no-op (also breaks remote echo loops)
+  pauseMode = mode;
+  if (mode && !pauseEl) buildPause();
+  if (pauseEl) {
+    pauseEl.classList.toggle('open', !!mode);
+    pauseEl.classList.toggle('is-white', mode === 'white');
+  }
+  post({ type: 'pause', mode: mode || '' });      // mirror to audience (suppressed while applying remote)
+}
+function togglePause(mode) {
+  if (document.body.dataset.edit === '1') return; // never blank while editing
+  setPause(pauseMode === mode ? null : mode);     // same key toggles off; black↔white swaps
+}
+
+// ===========================================================================
+// PRESENTER CONSOLE ('p') + AUDIENCE WINDOW (?audience) + cross-window SYNC
+// ---------------------------------------------------------------------------
+// Present-mode features only. All chrome is tagged data-editor-chrome="1" and
+// built lazily, so exportHtml() (which strips [data-editor-chrome="1"]) never
+// includes it. Zero-dep, file:// safe: sync degrades gracefully when cross-
+// window messaging is unavailable (single-window console still fully works).
+// ===========================================================================
+
+// Audience window renders a clean present view and never opens a console.
+const AUDIENCE = /(?:^|[?&])audience(?:=|&|$)/.test(location.search) ||
+  location.hash === '#audience';
+
+// ---- cross-window sync: BroadcastChannel with a localStorage-event fallback ----
+// ONE channel carries a small typed protocol so the presenter/console and the
+// audience window stay in lock-step. Message shape (JSON):
+//   { src, t, type, ... }
+//     src         random per-window id — a window IGNORES its own messages (echo guard)
+//     t           Date.now() timestamp (also forces a distinct localStorage value)
+//     type='nav'      { idx }              — active slide index (legacy: missing type ⇒ nav)
+//     type='theme'    { theme }            — document.documentElement.dataset.theme value
+//     type='laser'    { on }               — laser pointer on/off
+//     type='lasermove'{ x, y }             — pointer position, NORMALIZED 0..1 of viewport
+// BroadcastChannel never echoes to the sender and 'storage' only fires in OTHER
+// windows, so cross-window loops can't form; the src check + applyingRemote flag
+// are belt-and-braces so applying a remote update never rebroadcasts.
+const SYNC_KEY = 'repro-deck-sync';
+const SRC_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+let bc = null;
+try { bc = ('BroadcastChannel' in window) ? new BroadcastChannel('repro-deck') : null; }
+catch (_) { bc = null; }
+let applyingRemote = false;   // guard so applying a remote update never rebroadcasts
+function post(msg) {
+  if (applyingRemote) return;
+  const payload = JSON.stringify(Object.assign({ src: SRC_ID, t: Date.now() }, msg));
+  if (bc) { try { bc.postMessage(payload); } catch (_) {} }
+  try { localStorage.setItem(SYNC_KEY, payload); } catch (_) {}
+}
+function syncOut() { post({ type: 'nav', idx, frag: fragStep }); }
+// Theme broadcast is invoked by editor.js's applyTheme via this global bridge
+// (deck.js owns the channel; editor.js owns theme state). Suppressed while we are
+// applying a remote theme so presenter⇄audience never ping-pong.
+function broadcastTheme(theme) { post({ type: 'theme', theme: theme || '' }); }
+window.__reproDeckBroadcastTheme = broadcastTheme;
+function applyRemote(payload) {
+  let d; try { d = JSON.parse(payload); } catch (_) { return; }
+  if (!d || d.src === SRC_ID) return;              // ignore our own echo
+  const type = d.type || 'nav';
+  if (type === 'nav') {
+    // carry BOTH the slide index and the fragment step so the audience reveals in
+    // lockstep. When only the step changed (same slide) we apply frags without a
+    // full render (no cross-fade); an index change renders with the incoming step.
+    const tIdx = (typeof d.idx === 'number') ? clamp(d.idx) : idx;
+    let tFrag = (typeof d.frag === 'number') ? d.frag : 0;
+    tFrag = Math.max(0, Math.min(fragTotal(slides[tIdx]), tFrag));
+    if (tIdx === idx && tFrag === fragStep) return;
+    applyingRemote = true;
+    if (tIdx !== idx) { idx = tIdx; fragStep = tFrag; render(); }   // post() suppressed by flag
+    else { fragStep = tFrag; applyFrags(slides[idx], fragStep); }
+    applyingRemote = false;
+  } else if (type === 'theme') {
+    const theme = d.theme || '';
+    if ((document.documentElement.dataset.theme || '') === theme) return;
+    applyingRemote = true;
+    // Prefer editor.js's applyTheme (updates dropdown + persists); fall back to a
+    // bare dataset write when the editor module isn't present.
+    if (typeof window.__reproDeckApplyTheme === 'function') window.__reproDeckApplyTheme(theme);
+    else document.documentElement.dataset.theme = theme;
+    applyingRemote = false;
+  } else if (type === 'laser') {
+    showRemoteLaser(!!d.on);
+  } else if (type === 'lasermove') {
+    moveRemoteLaser(d.x, d.y);
+  } else if (type === 'pause') {
+    // mirror the presenter's blank-screen state; setPause's post() is suppressed
+    // by applyingRemote so this never echoes back.
+    applyingRemote = true;
+    setPause(d.mode || null);
+    applyingRemote = false;
+  } else if (type === 'draw' || type === 'drawlive' || type === 'drawall') {
+    // Annotation sync. 'draw' = committed full slide state; 'drawlive' = the
+    // in-progress stroke (live preview); 'drawall' = clear every slide. Keyed by
+    // slide key (data-sid|idx) so it applies to the right slide regardless of the
+    // audience's current index. Only re-render if it's the visible slide.
+    applyingRemote = true;
+    if (!drawEl) buildDraw();        // audience builds the overlay on first remote stroke
+    if (type === 'drawall') { drawing = {}; curStroke = null; }
+    else if (type === 'draw') {
+      if (typeof d.key === 'string') drawing[d.key] = Array.isArray(d.strokes) ? d.strokes : [];
+      if (d.key === curKey()) curStroke = null;
+    } else if (type === 'drawlive') {
+      // show the presenter's live stroke only while it targets THIS slide
+      curStroke = (d.key === curKey() && d.stroke) ? d.stroke : curStroke;
+    }
+    if (type === 'drawall' || d.key === curKey()) renderStrokes();
+    saveDrawings();
+    applyingRemote = false;
+  }
+}
+if (bc) bc.onmessage = (e) => applyRemote(e.data);
+window.addEventListener('storage', (e) => {
+  if (e.key === SYNC_KEY && e.newValue) applyRemote(e.newValue);
+});
+
+// ---- persisted speaker notes: mirror editor.js's LS schema (read-only here) ----
+// Prefer the edited text in localStorage (store.slides[sid].notes.text); fall back
+// to the inline <aside class="notes"> (editor.js also restores persisted notes into
+// that aside before we boot, so the inline read already reflects most edits).
+const DECK_TITLE = (() => {
+  const h1 = document.querySelector('.slide.title h1');
+  return (h1 ? h1.textContent : 'RePro Deck').trim().replace(/\s+/g, ' ').slice(0, 120);
+})();
+function persistedNotes(slide) {
+  const sid = slide && slide.dataset.sid;
+  if (sid) {
+    try {
+      const raw = localStorage.getItem('repro-deck-edits::' + DECK_TITLE);
+      if (raw) {
+        const st = JSON.parse(raw);
+        const t = st && st.slides && st.slides[sid] && st.slides[sid].notes
+          && st.slides[sid].notes.text;
+        if (typeof t === 'string' && t.trim()) return t;   // HTML string
+      }
+    } catch (_) {}
+  }
+  const aside = slide && slide.querySelector('aside.notes');
+  if (aside) {
+    const c = aside.cloneNode(true);
+    c.querySelectorAll('.notes-handle, [data-editor-chrome]').forEach((n) => n.remove());
+    return c.innerHTML;
+  }
+  return '';
+}
+
+// ---- scaled preview of a slide (DOM snapshot; no iframe) ----
+// Contain-fit: scale the full-viewport clone to fit inside the (already laid-out)
+// preview box, centered. Box heights come from the flex/grid layout, so the
+// console never overflows the viewport.
+function makePreview(box, slide, endLabel) {
+  box.innerHTML = '';
+  if (!slide) {
+    box.classList.add('pv-empty');
+    box.innerHTML = `<div class="pv-end">${endLabel || '— 结束 —'}</div>`;
+    return;
+  }
+  box.classList.remove('pv-empty');
+  const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+  const bw = box.clientWidth || 1, bh = box.clientHeight || 1;
+  const scale = Math.min(bw / vw, bh / vh);
+  const stage = document.createElement('div');
+  stage.className = 'pv-stage';
+  stage.style.width = vw + 'px';
+  stage.style.height = vh + 'px';
+  stage.style.transform = `scale(${scale})`;
+  stage.style.left = Math.max(0, (bw - vw * scale) / 2) + 'px';
+  stage.style.top = Math.max(0, (bh - vh * scale) / 2) + 'px';
+  const clone = slide.cloneNode(true);
+  clone.classList.add('active');            // force the visible/present layout
+  clone.removeAttribute('data-sid');
+  clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+  clone.querySelectorAll('[data-editor-chrome], .edit-overlay, aside.notes').forEach((n) => n.remove());
+  clone.removeAttribute('id');
+  stage.appendChild(clone);
+  box.appendChild(stage);
+}
+
+// ---- presenter console overlay (built lazily on first 'p') ----
+let presenterOpen = false;
+let presenterEl = null;
+let clockTimer = null, elapsedTimer = null;
+let elapsedMs = 0, elapsedRunning = false, elapsedAnchor = 0;
+
+function buildPresenter() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');
+  style.textContent = `
+#deck-presenter {
+  position: fixed; inset: 0; z-index: 9997; display: none;
+  grid-template-columns: 1.55fr 1fr; grid-template-rows: minmax(0, 1fr) auto;
+  gap: 18px; padding: 20px; box-sizing: border-box;
+  background: var(--bg-1, #0b0f16); color: var(--ink, #e8edf5);
+  font-family: var(--font-body, system-ui);
+}
+#deck-presenter.open { display: grid; }
+html.editing #deck-presenter { display: none !important; }
+#deck-presenter .pp-panel {
+  background: var(--bg-2, #121826); border: 1px solid var(--line, #263145);
+  border-radius: 14px; padding: 12px 14px; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+}
+#deck-presenter .pp-label {
+  font-family: var(--font-mono, monospace); font-size: 11px; letter-spacing: .14em;
+  text-transform: uppercase; color: var(--accent, #f0b429); margin-bottom: 8px;
+  display: flex; justify-content: space-between; align-items: baseline; flex: 0 0 auto;
+}
+#deck-presenter .pp-current { grid-row: 1 / 2; grid-column: 1 / 2; }
+#deck-presenter .pp-right { grid-row: 1 / 2; grid-column: 2 / 3; display: flex; flex-direction: column; gap: 18px; min-height: 0; }
+#deck-presenter .pp-next { flex: 0 0 42%; }
+#deck-presenter .pp-notes { flex: 1 1 auto; min-height: 0; }
+#deck-presenter .pp-bar { grid-row: 2 / 3; grid-column: 1 / 3; flex-direction: row; align-items: center; gap: 14px; flex-wrap: wrap; }
+#deck-presenter .pv-box {
+  flex: 1 1 auto; width: 100%; min-height: 0;
+  background: var(--bg-3, #0e131c); border: 1px solid var(--line, #263145);
+  border-radius: 8px; overflow: hidden; position: relative;
+}
+#deck-presenter .pv-stage { transform-origin: top left; position: absolute; overflow: hidden; }
+#deck-presenter .pv-box.pv-empty { display: flex; align-items: center; justify-content: center; }
+#deck-presenter .pv-end { font-family: var(--font-serif, Georgia, serif); font-size: 24px; color: var(--ink-dim, #9aa7bd); }
+#deck-presenter .pp-notes .notes-body,
+#deck-presenter .pp-notesbody {
+  overflow: auto; font-size: 21px; line-height: 1.65; color: var(--ink, #e8edf5);
+  font-family: var(--font-serif, Georgia, serif); flex: 1 1 auto; min-height: 0;
+  padding-right: 6px;
+}
+#deck-presenter .pp-notesbody:empty::before,
+#deck-presenter .pp-notesbody.empty::before {
+  content: '（本页无备注）'; color: var(--ink-faint, #64748b);
+  font-style: italic; font-size: 16px;
+}
+#deck-presenter .pp-timer { font-family: var(--font-mono, monospace); font-size: 40px; font-weight: 700; color: #fff; letter-spacing: .03em; }
+#deck-presenter .pp-clock { font-family: var(--font-mono, monospace); font-size: 22px; color: var(--accent-2, #38bdf8); }
+#deck-presenter .pp-count { font-family: var(--font-mono, monospace); font-size: 22px; color: var(--ink-dim, #9aa7bd); }
+#deck-presenter .pp-count b { color: #fff; font-size: 28px; }
+#deck-presenter button {
+  font: inherit; font-size: 14px; cursor: pointer; color: var(--ink, #e8edf5);
+  background: var(--bg-3, #1a2233); border: 1px solid var(--line, #263145);
+  border-bottom-width: 2px; border-radius: 8px; padding: 7px 13px;
+}
+#deck-presenter button:hover { color: var(--accent, #f0b429); border-color: var(--accent, #f0b429); }
+#deck-presenter button.pp-primary { color: #08121f; background: var(--accent, #f0b429); border-color: var(--accent, #f0b429); font-weight: 700; }
+#deck-presenter .pp-spacer { flex: 1 1 auto; }
+#deck-presenter .pp-hint { font-size: 11px; color: var(--ink-faint, #64748b); max-width: 320px; }
+`;
+  document.head.appendChild(style);
+
+  const el = document.createElement('div');
+  el.id = 'deck-presenter';
+  el.setAttribute('data-editor-chrome', '1');   // stripped on export
+  el.innerHTML = `
+    <div class="pp-panel pp-current">
+      <div class="pp-label"><span>当前 · Current</span><span class="pp-count" id="pp-count"></span></div>
+      <div class="pv-box" id="pp-current-pv"></div>
+    </div>
+    <div class="pp-right">
+      <div class="pp-panel pp-next">
+        <div class="pp-label"><span id="pp-next-label">下一页 · Next</span></div>
+        <div class="pv-box" id="pp-next-pv"></div>
+      </div>
+      <div class="pp-panel pp-notes">
+        <div class="pp-label"><span>备注 · Speaker Notes</span></div>
+        <div class="pp-notesbody" id="pp-notes"></div>
+      </div>
+    </div>
+    <div class="pp-panel pp-bar">
+      <span class="pp-timer" id="pp-timer">00:00</span>
+      <button id="pp-start" class="pp-primary">▶ 开始</button>
+      <button id="pp-reset">⟲ 重置</button>
+      <span class="pp-clock" id="pp-clock">--:--</span>
+      <span class="pp-spacer"></span>
+      <button id="pp-prev">← 上一页</button>
+      <button id="pp-next-btn">下一页 →</button>
+      <button id="pp-audience">🔗 打开观众窗口</button>
+      <button id="pp-close">✕ 关闭 (p)</button>
+      <span class="pp-hint">同源 http 下双窗口自动同步；file:// 可能不同步，建议用本地服务。</span>
+    </div>`;
+  document.body.appendChild(el);
+  presenterEl = el;
+
+  el.querySelector('#pp-prev').addEventListener('click', () => prev());
+  el.querySelector('#pp-next-btn').addEventListener('click', () => next());
+  el.querySelector('#pp-close').addEventListener('click', () => togglePresenter(false));
+  el.querySelector('#pp-audience').addEventListener('click', openAudience);
+  el.querySelector('#pp-start').addEventListener('click', toggleElapsed);
+  el.querySelector('#pp-reset').addEventListener('click', resetElapsed);
+}
+
+function fmt(ms) {
+  const s = Math.floor(ms / 1000);
+  const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
+  const p2 = (n) => String(n).padStart(2, '0');
+  return (hh > 0 ? p2(hh) + ':' : '') + p2(mm) + ':' + p2(ss);
+}
+function curElapsed() { return elapsedMs + (elapsedRunning ? (performance.now() - elapsedAnchor) : 0); }
+function tickElapsed() {
+  const t = presenterEl && presenterEl.querySelector('#pp-timer');
+  if (t) t.textContent = fmt(curElapsed());
+}
+function toggleElapsed() {
+  const btn = presenterEl.querySelector('#pp-start');
+  if (elapsedRunning) {
+    elapsedMs = curElapsed(); elapsedRunning = false;
+    btn.textContent = '▶ 继续'; btn.classList.add('pp-primary');
+  } else {
+    elapsedAnchor = performance.now(); elapsedRunning = true;
+    btn.textContent = '⏸ 暂停'; btn.classList.remove('pp-primary');
+  }
+  tickElapsed();
+}
+function resetElapsed() {
+  elapsedMs = 0; elapsedRunning = false; elapsedAnchor = 0;
+  const btn = presenterEl.querySelector('#pp-start');
+  if (btn) { btn.textContent = '▶ 开始'; btn.classList.add('pp-primary'); }
+  tickElapsed();
+}
+function tickClock() {
+  const c = presenterEl && presenterEl.querySelector('#pp-clock');
+  if (!c) return;
+  const d = new Date();
+  c.textContent = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function renderPresenter() {
+  if (!presenterEl) return;
+  makePreview(presenterEl.querySelector('#pp-current-pv'), slides[idx]);
+  makePreview(presenterEl.querySelector('#pp-next-pv'), slides[idx + 1] || null, '— 结束 —');
+  const notes = presenterEl.querySelector('#pp-notes');
+  const html = persistedNotes(slides[idx]);
+  notes.innerHTML = html || '';
+  notes.classList.toggle('empty', !html);
+  notes.scrollTop = 0;
+  const cnt = presenterEl.querySelector('#pp-count');
+  const total = fragTotal(slides[idx]);
+  if (cnt) cnt.innerHTML = `<b>${idx + 1}</b> / ${slides.length}`
+    + (total ? ` <span style="color:var(--accent-2)">· 动画 ${fragStep}/${total}</span>` : '');
+  // Next-panel hint: when more fragments remain on THIS slide, the next '→' reveals
+  // an animation rather than turning the page. current-pv already reflects revealed
+  // fragments (the clone inherits their .visible classes), so no extra work there.
+  const nextLbl = presenterEl.querySelector('#pp-next-label');
+  if (nextLbl) nextLbl.textContent = (fragStep < total) ? '▸ 下一步 · 动画' : '下一页 · Next';
+}
+
+function openAudience() {
+  const base = location.href.split('#')[0].split('?')[0];
+  const url = base + '?audience=1#' + (idx + 1);
+  const w = window.open(url, 'repro-audience');
+  syncOut();                       // push current index so a fresh window catches up
+  if (w) { try { w.focus(); } catch (_) {} }
+}
+
+function togglePresenter(force) {
+  if (AUDIENCE) return;            // audience window never shows a console
+  presenterOpen = (typeof force === 'boolean') ? force : !presenterOpen;
+  if (document.body.dataset.edit === '1') presenterOpen = false;
+  if (presenterOpen && !presenterEl) buildPresenter();
+  if (presenterEl) presenterEl.classList.toggle('open', presenterOpen);
+  if (presenterOpen) {
+    renderPresenter();
+    tickClock(); tickElapsed();
+    clockTimer = setInterval(tickClock, 1000);
+    elapsedTimer = setInterval(tickElapsed, 250);
+  } else {
+    clearInterval(clockTimer); clearInterval(elapsedTimer);
+    clockTimer = elapsedTimer = null;
+  }
+}
+
+// Esc closes the console (present-mode only; arrows still navigate while open).
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && presenterOpen && document.body.dataset.edit !== '1') {
+    e.preventDefault(); e.stopPropagation(); togglePresenter(false);
+  }
+});
+window.addEventListener('resize', () => { if (presenterOpen) renderPresenter(); if (overviewOpen) renderOverview(); });
+
+// ===========================================================================
+// JUMP-TO-SLIDE + SEARCH PALETTE ('g' = jump, '/' = search)
+// ---------------------------------------------------------------------------
+// A tiny centered input. In 'jump' mode a number + Enter jumps to that slide
+// (go(n-1)). In 'search' mode, typing filters slides by data-title (case-
+// insensitive, with a visible-text fallback) and shows a short results list;
+// ↑/↓ pick, Enter jumps, Esc closes. Reuses go() for navigation. Present-mode
+// chrome (data-editor-chrome so exportHtml() strips it; hidden while editing via
+// html.editing). Precedence is enforced in the keydown handler (help/overview/
+// pause/edit take priority; '?' help lists both keys). The <input>'s own keydown
+// handler owns all keys while open and stopPropagation()s so nav never fires.
+let paletteOpen = false, paletteMode = null;
+let paletteEl = null, palInput = null, palResults = null;
+let palMatches = [], palSel = 0;
+
+function buildPalette() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');   // stripped on export
+  style.textContent = `
+#deck-palette {
+  position: fixed; inset: 0; z-index: 9999; display: none;
+  align-items: flex-start; justify-content: center;
+  background: rgba(4,7,12,.5); backdrop-filter: blur(3px);
+  font-family: var(--font-body, system-ui);
+}
+#deck-palette.open { display: flex; }
+html.editing #deck-palette { display: none !important; }
+#deck-palette .pl-card {
+  margin-top: 16vh; width: min(560px, 92vw);
+  background: var(--bg-2, #121826); color: var(--ink, #e8edf5);
+  border: 1px solid var(--line, #263145); border-radius: 14px;
+  box-shadow: 0 24px 70px rgba(0,0,0,.55); padding: 14px 16px 12px;
+}
+#deck-palette .pl-input {
+  width: 100%; box-sizing: border-box; font: inherit; font-size: 22px;
+  color: var(--ink, #e8edf5); background: var(--bg-3, #1a2233);
+  border: 1px solid var(--line, #263145); border-radius: 10px;
+  padding: 10px 14px; outline: none;
+}
+#deck-palette .pl-input:focus { border-color: var(--accent, #f0b429); }
+#deck-palette .pl-hint {
+  font-family: var(--font-mono, monospace); font-size: 11px; letter-spacing: .06em;
+  color: var(--ink-faint, #64748b); margin: 8px 2px 0;
+}
+#deck-palette .pl-hint kbd {
+  font-family: var(--font-mono, monospace); color: var(--ink, #e8edf5);
+  background: var(--bg-3, #1a2233); border: 1px solid var(--line, #263145);
+  border-radius: 5px; padding: 2px 5px;
+}
+#deck-palette .pl-results { list-style: none; margin: 10px 0 0; padding: 0; max-height: 46vh; overflow: auto; }
+#deck-palette .pl-item {
+  display: flex; align-items: baseline; gap: 10px; padding: 8px 10px;
+  border-radius: 8px; cursor: pointer; color: var(--ink-dim, #9aa7bd);
+}
+#deck-palette .pl-item:hover { background: var(--bg-3, #1a2233); }
+#deck-palette .pl-item.is-sel { background: var(--bg-3, #1a2233); color: var(--ink, #e8edf5); outline: 1px solid var(--accent-2, #38bdf8); }
+#deck-palette .pl-num { font-family: var(--font-mono, monospace); font-size: 13px; font-weight: 700; color: var(--accent, #f0b429); flex: 0 0 auto; }
+#deck-palette .pl-title { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#deck-palette .pl-empty { padding: 10px; font-size: 14px; color: var(--ink-faint, #64748b); font-style: italic; }
+`;
+  document.head.appendChild(style);
+
+  const el = document.createElement('div');
+  el.id = 'deck-palette';
+  el.setAttribute('data-editor-chrome', '1');
+  el.innerHTML = `
+    <div class="pl-card" role="dialog" aria-modal="true" aria-label="跳转 / 搜索">
+      <input class="pl-input" id="pl-input" type="text" autocomplete="off"
+             spellcheck="false" aria-label="jump or search" />
+      <ul class="pl-results" id="pl-results"></ul>
+      <div class="pl-hint" id="pl-hint"></div>
+    </div>`;
+  document.body.appendChild(el);
+  paletteEl = el;
+  palInput = el.querySelector('#pl-input');
+  palResults = el.querySelector('#pl-results');
+
+  el.addEventListener('click', (e) => { if (e.target === el) closePalette(); });   // backdrop closes
+  // the input owns ALL keys while the palette is open (stopPropagation => no nav behind it)
+  palInput.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.preventDefault(); closePalette(); return; }
+    if (paletteMode === 'jump') {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const n = parseInt(palInput.value.trim(), 10);
+        if (Number.isFinite(n)) go(clamp(n - 1));
+        closePalette();
+      }
+      return;
+    }
+    // search mode
+    if (e.key === 'ArrowDown') { e.preventDefault(); palMove(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); palMove(-1); }
+    else if (e.key === 'Enter') {
+      e.preventDefault();
+      const m = palMatches[palSel];
+      if (m) { go(m.i); closePalette(); }
+    }
+  });
+  palInput.addEventListener('input', () => { if (paletteMode === 'search') renderResults(); });
+}
+
+function renderResults() {
+  const q = palInput.value.trim().toLowerCase();
+  // primary: match slide title; fallback: any visible text on the slide.
+  palMatches = [];
+  slides.forEach((s, i) => {
+    const title = (s.dataset.title || '').toLowerCase();
+    if (!q || title.includes(q) || (s.textContent || '').toLowerCase().includes(q)) {
+      palMatches.push({ i, title: s.dataset.title || `Slide ${i + 1}` });
+    }
+  });
+  palMatches = palMatches.slice(0, 12);
+  palSel = 0;
+  palResults.innerHTML = '';
+  if (!palMatches.length) {
+    const li = document.createElement('li');
+    li.className = 'pl-empty'; li.textContent = '无匹配 · no matches';
+    palResults.appendChild(li);
+    return;
+  }
+  palMatches.forEach((m, k) => {
+    const li = document.createElement('li');
+    li.className = 'pl-item' + (k === palSel ? ' is-sel' : '');
+    li.innerHTML = `<span class="pl-num">${m.i + 1}</span><span class="pl-title"></span>`;
+    li.querySelector('.pl-title').textContent = m.title;
+    li.addEventListener('click', () => { go(m.i); closePalette(); });
+    palResults.appendChild(li);
+  });
+}
+function palMove(delta) {
+  if (!palMatches.length) return;
+  palSel = Math.max(0, Math.min(palMatches.length - 1, palSel + delta));
+  Array.from(palResults.children).forEach((c, k) => c.classList.toggle('is-sel', k === palSel));
+  const cur = palResults.children[palSel];
+  if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: 'nearest' });
+}
+function openPalette(mode) {
+  if (document.body.dataset.edit === '1') return;   // never over the editor
+  if (!paletteEl) buildPalette();
+  paletteMode = mode; paletteOpen = true;
+  paletteEl.classList.add('open');
+  palInput.value = '';
+  palInput.placeholder = (mode === 'jump')
+    ? `跳转到第 N 页 (1–${slides.length}) · jump to slide`
+    : '搜索标题 · search titles…';
+  paletteEl.querySelector('#pl-hint').innerHTML = (mode === 'jump')
+    ? `<kbd>Enter</kbd> 跳转 · <kbd>Esc</kbd> 关闭`
+    : `<kbd>↑</kbd><kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 跳转 · <kbd>Esc</kbd> 关闭`;
+  palResults.style.display = (mode === 'search') ? '' : 'none';
+  palMatches = []; palSel = 0;
+  if (mode === 'search') renderResults(); else palResults.innerHTML = '';
+  palInput.focus();
+}
+function closePalette() {
+  paletteOpen = false; paletteMode = null;
+  if (paletteEl) paletteEl.classList.remove('open');
+  if (palInput) palInput.blur();
+}
+
+// ===========================================================================
+// TOUCH SWIPE — horizontal swipe navigates (left = next, right = prev)
+// ---------------------------------------------------------------------------
+// touchstart/touchend (passive) record the gesture. A swipe navigates only when
+// it clears ~40px horizontally AND is more horizontal than vertical, so a
+// vertical drag to scroll a tall html block still scrolls. Ignored while editing
+// or when any overlay owns the screen; a swipe over a blanked screen resumes.
+// The existing click-half nav is untouched (a tap fires 'click', not a swipe).
+let touchX = 0, touchY = 0, touchActive = false;
+window.addEventListener('touchstart', (e) => {
+  if (!e.touches || e.touches.length !== 1) { touchActive = false; return; }
+  touchActive = true;
+  touchX = e.touches[0].clientX; touchY = e.touches[0].clientY;
+}, { passive: true });
+window.addEventListener('touchend', (e) => {
+  if (!touchActive) return;
+  touchActive = false;
+  if (document.body.dataset.edit === '1') return;        // no swipe-nav while editing
+  if (overviewOpen || helpOpen || paletteOpen || presenterOpen) return;
+  if (pauseMode) { setPause(null); return; }             // blanked: a swipe resumes
+  const t = e.changedTouches && e.changedTouches[0];
+  if (!t) return;
+  const dx = t.clientX - touchX, dy = t.clientY - touchY;
+  if (Math.abs(dx) < 40) return;                          // below swipe threshold
+  if (Math.abs(dx) < Math.abs(dy) * 1.2) return;          // mostly vertical => let it scroll
+  (dx < 0) ? next() : prev();                             // swipe left => next, right => prev
+}, { passive: true });
+
+// ===========================================================================
+// DRAWING / ANNOTATION overlay ('d')  — Slidev-style native freehand layer
+// ---------------------------------------------------------------------------
+// A single fixed full-viewport <svg> sits above the active slide. Strokes are
+// stored PER-SLIDE (keyed by data-sid, falling back to index) and always stay
+// VISIBLE — pressing 'd' only toggles the drawing TOOLS (toolbar + pointer
+// capture), reveal.js/Slidev parity. The overlay uses a 0..1000 viewBox with
+// preserveAspectRatio=none so a NORMALIZED coord (clientX/innerWidth*1000)
+// maps to the same spot regardless of window size or autofit zoom (zoom scales
+// slide CONTENT, not the viewport) — this is why strokes line up across the
+// presenter and #audience windows. vector-effect=non-scaling-stroke keeps line
+// widths constant in px despite the non-uniform viewBox stretch.
+// Strokes broadcast over the EXISTING BroadcastChannel ('repro-deck') so the
+// audience window mirrors annotations live; echo-guarded via applyingRemote.
+// Present-mode chrome (data-editor-chrome="1") => exportHtml() strips it.
+// Optional persistence in localStorage under a DISTINCT key (separate from the
+// editor store) so annotations survive reload.
+const SVGNS = 'http://www.w3.org/2000/svg';
+const DRAW_TOOLS = ['pen', 'highlighter', 'arrow', 'rect', 'ellipse', 'eraser'];
+const DRAW_COLORS = ['#f0b429', '#f87171', '#38bdf8', '#34d399', '#ffffff'];
+const DRAW_LS_KEY = 'repro-deck-drawings::' + DECK_TITLE;
+
+let drawOn = false;                 // are the TOOLS active (capture + toolbar)?
+let drawTool = 'pen';
+let drawColor = DRAW_COLORS[0];
+let drawing = {};                   // { slideKey : [ stroke, ... ] }  in-memory model
+let curStroke = null;               // stroke being drawn right now
+let drawEl = null, toolsEl = null;  // <svg> overlay + toolbar
+let lastLiveSend = 0;
+
+function slideKey(i) {
+  const s = slides[i];
+  return (s && s.dataset.sid) ? s.dataset.sid : ('idx-' + i);
+}
+function curKey() { return slideKey(idx); }
+function strokesFor(key) { return drawing[key] || (drawing[key] = []); }
+
+// ---- persistence (best-effort; distinct key, never touches the editor store) ----
+function loadDrawings() {
+  try {
+    const raw = localStorage.getItem(DRAW_LS_KEY);
+    if (raw) { const d = JSON.parse(raw); if (d && typeof d === 'object') drawing = d; }
+  } catch (_) {}
+}
+let saveTimer = null;
+function saveDrawings() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try { localStorage.setItem(DRAW_LS_KEY, JSON.stringify(drawing)); } catch (_) {}
+  }, 300);
+}
+
+// ---- overlay + toolbar construction (lazy, once) ----
+function buildDraw() {
+  const svg = document.createElementNS(SVGNS, 'svg');
+  svg.id = 'deck-draw';
+  svg.setAttribute('viewBox', '0 0 1000 1000');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('data-editor-chrome', '1');   // stripped on export
+  // arrowhead marker (colour set per-stroke via marker on a group is fiddly; we
+  // instead draw an explicit polygon head so colour always matches the line).
+  document.body.appendChild(svg);
+  drawEl = svg;
+
+  const bar = document.createElement('div');
+  bar.id = 'deck-draw-tools';
+  bar.setAttribute('data-editor-chrome', '1');
+  const toolLabel = { pen: '✎ 笔', highlighter: '⍟ 荧光', arrow: '↗ 箭头', rect: '▭ 矩形', ellipse: '◯ 椭圆', eraser: '⌫ 橡皮' };
+  const btns = DRAW_TOOLS.map(t =>
+    `<button class="dt-btn dt-tool" data-tool="${t}" title="${t}">${toolLabel[t]}</button>`).join('');
+  const sw = DRAW_COLORS.map(c =>
+    `<button class="dt-btn dt-swatch" data-color="${c}" style="background:${c}" title="${c}"></button>`).join('');
+  bar.innerHTML =
+    `<span class="dt-label">绘图</span>${btns}` +
+    `<span class="dt-sep"></span>${sw}` +
+    `<span class="dt-sep"></span>` +
+    `<button class="dt-btn dt-clear" title="清除本页 clear slide">🗑 本页</button>` +
+    `<button class="dt-btn dt-clearall" title="清除全部 clear all">✖ 全部</button>` +
+    `<button class="dt-btn dt-undo" title="撤销 undo (Ctrl/Cmd+Z)">↶</button>`;
+  document.body.appendChild(bar);
+  toolsEl = bar;
+
+  bar.querySelectorAll('.dt-tool').forEach(b =>
+    b.addEventListener('click', () => setTool(b.dataset.tool)));
+  bar.querySelectorAll('.dt-swatch').forEach(b =>
+    b.addEventListener('click', () => setColor(b.dataset.color)));
+  bar.querySelector('.dt-clear').addEventListener('click', () => clearSlide());
+  bar.querySelector('.dt-clearall').addEventListener('click', () => clearAll());
+  bar.querySelector('.dt-undo').addEventListener('click', () => undoStroke());
+
+  svg.addEventListener('pointerdown', drawPointerDown);
+  svg.addEventListener('pointermove', drawPointerMove);
+  svg.addEventListener('pointerup', drawPointerUp);
+  svg.addEventListener('pointercancel', drawPointerUp);
+  syncToolbar();
+}
+
+function syncToolbar() {
+  if (!toolsEl) return;
+  toolsEl.querySelectorAll('.dt-tool').forEach(b =>
+    b.classList.toggle('is-active', b.dataset.tool === drawTool));
+  toolsEl.querySelectorAll('.dt-swatch').forEach(b =>
+    b.classList.toggle('is-active', b.dataset.color === drawColor));
+}
+function setTool(t) {
+  if (!DRAW_TOOLS.includes(t)) return;
+  drawTool = t;
+  if (drawEl) drawEl.classList.toggle('tool-eraser', t === 'eraser');
+  syncToolbar();
+}
+function setColor(c) { drawColor = c; syncToolbar(); }
+
+// ---- coordinate mapping: client px -> normalized viewBox (0..1000) ----
+function toVB(e) {
+  return {
+    x: +( (e.clientX / (window.innerWidth || 1)) * 1000 ).toFixed(2),
+    y: +( (e.clientY / (window.innerHeight || 1)) * 1000 ).toFixed(2),
+  };
+}
+
+// ---- render one stroke to an SVG node ----
+function strokeNode(st) {
+  const stroke = st.color || '#f0b429';
+  if (st.tool === 'rect' || st.tool === 'ellipse') {
+    const [a, b] = st.pts;
+    if (!a || !b) return null;
+    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+    const w = Math.abs(b.x - a.x), h = Math.abs(b.y - a.y);
+    const el = document.createElementNS(SVGNS, st.tool === 'rect' ? 'rect' : 'ellipse');
+    if (st.tool === 'rect') { el.setAttribute('x', x); el.setAttribute('y', y); el.setAttribute('width', w); el.setAttribute('height', h); }
+    else { el.setAttribute('cx', x + w / 2); el.setAttribute('cy', y + h / 2); el.setAttribute('rx', w / 2); el.setAttribute('ry', h / 2); }
+    el.setAttribute('fill', 'none'); el.setAttribute('stroke', stroke);
+    el.setAttribute('stroke-width', 3); el.setAttribute('vector-effect', 'non-scaling-stroke');
+    return el;
+  }
+  if (st.tool === 'arrow') {
+    const [a, b] = st.pts;
+    if (!a || !b) return null;
+    const g = document.createElementNS(SVGNS, 'g');
+    const line = document.createElementNS(SVGNS, 'line');
+    line.setAttribute('x1', a.x); line.setAttribute('y1', a.y);
+    line.setAttribute('x2', b.x); line.setAttribute('y2', b.y);
+    line.setAttribute('stroke', stroke); line.setAttribute('stroke-width', 4);
+    line.setAttribute('stroke-linecap', 'round'); line.setAttribute('vector-effect', 'non-scaling-stroke');
+    g.appendChild(line);
+    // arrowhead in viewBox units (scaled by the line's angle)
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const L = 22, spread = 0.42;
+    const hx1 = b.x - L * Math.cos(ang - spread), hy1 = b.y - L * Math.sin(ang - spread);
+    const hx2 = b.x - L * Math.cos(ang + spread), hy2 = b.y - L * Math.sin(ang + spread);
+    const head = document.createElementNS(SVGNS, 'polygon');
+    head.setAttribute('points', `${b.x},${b.y} ${hx1},${hy1} ${hx2},${hy2}`);
+    head.setAttribute('fill', stroke);
+    g.appendChild(head);
+    return g;
+  }
+  // pen / highlighter: freehand path
+  const pts = st.pts || [];
+  if (!pts.length) return null;
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + p.x + ' ' + p.y).join(' ');
+  const path = document.createElementNS(SVGNS, 'path');
+  path.setAttribute('d', d);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', stroke);
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('vector-effect', 'non-scaling-stroke');
+  if (st.tool === 'highlighter') { path.setAttribute('stroke-width', 18); path.setAttribute('stroke-opacity', '0.38'); }
+  else path.setAttribute('stroke-width', 4);
+  return path;
+}
+
+// ---- (re)render all strokes for the active slide + any live stroke ----
+function renderStrokes() {
+  if (!drawEl) return;
+  drawEl.textContent = '';
+  const list = drawing[curKey()] || [];
+  list.forEach((st, i) => {
+    const n = strokeNode(st);
+    if (n) { n.dataset.i = i; drawEl.appendChild(n); }
+  });
+  if (curStroke) { const n = strokeNode(curStroke); if (n) { n.dataset.live = '1'; drawEl.appendChild(n); } }
+}
+
+// ---- pointer handlers (only fire while tools active => pointer-events:auto) ----
+function drawPointerDown(e) {
+  if (!drawOn) return;
+  e.preventDefault();
+  try { drawEl.setPointerCapture(e.pointerId); } catch (_) {}
+  const p = toVB(e);
+  if (drawTool === 'eraser') { eraseAt(e); return; }
+  curStroke = { tool: drawTool, color: drawColor, pts: [p] };
+  renderStrokes();
+}
+function drawPointerMove(e) {
+  if (!drawOn) return;
+  if (drawTool === 'eraser') { if (e.buttons & 1) eraseAt(e); return; }
+  if (!curStroke) return;
+  const p = toVB(e);
+  if (curStroke.tool === 'arrow' || curStroke.tool === 'rect' || curStroke.tool === 'ellipse') {
+    curStroke.pts[1] = p;                     // 2-point shapes: track the end
+  } else {
+    curStroke.pts.push(p);                    // freehand: append
+  }
+  renderStrokes();
+  const now = Date.now();                      // throttled live mirror to audience
+  if (now - lastLiveSend >= 50) { lastLiveSend = now; postDraw('drawlive', { stroke: curStroke }); }
+}
+function drawPointerUp(e) {
+  if (!drawOn || !curStroke) return;
+  try { drawEl.releasePointerCapture(e.pointerId); } catch (_) {}
+  // discard degenerate strokes (a single tap with no movement)
+  const ok = curStroke.pts.length >= 2 || curStroke.tool === 'eraser';
+  if (ok) strokesFor(curKey()).push(curStroke);
+  curStroke = null;
+  renderStrokes();
+  saveDrawings();
+  postDraw('draw', { strokes: drawing[curKey()] || [] });   // commit full slide state
+}
+function eraseAt(e) {
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  if (!el || !drawEl.contains(el)) return;
+  const host = el.closest('[data-i]');
+  if (!host) return;
+  const i = +host.dataset.i;
+  const list = drawing[curKey()];
+  if (list && i >= 0 && i < list.length) {
+    list.splice(i, 1);
+    renderStrokes(); saveDrawings();
+    postDraw('draw', { strokes: list });
+  }
+}
+function undoStroke() {
+  const list = drawing[curKey()];
+  if (list && list.length) {
+    list.pop(); renderStrokes(); saveDrawings();
+    postDraw('draw', { strokes: list });
+  }
+}
+function clearSlide() {
+  drawing[curKey()] = [];
+  renderStrokes(); saveDrawings();
+  postDraw('draw', { strokes: [] });
+}
+function clearAll() {
+  drawing = {};
+  renderStrokes(); saveDrawings();
+  postDraw('drawall', {});
+}
+
+// ---- sync: reuse the existing 'repro-deck' channel; carry the slide key so the
+// audience applies to the right slide even if its index model matched by sid ----
+function postDraw(kind, extra) {
+  post(Object.assign({ type: kind, key: curKey() }, extra));
+}
+
+function toggleDraw(force) {
+  if (document.body.dataset.edit === '1') return;   // never in edit mode
+  drawOn = (typeof force === 'boolean') ? force : !drawOn;
+  if (!drawEl) buildDraw();
+  document.body.classList.toggle('draw-on', drawOn);
+  drawEl.classList.toggle('drawing', drawOn);
+  toolsEl.classList.toggle('open', drawOn);
+  if (!drawOn) curStroke = null;
+  renderStrokes();
+}
+// expose the broadcast entry point for headless verification/documentation
+window.__reproDeckPostDraw = postDraw;
+
+loadDrawings();
+
+if (slides.length) { fromHash(); enhanceAll(); render(); }
+else console.warn('[deck] no slides found');

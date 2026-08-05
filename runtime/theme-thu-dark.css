@@ -1,0 +1,165 @@
+/* ============================================================
+   RePro Deck — Tsinghua (清华 / THU) Theme · DARK "紫荆夜"
+   Dark violet base with neon-purple glow — the cool/炫酷 sibling
+   of the light Modern 紫荆 theme. Projector-friendly (light text
+   on deep violet). Toggle: dataset.theme = 'thu-dark'.
+   All rules scoped under [data-theme="thu-dark"].
+   Identity: 清华紫 Pantone 259C #660874, lifted to neon for dark bg.
+   ============================================================ */
+
+:root[data-theme="thu-dark"] {
+  --bg:        #0c0713;   /* near-black violet */
+  --bg-2:      #16101f;   /* panel */
+  --bg-3:      #201430;   /* raised */
+  --ink:       #ede8f5;   /* primary text */
+  --ink-dim:   #b3a3c7;   /* muted lavender */
+  --ink-faint: #7d6f92;   /* faint / captions */
+  --line:      #33244a;   /* violet border */
+  --accent:    #c084fc;   /* neon lilac — primary (readable on dark) */
+  --accent-2:  #e879f9;   /* fuchsia — secondary */
+  --accent-3:  #2dd4bf;   /* teal — positive */
+  --danger:    #fb7185;   /* red — negative */
+  --thu-grad:  linear-gradient(100deg, #7c1f9c 0%, #a21caf 35%, #d946ef 70%, #f0abfc 100%);
+  --thu-glow:  rgba(217,70,239,.45);
+}
+
+[data-theme="thu-dark"] html,
+[data-theme="thu-dark"] body { background: var(--bg); color: var(--ink); }
+
+/* deep violet gradient mesh + faint grid */
+[data-theme="thu-dark"] .slide {
+  background:
+    radial-gradient(1100px 620px at 82% -14%, rgba(217,70,239,.20), transparent 56%),
+    radial-gradient(900px 560px at 3% 6%,   rgba(124,31,156,.24),  transparent 55%),
+    radial-gradient(1000px 720px at 60% 122%, rgba(162,28,175,.16), transparent 60%),
+    radial-gradient(rgba(192,132,252,.07) 1px, transparent 1px),
+    var(--bg);
+  background-size: auto, auto, auto, 24px 24px, auto;
+}
+[data-theme="thu-dark"] .slide::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px;
+  background: var(--thu-grad); opacity: .95;
+  box-shadow: 0 0 16px 1px var(--thu-glow);
+}
+
+/* headings: neon gradient text + glowing animated underline */
+[data-theme="thu-dark"] .slide h2 {
+  color: transparent;
+  background: linear-gradient(92deg, #d8b4fe, #e879f9 55%, #f0abfc);
+  -webkit-background-clip: text; background-clip: text;
+  border-bottom: 1px solid var(--line);
+  text-shadow: 0 0 26px rgba(217,70,239,.25);
+}
+[data-theme="thu-dark"] .slide h2::after {
+  height: 4px; width: 120px;
+  background: var(--thu-grad); background-size: 200% 100%;
+  border-radius: 3px; box-shadow: 0 0 16px 2px var(--thu-glow);
+  animation: thu-shimmer 5.5s ease-in-out infinite;
+}
+[data-theme="thu-dark"] .slide h3 { color: var(--accent-2); }
+
+/* text & inline */
+[data-theme="thu-dark"] .slide strong { color: #fff; }
+[data-theme="thu-dark"] .slide em     { color: var(--accent-2); }
+[data-theme="thu-dark"] .slide li::marker { color: var(--accent-2); }
+[data-theme="thu-dark"] .slide code,
+[data-theme="thu-dark"] .m {
+  background: rgba(217,70,239,.12);
+  border: 1px solid var(--line);
+  color: var(--accent);
+}
+
+[data-theme="thu-dark"] .cite { color: var(--accent); opacity: .92; }
+
+/* glass panels on dark */
+[data-theme="thu-dark"] .q,
+[data-theme="thu-dark"] .eq,
+[data-theme="thu-dark"] .kpi {
+  background: rgba(32,20,48,.55);
+  -webkit-backdrop-filter: blur(9px); backdrop-filter: blur(9px);
+  border: 1px solid rgba(217,70,239,.22);
+  box-shadow: 0 12px 34px -14px var(--thu-glow), inset 0 1px 0 rgba(255,255,255,.06);
+}
+[data-theme="thu-dark"] .q {
+  border-left: 4px solid transparent; border-image: var(--thu-grad) 1; color: var(--ink);
+}
+[data-theme="thu-dark"] .q::before { color: var(--accent-2); }
+[data-theme="thu-dark"] .eq { color: #fff; }
+
+[data-theme="thu-dark"] .kpi-num {
+  background: var(--thu-grad);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 0 18px var(--thu-glow));
+}
+
+[data-theme="thu-dark"] .badge {
+  background: linear-gradient(120deg, rgba(217,70,239,.18), rgba(124,31,156,.14));
+  color: var(--accent-2); border: 1px solid rgba(217,70,239,.4);
+}
+
+[data-theme="thu-dark"] .takeaway {
+  background: linear-gradient(90deg, rgba(217,70,239,.20), rgba(124,31,156,.06) 70%, transparent);
+  border-left: 5px solid transparent; border-image: var(--thu-grad) 1;
+  color: #fff; box-shadow: 0 8px 26px -14px var(--thu-glow);
+}
+
+[data-theme="thu-dark"] .note { color: var(--ink-dim); }
+
+/* figures: keep white bg for paper figures, add neon glow frame */
+[data-theme="thu-dark"] figure img,
+[data-theme="thu-dark"] .slide img {
+  border: 1px solid rgba(217,70,239,.3);
+  background: #fff;
+  box-shadow: 0 20px 50px -18px var(--thu-glow);
+}
+[data-theme="thu-dark"] figcaption { color: var(--ink-faint); }
+
+/* tables: neon gradient header, translucent body */
+[data-theme="thu-dark"] table {
+  background: rgba(22,16,31,.7);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border: 1px solid var(--line);
+  box-shadow: 0 14px 38px -18px var(--thu-glow);
+}
+[data-theme="thu-dark"] th,
+[data-theme="thu-dark"] td { border-bottom: 1px solid var(--line); }
+[data-theme="thu-dark"] thead th { background: var(--thu-grad); color: #fff; }
+[data-theme="thu-dark"] tbody tr:nth-child(even) { background: rgba(217,70,239,.05); }
+[data-theme="thu-dark"] tbody tr:hover           { background: rgba(217,70,239,.12); }
+[data-theme="thu-dark"] td strong                { color: var(--accent-3); }
+
+/* title slide: glowing neon headline + atmosphere orb */
+[data-theme="thu-dark"] .slide.title { text-align: center; }
+[data-theme="thu-dark"] .slide.title h1 {
+  color: transparent; background: var(--thu-grad);
+  -webkit-background-clip: text; background-clip: text;
+  filter: drop-shadow(0 0 30px var(--thu-glow));
+}
+[data-theme="thu-dark"] .slide.title h1 .accent {
+  background: linear-gradient(90deg, #f0abfc, #e879f9);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+[data-theme="thu-dark"] .slide.title .subtitle { color: var(--ink-dim); }
+[data-theme="thu-dark"] .slide.title .kicker    { color: var(--accent-2); letter-spacing: .22em; }
+[data-theme="thu-dark"] .slide.title::after {
+  content: ""; position: absolute; z-index: -1;
+  width: 62vw; height: 62vw; max-width: 780px; max-height: 780px;
+  left: 50%; top: 44%; transform: translate(-50%,-50%);
+  background: radial-gradient(circle, rgba(217,70,239,.30), rgba(124,31,156,.12) 45%, transparent 68%);
+  filter: blur(8px); pointer-events: none;
+}
+
+/* chrome */
+[data-theme="thu-dark"] #deck-progress {
+  background: var(--thu-grad); box-shadow: 0 0 14px 2px var(--thu-glow);
+}
+[data-theme="thu-dark"] #deck-counter {
+  color: var(--ink-dim); background: rgba(22,16,31,.7);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+}
+[data-theme="thu-dark"] #deck-counter b { color: var(--accent-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="thu-dark"] .slide h2::after { animation: none; }
+}

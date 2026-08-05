@@ -1,0 +1,55 @@
+/* ============================================================================
+   x-mermaid.css — vendored Mermaid diagram presentation (auto-inlined by build)
+   ----------------------------------------------------------------------------
+   deck.js swaps each ```mermaid source for <div class="mermaid-rendered"> holding
+   an inline <svg>. Mermaid writes its own theme colors INTO the SVG (per-node
+   fills, edge/label colors) so diagrams are self-contained and legible on every
+   deck theme; deck.js also re-renders with a light mermaid theme under
+   [data-theme=thu]/[data-theme=minimal]. This sheet only handles LAYOUT: center
+   the diagram and cap its height so autofit never has to shrink the whole slide
+   to fit a tall graph (and so it never clips under the flex-center + overflow
+   :hidden slide). Keep it minimal — colors belong to mermaid's own theme.
+   ============================================================================ */
+
+.mermaid-rendered {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  margin: 10px 0;
+}
+
+/* Cap the SVG so a diagram fits within the slide viewport; width scales down
+   (mermaid useMaxWidth already sets max-width:100% on the svg, but we enforce a
+   height ceiling too so wide-but-short and tall diagrams both stay on-slide). */
+.mermaid-rendered svg {
+  max-width: 100%;
+  height: auto;
+  max-height: 52vh;
+}
+
+/* NOTE: do NOT override the SVG label font-family here. Mermaid measures node
+   box widths using its configured font (deck.js sets fontFamily to --font-body);
+   overriding the painted font afterwards would desync measurement vs. paint and
+   clip labels. The diagram font is controlled entirely via mermaid.initialize. */
+
+/* Fallback: if a diagram fails to parse, show the source as mono text instead of
+   a blank gap, readable on any theme. */
+.mermaid-rendered.mermaid-error {
+  display: block;
+  white-space: pre-wrap;
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+  color: var(--ink-dim, #9aa7bd);
+  background: var(--bg-2, #121826);
+  border: 1px solid var(--line, #263145);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+/* Pre-render flash guard: hide raw mermaid source until deck.js swaps it. If JS
+   never runs (no mermaid), the source stays hidden rather than dumping code. */
+pre.mermaid:not([data-mermaid-done]),
+div.mermaid:not([data-mermaid-done]) {
+  visibility: hidden;
+}

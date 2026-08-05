@@ -1,0 +1,58 @@
+/* ============================================================================
+ * x-codestep.css — Slidev-style CODE LINE-HIGHLIGHT STEPPING, native, ZERO-dep.
+ * ----------------------------------------------------------------------------
+ * A `<pre data-line-steps="1|2-5|all"><code>…</code></pre>` opts in. deck.js
+ * highlights the block (highlight.js), then wraps every SOURCE line in a
+ * `<span class="hl-line">`. The block joins the slide's step timeline alongside
+ * element fragments: each pipe-group is one forward step. Stepping only toggles
+ * classes on these spans (`.is-active` / `.hl-dim`) — NO layout change, so
+ * autofit never reflows between steps and lines never disappear (dim = reduced
+ * opacity, never display:none), keeping the exported final state fully readable.
+ *
+ * build.py auto-inlines runtime/x-*.css, so this survives present + standalone
+ * HTML export automatically. Everything is theme-agnostic (colors from the
+ * theme CSS custom properties) so it reads on all 4 themes.
+ * ========================================================================== */
+
+/* Each source line becomes its own block row so a full-width tint + a left
+ * accent bar can render. margin/padding-left pull the bar toward the code's
+ * left padding edge without shifting the glyphs. */
+.slide pre[data-line-steps] code .hl-line {
+  display: block;
+  border-left: 3px solid transparent;
+  margin: 0 -1.1em;               /* cancel the code's horizontal padding … */
+  padding: 0 1.1em 0 calc(1.1em - 3px); /* … then restore it (minus the bar width) */
+  border-radius: 2px;
+  transition: opacity .28s ease, background-color .28s ease, border-color .28s ease, filter .28s ease;
+}
+
+/* Neutral (step 0 / not stepping / export): every line plain & fully visible. */
+
+/* Dimmed = lines outside the current group. Still visible, just receded. */
+.slide pre[data-line-steps].is-stepping .hl-line.hl-dim {
+  opacity: .34;
+  filter: saturate(.55);
+}
+
+/* Active = lines in the current group: accent left-bar + subtle brightened tint. */
+.slide pre[data-line-steps].is-stepping .hl-line.is-active {
+  opacity: 1;
+  border-left-color: var(--accent, #f0b429);
+  background: color-mix(in srgb, var(--accent, #f0b429) 15%, transparent);
+}
+/* Fallback for engines without color-mix(): a fixed low-alpha amber wash. */
+@supports not (background: color-mix(in srgb, red, blue)) {
+  .slide pre[data-line-steps].is-stepping .hl-line.is-active {
+    background: rgba(240, 180, 41, .14);
+  }
+}
+
+/* While EDITING, show the code neutral (all lines lit) so authors see everything. */
+html.editing .slide pre[data-line-steps] .hl-line {
+  opacity: 1 !important;
+  filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slide pre[data-line-steps] code .hl-line { transition: opacity .12s linear; }
+}

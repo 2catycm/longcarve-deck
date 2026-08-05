@@ -1,0 +1,1918 @@
+// RePro Deck — in-browser EDIT MODE (方案B runtime, works alongside deck.js).
+// Vanilla ES module, ZERO deps, file:// safe (no fetch / CORS / network).
+//
+// Maps 1:1 to presenter/doc/技术需求.md:
+//   编辑模式 (edit mode):
+//     · 分页面     — filmstrip sidebar: add / delete / duplicate / drag-reorder slides
+//     · markdown   — "＋Markdown" block; type/paste raw markdown, live-rendered
+//     · 拖拽       — drag markdown / image / html blocks to any position (pointer events)
+//     · 粘贴图片   — clipboard image -> FileReader -> data-URL <img> block, draggable
+//     · 局部html块 — "＋HTML" block; textarea injected as innerHTML (AI animations/demos)
+//   演示模式 (present mode): deck.js paginates; present looks identical when edit is off.
+//   可被 AI 编辑: everything is plain data-URL/markdown/HTML string in localStorage + JSON.
+//   本机/异地可运行: pure static file, export a self-contained present-only .html.
+//
+// -------------------------------------------------------------------------
+// IMPORTANT — load order: build.py inlines THIS module BEFORE deck.js, so the
+// structural slide reconstruction below runs first and deck.js then captures
+// the final <section class="slide"> set (correct nav + counter).
+// -------------------------------------------------------------------------
+//
+// PERSISTENCE SCHEMA  (localStorage key = "repro-deck-edits::" + <deck title>)
+// JSON value:
+//   {
+//     "version": 2,
+//     "deckTitle": "<stable deck id (title-slide h1)>",
+//     "theme": "" | "thu" | "minimal",      // persisted theme choice
+//     "order":  ["<sid>", ...] | undefined,  // full slide order; undefined = natural
+//     "created": { "<sid>": "<outerHTML>" }, // HTML for NEW / DUPLICATED slides only
+//     "slides": {                            // per-slide edits, keyed by STABLE sid
+//       "<sid>": {
+//         "layout": "default"|"two-cols"|"image-right"|… // named semantic layout
+//         "texts":  { "<eid>": "<innerHTML override>" },  // inline contenteditable edits
+//         "blocks": [                                       // free-layout blocks
+//           { "id","type":"markdown|image|html", "content"|"src",
+//             "x","y","w","h" }
+//         ]
+//       }
+//     }
+//   }
+// Stable ids:
+//   · built slides (from build.py) get data-sid = "b0","b1",… by initial DOM order.
+//   · new/duplicated slides get data-sid = "n<base36>"; their HTML lives in `created`.
+//   · text elements get data-eid = "<sid>:<n>" (n = order within the slide).
+// Deleting a built slide = it is simply omitted from `order`.
+// All persistence is AUTOMATIC (debounced), keyed by deck title — no manual save.
+
+// ===========================================================================
+// 0. Stable deck identity + store load
+// ===========================================================================
+const DECK_TITLE = (() => {
+  const h1 = document.querySelector('.slide.title h1');
+  return (h1 ? h1.textContent : 'RePro Deck').trim().replace(/\s+/g, ' ').slice(0, 120);
+})();
+const LS_KEY = 'repro-deck-edits::' + DECK_TITLE;
+const RESUME_KEY = 'repro-deck-resume-edit';   // sessionStorage flag to re-enter edit after reload
+
+function emptyStore() {
+  return { version: 2, deckTitle: DECK_TITLE, theme: '', order: undefined, created: {}, slides: {} };
+}
+
+let store = emptyStore();
+let hadLocalStore = false;
+try {
+  const raw = localStorage.getItem(LS_KEY);
+  if (raw) { store = Object.assign(emptyStore(), JSON.parse(raw)); hadLocalStore = true; }
+} catch (err) { console.warn('[editor] load failed, starting fresh:', err); }
+// Baked edits: build.py inlines deck/edits.json as <script id="deck-baked-edits"
+// type="application/json">. They seed the store when there is no localStorage copy
+// (e.g. a fresh headless-Chrome profile during PDF/PNG export) and WIN over
+// localStorage when strictly newer (savedAt) — e.g. the file was edited on disk.
+try {
+  const baked = document.getElementById('deck-baked-edits');
+  const rawBaked = baked ? baked.textContent.trim() : '';
+  if (rawBaked) {
+    const b = JSON.parse(rawBaked);
+    if (b && typeof b === 'object' && b.deckTitle === DECK_TITLE &&
+        (!hadLocalStore || (b.savedAt || 0) > (store.savedAt || 0))) {
+      store = Object.assign(emptyStore(), b);
+      console.info('[editor] using baked edits (savedAt=%s)', new Date(b.savedAt || 0).toISOString());
+    }
+  }
+} catch (err) { console.warn('[editor] baked edits ignored:', err); }
+store.created ||= {};
+store.slides ||= {};
+
+let saveTimer = null;
+let suppressHistory = false;            // true while restoring an undo/redo snapshot (no re-record)
+function save() {                       // debounced automatic persistence
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    store.savedAt = Date.now();
+    try { localStorage.setItem(LS_KEY, JSON.stringify(store)); }
+    catch (err) { console.warn('[editor] save failed:', err); }
+    pushToDisk();
+    if (!suppressHistory) recordHistory();   // one coalesced history entry per settled change
+  }, 200);
+}
+function saveNow() {
+  clearTimeout(saveTimer);
+  store.savedAt = Date.now();
+  try { localStorage.setItem(LS_KEY, JSON.stringify(store)); }
+  catch (err) { console.warn('[editor] save failed:', err); }
+  pushToDisk();
+  if (!suppressHistory) recordHistory();     // discrete op -> immediate history entry
+}
+
+// ---------------------------------------------------------------------------
+// Disk persistence: when the deck is served by serve.py (http://), every save is
+// also PUT to /__save_edits__ which writes deck/edits.json next to index.html.
+// build.py bakes that file back into index.html, so headless PDF/PNG export (a
+// fresh browser profile with empty localStorage) still sees the user's edits.
+// On file:// there is no server: edits stay in localStorage only (indicator).
+// ---------------------------------------------------------------------------
+const HTTP_SERVED = /^https?:$/.test(location.protocol);
+let diskState = HTTP_SERVED ? 'idle' : 'local';   // idle|saving|saved|error|local
+let diskTimer = null;
+function setDiskState(s) { diskState = s; renderDiskDot(); }
+function renderDiskDot() {
+  if (!toolbar || !toolbar._diskDot) return;
+  const [txt, color] = {
+    local:  ['仅浏览器缓存 (file:// 未写盘)', '#9aa7bd'],
+    idle:   ['已连接 serve.py',               '#9aa7bd'],
+    saving: ['写盘…',                         '#f0b429'],
+    saved:  ['✓ 已写盘 edits.json',           '#34d399'],
+    error:  ['✗ 写盘失败 (serve.py 未运行?)', '#f87171'],
+  }[diskState] || ['', '#9aa7bd'];
+  toolbar._diskDot.textContent = txt;
+  toolbar._diskDot.style.color = color;
+}
+function pushToDisk() {
+  if (!HTTP_SERVED) return;
+  clearTimeout(diskTimer);
+  setDiskState('saving');
+  diskTimer = setTimeout(() => {
+    fetch('__save_edits__', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(store),
+    }).then((r) => setDiskState(r.ok ? 'saved' : 'error'))
+      .catch(() => setDiskState('error'));
+  }, 300);
+}
+
+// ===========================================================================
+// 1. Slide identity + STRUCTURAL reconstruction (runs before deck.js captures)
+// ===========================================================================
+// Slides are direct children of <body> (build.py). We keep them there and, when
+// a persisted order exists, physically reorder / add / remove DOM nodes so that
+// document.querySelectorAll('section.slide') (used by deck.js) is authoritative.
+
+function liveSlides() { return Array.from(document.querySelectorAll('section.slide')); }
+const sidOf = (slide) => slide.dataset.sid;
+
+// Insert a slide node into the body just before the first <script> (keeps slides
+// grouped ahead of the runtime scripts; DOM order = navigation order).
+function slideAnchor() { return document.querySelector('body > script'); }
+
+function nodeFromHTML(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  const node = tpl.content.querySelector('section.slide');
+  return node ? document.importNode(node, true) : null;
+}
+
+(function reconstructStructure() {
+  // 1a. Assign stable ids to freshly-built slides (by their natural DOM order).
+  const built = liveSlides();
+  built.forEach((s, i) => { if (!s.dataset.sid) s.dataset.sid = 'b' + i; });
+  const builtBySid = new Map(built.map((s) => [s.dataset.sid, s]));
+
+  // 1b. If a persisted order exists, materialise it. Otherwise leave natural order
+  //     (order is initialised lazily when the first structural edit happens).
+  if (Array.isArray(store.order) && store.order.length) {
+    const anchor = slideAnchor();
+    const desired = [];
+    for (const sid of store.order) {
+      let node = builtBySid.get(sid);
+      if (!node && store.created[sid]) {
+        node = nodeFromHTML(store.created[sid]);
+        if (node) node.dataset.sid = sid;
+      }
+      if (node) desired.push(node);
+    }
+    if (desired.length) {
+      // Remove built slides that are no longer referenced (deleted).
+      const keep = new Set(desired);
+      built.forEach((s) => { if (!keep.has(s)) s.remove(); });
+      // Re-insert every desired slide in order, just before the scripts.
+      desired.forEach((node) => document.body.insertBefore(node, anchor));
+      // Present-mode 'active' must live on exactly one slide (deck.js re-renders anyway).
+      desired.forEach((n, i) => n.classList.toggle('active', i === 0 && n.classList.contains('title')));
+    }
+  }
+})();
+
+// Authoritative live list AFTER reconstruction (deck.js will capture the same set).
+let slides = liveSlides();
+if (!slides.length) console.warn('[editor] no slides; editor idle');
+
+function ensureOrder() {                 // lazily snapshot current order into the store
+  if (!Array.isArray(store.order)) store.order = liveSlides().map(sidOf);
+  return store.order;
+}
+function slideStoreBySid(sid) {
+  if (!store.slides[sid]) store.slides[sid] = { texts: {}, blocks: [] };
+  const s = store.slides[sid];
+  s.texts ||= {}; s.blocks ||= [];
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// Named semantic layouts (Slidev-style). The choice is a single class
+// `layout-<name>` on the slide element (styled by runtime/x-layouts.css). It
+// lives on the DOM node -> survives present + standalone export automatically.
+// ---------------------------------------------------------------------------
+const LAYOUTS = [
+  ['default', '默认 Default'], ['two-cols', '双栏 Two-cols'],
+  ['image-left', '图左 Image-left'], ['image-right', '图右 Image-right'],
+  ['center', '居中 Center'], ['quote', '引用 Quote'],
+  ['section', '章节 Section'], ['statement', '声明 Statement'],
+  ['cover', '封面 Cover'],
+];
+const LAYOUT_NAMES = LAYOUTS.map((l) => l[0]);
+function layoutOf(slide) {                // current layout class on a slide element
+  for (const n of LAYOUT_NAMES) if (n !== 'default' && slide.classList.contains('layout-' + n)) return n;
+  return 'default';
+}
+function applyLayoutClass(slide, layout) {  // remove any layout-* then add the chosen one
+  LAYOUT_NAMES.forEach((n) => slide.classList.remove('layout-' + n));
+  slide.classList.add('layout-' + (layout || 'default'));
+}
+function applyLayouts() {                  // boot/restore: apply each slide's persisted layout
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (s && s.layout) applyLayoutClass(slide, s.layout);
+  });
+}
+function setSlideLayout(layout) {          // toolbar handler: set current slide's layout
+  const slide = liveSlides()[editIdx];
+  if (!slide) return;
+  const sid = sidOf(slide);
+  slideStoreBySid(sid).layout = layout || 'default';
+  applyLayoutClass(slide, layout);
+  saveNow();
+  updateStage();
+}
+
+// ===========================================================================
+// 2. Editor-only CSS (present mode untouched; chrome stripped on export)
+// ===========================================================================
+(function injectStyle() {
+  // Structural CSS — MUST survive export (positions free blocks in present mode).
+  const structural = `
+  .edit-overlay { position:absolute; inset:0; pointer-events:none; z-index:5; }
+  .edit-block { position:absolute; top:0; left:0; pointer-events:none; }
+  .edit-block .eb-body img { max-width:100%; display:block; border-radius:10px; }
+  /* an authored element that has been PROMOTED to a free block becomes an invisible,
+     SPACE-PRESERVING placeholder in-flow (present + export): its content now lives in
+     the free block at its dragged spot, but the original box still occupies its natural
+     size so siblings below DON'T reflow/collapse upward at the moment of promotion, and
+     autofit still measures the full slide height. visibility:hidden keeps the layout
+     box while rendering nothing and disabling pointer interaction. Descendants are also
+     forced hidden so nothing (e.g. a child that set visibility:visible) leaks through. */
+  .promoted-hidden, .promoted-hidden * { visibility:hidden !important; }
+  .promoted-hidden { pointer-events:none !important; }
+  `;
+  const sEl = document.createElement('style');
+  sEl.id = 'deck-block-css';
+  sEl.textContent = structural;
+  document.head.appendChild(sEl);
+
+  // Edit-only chrome CSS — stripped on export (tagged data-editor-chrome).
+  const chrome = `
+  /* --- PowerPoint-like edit "stage": the active slide is shrunk into the free
+     rectangle = viewport minus the top toolbar and left filmstrip (+gap), so no
+     chrome ever occludes it. Vars are recomputed by updateStage(). Present mode
+     is untouched (rules are html.editing-scoped AND this <style> is stripped on
+     export). Aspect ratio matches the live viewport for a faithful render. */
+  html.editing section.slide.active {
+    transform: var(--stage-transform, none);
+    transform-origin: 0 0;
+    transition: none;
+    outline: 1px solid var(--line, #263145);
+    box-shadow: 0 18px 60px rgba(0,0,0,.5);
+  }
+  html.editing { background: rgba(0,0,0,.35); }
+  .edit-block.interactive { pointer-events:auto; }
+  html.editing .edit-block { outline:1px dashed rgba(56,189,248,.55); }
+  html.editing .edit-block.dragging { outline:2px solid var(--accent,#f0b429); }
+  /* --- block SELECTION outline (PowerPoint-style). Editor-only chrome (this <style>
+     is stripped on export), so selection never leaks into present/export. --- */
+  html.editing .edit-block.eb-selected {
+    outline:2px solid var(--accent,#f0b429); outline-offset:2px;
+    box-shadow:0 0 0 2px rgba(240,180,41,.30), 0 10px 28px rgba(0,0,0,.45);
+  }
+  .eb-handle {
+    display:none; position:absolute; top:-26px; left:0; gap:4px;
+    align-items:center; font:600 12px/1 ui-monospace,monospace;
+    color:#0c1017; background:var(--accent,#f0b429); padding:3px 6px;
+    border-radius:6px; cursor:grab; user-select:none; white-space:nowrap;
+  }
+  html.editing .edit-block.interactive .eb-handle { display:inline-flex; }
+  .eb-handle .eb-btn {
+    border:none; background:rgba(0,0,0,.18); color:#0c1017; cursor:pointer;
+    font-size:12px; line-height:1; padding:2px 5px; border-radius:4px; margin-left:2px;
+  }
+  /* --- PowerPoint-style resize handles (8 grips: 4 corners + 4 edges). Only on the
+     interactive block in edit mode; data-editor-chrome -> stripped on export. --- */
+  .eb-rs {
+    display:none; position:absolute; width:11px; height:11px; box-sizing:border-box;
+    background:var(--accent,#f0b429); border:1px solid #0c1017; border-radius:2px;
+    z-index:7; touch-action:none;
+  }
+  html.editing .edit-block.interactive > .eb-rs { display:block; }
+  .eb-rs-nw { top:-6px; left:-6px;                 cursor:nwse-resize; }
+  .eb-rs-n  { top:-6px; left:50%; margin-left:-6px; cursor:ns-resize; }
+  .eb-rs-ne { top:-6px; right:-6px;                cursor:nesw-resize; }
+  .eb-rs-e  { top:50%; right:-6px; margin-top:-6px; cursor:ew-resize; }
+  .eb-rs-se { bottom:-6px; right:-6px;             cursor:nwse-resize; }
+  .eb-rs-s  { bottom:-6px; left:50%; margin-left:-6px; cursor:ns-resize; }
+  .eb-rs-sw { bottom:-6px; left:-6px;              cursor:nesw-resize; }
+  .eb-rs-w  { top:50%; left:-6px; margin-top:-6px;  cursor:ew-resize; }
+  html.editing [contenteditable="true"].editable-text {
+    outline:1px dotted rgba(56,189,248,.5); outline-offset:3px; border-radius:4px;
+  }
+  html.editing [contenteditable="true"].editable-text:focus {
+    outline:2px solid var(--accent-2,#38bdf8);
+  }
+
+  /* --- speaker notes (edit mode): draggable + editable card --- */
+  html.editing aside.notes.notes-editing { position:relative; }
+  html.editing aside.notes.notes-editing .notes-body {
+    min-height:1.1em; cursor:text; outline:1px dotted rgba(56,189,248,.5); outline-offset:3px; border-radius:4px;
+  }
+  html.editing aside.notes.notes-editing .notes-body:focus { outline:2px solid var(--accent-2,#38bdf8); }
+  html.editing aside.notes.notes-editing.dragging { outline:2px solid var(--accent,#f0b429); }
+  .notes-handle {
+    position:absolute; top:-24px; right:0; display:inline-flex; align-items:center;
+    font:600 11px/1 ui-monospace,monospace; color:#0c1017;
+    background:var(--accent-2,#38bdf8); padding:3px 7px; border-radius:6px;
+    cursor:grab; user-select:none; white-space:nowrap; z-index:6;
+  }
+  .notes-handle:active { cursor:grabbing; }
+
+  /* --- toolbar --- */
+  #deck-toolbar {
+    position:fixed; top:12px; left:50%; transform:translateX(-50%);
+    display:none; gap:6px; align-items:center; z-index:400; flex-wrap:wrap;
+    max-width:94vw; justify-content:center;
+    background:rgba(18,24,38,.94); border:1px solid var(--line,#263145);
+    border-radius:14px; padding:6px 10px; backdrop-filter:blur(8px);
+    box-shadow:0 10px 30px rgba(0,0,0,.5);
+  }
+  #deck-toolbar .tb-tag {
+    font:700 11px/1 ui-monospace,monospace; letter-spacing:.15em;
+    color:#0c1017; background:var(--accent,#f0b429); padding:5px 8px; border-radius:8px;
+  }
+  #deck-toolbar button, #deck-toolbar select {
+    font:600 13px/1 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
+    background:var(--bg-3,#1a2233); border:1px solid var(--line,#263145);
+    border-radius:8px; padding:6px 10px; cursor:pointer;
+  }
+  #deck-toolbar button:hover { border-color:var(--accent-2,#38bdf8); color:#fff; }
+  #deck-toolbar .tb-sep { width:1px; align-self:stretch; background:var(--line,#263145); margin:2px 3px; }
+
+  /* --- filmstrip sidebar (分页面) --- */
+  #deck-filmstrip {
+    position:fixed; top:0; left:0; bottom:0; width:186px; z-index:390;
+    display:none; flex-direction:column; gap:8px; padding:64px 10px 14px;
+    background:rgba(12,16,23,.92); border-right:1px solid var(--line,#263145);
+    overflow-y:auto; backdrop-filter:blur(8px);
+  }
+  html.editing #deck-filmstrip { display:flex; }
+  html.editing.fs-hidden #deck-filmstrip { display:none; }
+  #deck-filmstrip .fs-add {
+    font:600 13px/1 ui-sans-serif,system-ui; color:#0c1017;
+    background:var(--accent,#f0b429); border:none; border-radius:8px;
+    padding:8px; cursor:pointer;
+  }
+  .fs-card {
+    position:relative; border:1px solid var(--line,#263145); border-radius:10px;
+    background:var(--bg-2,#121826); padding:8px 8px 8px 26px; cursor:pointer;
+    color:var(--ink,#e8edf5); font:600 12px/1.3 ui-sans-serif,system-ui;
+    min-height:44px; user-select:none;
+  }
+  .fs-card:hover { border-color:var(--accent-2,#38bdf8); }
+  .fs-card.current { border-color:var(--accent,#f0b429); box-shadow:0 0 0 1px var(--accent,#f0b429); }
+  .fs-card.drop-before { box-shadow:0 -3px 0 var(--accent-2,#38bdf8); }
+  .fs-card.drop-after  { box-shadow:0 3px 0 var(--accent-2,#38bdf8); }
+  .fs-card .fs-idx {
+    position:absolute; left:6px; top:7px; font:700 11px/1 ui-monospace,monospace;
+    color:var(--accent,#f0b429);
+  }
+  .fs-card .fs-title { display:block; margin-bottom:4px; color:#fff; }
+  .fs-card .fs-sub { display:block; color:var(--ink-dim,#9aa7bd); font-weight:400; font-size:11px; }
+  .fs-card .fs-ops { display:flex; gap:4px; margin-top:6px; }
+  .fs-card .fs-ops button {
+    flex:1; font:600 11px/1 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
+    background:var(--bg-3,#1a2233); border:1px solid var(--line,#263145);
+    border-radius:6px; padding:4px; cursor:pointer;
+  }
+  .fs-card .fs-ops button:hover { border-color:var(--accent-2,#38bdf8); color:#fff; }
+
+  /* --- block content editor panel (markdown / html raw source) --- */
+  #deck-blockedit {
+    position:fixed; right:16px; bottom:16px; width:min(440px,90vw); z-index:410;
+    display:none; flex-direction:column; gap:8px; padding:12px;
+    background:rgba(18,24,38,.97); border:1px solid var(--line,#263145);
+    border-radius:12px; box-shadow:0 16px 44px rgba(0,0,0,.55);
+  }
+  #deck-blockedit header {
+    display:flex; justify-content:space-between; align-items:center;
+    font:700 12px/1 ui-monospace,monospace; letter-spacing:.1em;
+    color:var(--accent,#f0b429);
+  }
+  #deck-blockedit textarea {
+    width:100%; min-height:180px; resize:vertical; font:13px/1.5 ui-monospace,monospace;
+    color:var(--ink,#e8edf5); background:var(--bg,#0c1017);
+    border:1px solid var(--line,#263145); border-radius:8px; padding:10px;
+  }
+  #deck-blockedit .be-row { display:flex; gap:8px; justify-content:flex-end; }
+  #deck-blockedit button {
+    font:600 13px/1 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
+    background:var(--bg-3,#1a2233); border:1px solid var(--line,#263145);
+    border-radius:8px; padding:7px 12px; cursor:pointer;
+  }
+  #deck-blockedit button.primary { background:var(--accent,#f0b429); color:#0c1017; border-color:transparent; }
+
+  /* --- floating "promote to free block" affordance (follows hovered authored el) --- */
+  #deck-promote-btn {
+    position:fixed; display:none; z-index:420; align-items:center; gap:4px;
+    font:700 12px/1 ui-sans-serif,system-ui; color:#0c1017;
+    background:var(--accent-2,#38bdf8); border:none; border-radius:7px;
+    padding:5px 9px; cursor:pointer; box-shadow:0 4px 14px rgba(0,0,0,.4);
+    white-space:nowrap; user-select:none;
+  }
+  #deck-promote-btn:hover { background:var(--accent,#f0b429); }
+  html.editing [data-pid]:not(.promoted-hidden):hover { outline:1px dashed rgba(56,189,248,.35); outline-offset:2px; }
+  `;
+  const cEl = document.createElement('style');
+  cEl.dataset.editorChrome = '1';       // stripped on export
+  cEl.textContent = chrome;
+  document.head.appendChild(cEl);
+})();
+
+// ===========================================================================
+// 3. TINY self-contained Markdown parser
+//    headings #/##/### · ul/ol · **bold** · *italic* · `code` · ```fences```
+//    [links](url) · paragraphs · --- hr
+// ===========================================================================
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function inlineMd(s) {
+  s = escapeHtml(s);
+  s = s.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,
+    (_, t, h) => `<a href="${h}" target="_blank" rel="noopener">${t}</a>`);
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>');
+  return s;
+}
+function renderMarkdown(md) {
+  const lines = String(md).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let list = null;                       // 'ul' | 'ol'
+  let fence = null;                      // buffer while inside ``` fence
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  for (const raw of lines) {
+    // fenced code block
+    const fenceMark = /^\s*```(.*)$/.exec(raw);
+    if (fence !== null) {
+      if (fenceMark) { out.push(`<pre><code>${escapeHtml(fence.join('\n'))}</code></pre>`); fence = null; }
+      else fence.push(raw);
+      continue;
+    }
+    if (fenceMark) { closeList(); fence = []; continue; }
+
+    const line = raw.replace(/\s+$/, '');
+    let m;
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {        // horizontal rule
+      closeList(); out.push('<hr>');
+    } else if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {      // headings
+      closeList(); out.push(`<h${m[1].length}>${inlineMd(m[2])}</h${m[1].length}>`);
+    } else if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) {      // unordered list
+      if (list !== 'ul') { closeList(); list = 'ul'; out.push('<ul>'); }
+      out.push(`<li>${inlineMd(m[1])}</li>`);
+    } else if ((m = /^\s*\d+[.)]\s+(.*)$/.exec(line))) {    // ordered list
+      if (list !== 'ol') { closeList(); list = 'ol'; out.push('<ol>'); }
+      out.push(`<li>${inlineMd(m[1])}</li>`);
+    } else if (line.trim() === '') {                        // blank -> break
+      closeList();
+    } else {                                                // paragraph
+      closeList(); out.push(`<p>${inlineMd(line)}</p>`);
+    }
+  }
+  if (fence !== null) out.push(`<pre><code>${escapeHtml(fence.join('\n'))}</code></pre>`);
+  closeList();
+  return out.join('\n');
+}
+
+// ===========================================================================
+// 4. Free-layout blocks (markdown / image / html) — per-slide overlay + drag
+// ===========================================================================
+let editing = false;
+let editIdx = 0;                          // editor's own "current slide" pointer
+let structureDirty = false;               // set when slide add/delete/dup/reorder happens
+const overlays = new Map();               // slide element -> overlay div
+
+function overlayFor(slide) {
+  let ov = overlays.get(slide);
+  if (!ov || !slide.contains(ov)) {
+    ov = slide.querySelector('.edit-overlay');
+    if (!ov) {
+      ov = document.createElement('div');
+      ov.className = 'edit-overlay';
+      ov.dataset.editorChrome = 'layer'; // kept in export (holds real blocks)
+      slide.appendChild(ov);
+    }
+    overlays.set(slide, ov);
+  }
+  return ov;
+}
+
+let uid = Date.now();
+const nextId = () => 'b' + (++uid).toString(36);
+
+function renderBlock(slide, sid, model) {
+  const ov = overlayFor(slide);
+  let el = ov.querySelector(`[data-bid="${model.id}"]`);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'edit-block';
+    el.dataset.bid = model.id;
+    ov.appendChild(el);
+    attachDrag(el, slide, sid, model);
+  }
+  el.dataset.type = model.type;
+  el.style.transform = `translate(${model.x || 0}px, ${model.y || 0}px)`;
+  if (model.w) el.style.width = model.w + 'px';
+  if (model.h) el.style.height = model.h + 'px';
+
+  let body = el.querySelector('.eb-body');
+  if (!body) { body = document.createElement('div'); body.className = 'eb-body'; el.appendChild(body); }
+
+  if (model.type === 'markdown')   body.innerHTML = renderMarkdown(model.content || '');
+  else if (model.type === 'image') body.innerHTML = `<img src="${model.src || ''}" alt="">`;
+  else if (model.type === 'html')  body.innerHTML = model.content || ''; // raw HTML injection
+  // promoted authored elements are html blocks whose INNER text stays editable in edit mode
+  // (drag is via the handle; attachDrag already ignores pointerdown on a contenteditable body).
+  if (model.promoted != null && editing) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
+  else if (model.promoted != null) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
+  if (editing) decorateBlock(el, slide, sid, model);
+  el.classList.toggle('interactive', editing);
+  return el;
+}
+
+function decorateBlock(el, slide, sid, model) {
+  addResizeHandles(el, slide, sid, model);
+  if (el.querySelector('.eb-handle')) return;
+  const handle = document.createElement('div');
+  handle.className = 'eb-handle'; handle.dataset.editorChrome = '1';
+  handle.textContent = '⠿ ' + model.type;
+
+  const editBtn = document.createElement('button');
+  editBtn.className = 'eb-btn'; editBtn.dataset.editorChrome = '1'; editBtn.textContent = '✎';
+  editBtn.title = 'Edit content';
+  editBtn.addEventListener('click', (ev) => { ev.stopPropagation(); openBlockEditor(slide, sid, model, el); });
+
+  const delBtn = document.createElement('button');
+  delBtn.className = 'eb-btn'; delBtn.dataset.editorChrome = '1'; delBtn.textContent = '✕';
+  delBtn.title = 'Delete block';
+  delBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    if (selectedBlockEl === el) clearSelection();
+    const s = slideStoreBySid(sid);
+    s.blocks = s.blocks.filter((b) => b.id !== model.id);
+    el.remove(); save();
+  });
+
+  if (model.promoted != null) {                 // promoted block -> offer "demote back to flow"
+    handle.textContent = '⠿ 促';                 // (clears the default label + re-adds buttons)
+    const demBtn = document.createElement('button');
+    demBtn.className = 'eb-btn'; demBtn.dataset.editorChrome = '1'; demBtn.textContent = '⤵';
+    demBtn.title = '收回流内 (demote back to flow)';
+    demBtn.addEventListener('click', (ev) => { ev.stopPropagation(); demoteBlock(slide, sid, model, el); });
+    handle.append(editBtn, delBtn, demBtn);
+  } else {
+    handle.append(editBtn, delBtn);
+  }
+  el.prepend(handle);
+}
+
+// Pointer-events drag: translate block, persist final x/y.
+function attachDrag(el, slide, sid, model) {
+  let startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false;
+  el.addEventListener('pointerdown', (e) => {
+    if (!editing) return;
+    if (e.target.closest('.eb-btn')) return;
+    if (e.target.closest('.eb-rs')) return;                 // resize grips handle their own pointer
+    if (e.target.closest('.eb-body') && e.target.isContentEditable) return;
+    dragging = true;
+    startX = e.clientX; startY = e.clientY;
+    baseX = model.x || 0; baseY = model.y || 0;
+    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    el.classList.add('dragging');
+    e.preventDefault(); e.stopPropagation();
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    model.x = baseX + (e.clientX - startX);
+    model.y = baseY + (e.clientY - startY);
+    el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+  });
+  const end = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    el.classList.remove('dragging');
+    try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+    save();
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+}
+
+// ---------------------------------------------------------------------------
+// PowerPoint-style RESIZE — 8 grips (nw n ne e se s sw w). Pointer movement is
+// mapped screen->slide-local through the current stage scale so 1px mouse ≈ 1px
+// slide-local: the block lives inside the edit-stage-transformed (+zoom) active
+// slide, and its on-screen size = local size × (that composite scale). We recover
+// the composite scale as rect.width / offsetWidth on the block itself (unit-safe:
+// offsetWidth is the same px unit we write to style.width and read back on restore).
+// Corner grips resize both axes; edge grips one. NW/N/W grips also move the origin
+// (model.x/model.y). Image blocks lock aspect on corner drags (Shift = free).
+// ---------------------------------------------------------------------------
+const RS_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+const MIN_W = 60, MIN_H = 30;
+
+function stageScaleNow(slide) {
+  slide = slide || liveSlides()[editIdx];
+  if (!slide) return 1;
+  const r = slide.getBoundingClientRect();
+  const vw = window.innerWidth || r.width;
+  return (r.width && vw) ? (r.width / vw) : 1;
+}
+
+function addResizeHandles(el, slide, sid, model) {
+  if (el.querySelector('.eb-rs')) return;
+  RS_DIRS.forEach((dir) => {
+    const h = document.createElement('div');
+    h.className = 'eb-rs eb-rs-' + dir;
+    h.dataset.editorChrome = '1';
+    el.appendChild(h);
+    attachResize(h, dir, el, slide, sid, model);
+  });
+}
+
+function attachResize(handle, dir, el, slide, sid, model) {
+  const west = dir.indexOf('w') >= 0, east = dir.indexOf('e') >= 0,
+        north = dir.indexOf('n') >= 0, south = dir.indexOf('s') >= 0;
+  const corner = (west || east) && (north || south);
+  let sx = 0, sy = 0, baseX = 0, baseY = 0, baseW = 0, baseH = 0,
+      scale = 1, aspect = 1, active = false, lockAspect = false;
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (!editing) return;
+    active = true;
+    sx = e.clientX; sy = e.clientY;
+    baseX = model.x || 0; baseY = model.y || 0;
+    const rect = el.getBoundingClientRect();
+    baseW = el.offsetWidth || rect.width;
+    baseH = el.offsetHeight || rect.height;
+    scale = (el.offsetWidth > 0) ? (rect.width / el.offsetWidth) : stageScaleNow(slide);
+    if (!scale || !isFinite(scale)) scale = 1;
+    aspect = baseH > 0 ? baseW / baseH : 1;
+    lockAspect = (model.type === 'image') && corner && !e.shiftKey;
+    handle.setPointerCapture(e.pointerId);
+    el.classList.add('dragging');
+    e.preventDefault(); e.stopPropagation();
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!active) return;
+    const dx = (e.clientX - sx) / scale;      // screen -> slide-local px
+    const dy = (e.clientY - sy) / scale;
+    let w = baseW, h = baseH, x = baseX, y = baseY;
+    if (east)  w = Math.max(MIN_W, baseW + dx);
+    if (west)  { const d = Math.min(dx, baseW - MIN_W); w = baseW - d; x = baseX + d; }
+    if (south) h = Math.max(MIN_H, baseH + dy);
+    if (north) { const d = Math.min(dy, baseH - MIN_H); h = baseH - d; y = baseY + d; }
+    if (lockAspect) {                          // image: keep ratio, drive h from w
+      h = w / aspect;
+      if (h < MIN_H) { h = MIN_H; w = h * aspect; }
+      if (north) y = baseY + (baseH - h);
+      if (west)  x = baseX + (baseW - w);
+    }
+    model.w = Math.round(w); model.h = Math.round(h);
+    model.x = Math.round(x); model.y = Math.round(y);
+    el.style.width = model.w + 'px';
+    el.style.height = model.h + 'px';
+    el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+  });
+  const end = (e) => {
+    if (!active) return;
+    active = false;
+    el.classList.remove('dragging');
+    try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+    save();
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+}
+
+function restoreBlocks() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (!s || !s.blocks) return;
+    s.blocks.forEach((model) => renderBlock(slide, sidOf(slide), model));
+  });
+}
+
+function addBlock(type) {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return;
+  const sid = sidOf(slide);
+  const model = { id: nextId(), type, x: 90, y: 130, w: type === 'image' ? 360 : 480 };
+  if (type === 'markdown') model.content = '## New block\n\n- point one\n- point two\n\n> paste or type **markdown** here';
+  else if (type === 'html') model.content = '<div style="padding:1em;color:#fff;background:rgba(56,189,248,.12);border-radius:10px">raw HTML — AI can edit this for custom animations/demos</div>';
+  else if (type === 'image') model.src = '';
+  slideStoreBySid(sid).blocks.push(model);
+  const el = renderBlock(slide, sid, model);
+  save();
+  if (type === 'image') { const src = prompt('Image URL or data-URL (or just paste an image):', ''); if (src) { model.src = src; renderBlock(slide, sid, model); save(); } }
+  else openBlockEditor(slide, sid, model, el);
+}
+
+// ===========================================================================
+// 4a. PROMOTE authored (in-flow) element -> free draggable block  (opt-in)
+//     Schema additions (backward-compatible; absent => nothing promoted):
+//       · every promotable authored element gets a STABLE data-pid = "<sid>:p<n>"
+//         (n = order within slide, only for TOP-LEVEL els: direct child of the
+//          slide or of a `.col`). Mirrors the data-eid scheme.
+//       · store.slides[sid].promoted = { "<pid>": "<block id>" }  — originals to
+//         hide (class .promoted-hidden, structural CSS -> survives export/present).
+//     The promoted content lives as an ordinary type:"html" block (model.promoted
+//     = pid), so drag/persist/export/restore all reuse the existing block pipeline.
+// ===========================================================================
+const PROMOTE_SEL = 'h1,h2,h3,h4,p,ul,ol,table,figure,.q,.eq,.takeaway,.kpi,blockquote,pre,.cols';
+
+function assignPids() {
+  liveSlides().forEach((slide) => {
+    const sid = sidOf(slide);
+    let n = 0;
+    slide.querySelectorAll(PROMOTE_SEL).forEach((el) => {
+      if (el.closest('.edit-overlay')) return;          // never touch free-block internals
+      const p = el.parentElement;
+      if (!p) return;
+      if (p.classList.contains('slide') || p.classList.contains('col')) el.dataset.pid = sid + ':p' + (n++);
+    });
+  });
+}
+
+function applyPromotions() {                 // boot/restore: hide originals recorded as promoted
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (!s || !s.promoted) return;
+    Object.keys(s.promoted).forEach((pid) => {
+      const el = slide.querySelector(`[data-pid="${CSS.escape(pid)}"]`);
+      if (el) el.classList.add('promoted-hidden');
+    });
+  });
+}
+
+// Measure el's rect in SLIDE-LOCAL coords (the same space a block's translate uses):
+// clear the edit-stage transform + autofit zoom, read the rect (slide is fixed inset:0
+// so screen==local here), then restore the exact staged transform. Both the promoted
+// block and the original element live inside the SAME slide, so whatever zoom/stage
+// transform is later applied maps both identically -> the block lands exactly where
+// the element was, in edit, present and export.
+function localRectOf(slide, el) {
+  const pt = slide.style.transform, po = slide.style.transformOrigin, pz = slide.style.zoom;
+  slide.style.transform = 'none'; slide.style.transformOrigin = '0 0'; slide.style.zoom = '';
+  const r = el.getBoundingClientRect();
+  const box = { x: r.left, y: r.top, w: r.width, h: r.height };
+  slide.style.transform = pt; slide.style.transformOrigin = po; slide.style.zoom = pz;
+  return box;
+}
+
+// The smallest self-contained authored element under `start` that may be promoted:
+// the nearest ancestor-or-self carrying a data-pid (top-level el of slide/col).
+function eligiblePromote(start) {
+  if (!editing || !start || !start.closest) return null;
+  if (start.closest('.edit-overlay') || start.closest('aside.notes') ||
+      start.closest('#deck-toolbar') || start.closest('#deck-filmstrip') ||
+      start.closest('#deck-blockedit') || start.closest('#deck-promote-btn')) return null;
+  const el = start.closest('[data-pid]');
+  if (!el || el.classList.contains('promoted-hidden')) return null;
+  return el;
+}
+
+function promoteElement(el) {
+  const slide = el.closest('section.slide');
+  if (!slide) return null;
+  const sid = sidOf(slide);
+  const pid = el.dataset.pid;
+  if (!pid) return null;
+  const s = slideStoreBySid(sid);
+  s.promoted ||= {};
+  if (s.promoted[pid]) return null;                     // already promoted
+  const box = localRectOf(slide, el);                   // position BEFORE we hide it
+  // capture current (post-text-edit) HTML, stripped of editor-only attributes
+  const clone = el.cloneNode(true);
+  clone.classList.remove('promoted-hidden');
+  clone.removeAttribute('data-pid');
+  clone.querySelectorAll('[data-editor-chrome]').forEach((n) => n.remove());
+  clone.querySelectorAll('[contenteditable]').forEach((n) => { n.removeAttribute('contenteditable'); n.classList.remove('editable-text'); });
+  clone.removeAttribute('contenteditable'); clone.classList.remove('editable-text');
+  clone.querySelectorAll('[data-eid],[data-pid]').forEach((n) => { n.removeAttribute('data-eid'); n.removeAttribute('data-pid'); });
+  clone.removeAttribute('data-eid');
+  const model = {
+    id: nextId(), type: 'html', content: clone.outerHTML, promoted: pid,
+    x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w),  // ceil: never under-size the copy (a sub-px round-down could force the text to wrap 1 extra line, nudging the edit-stage autofit)
+  };
+  s.blocks.push(model);
+  s.promoted[pid] = model.id;
+  el.classList.add('promoted-hidden');                  // hide original (no duplicate)
+  const bEl = renderBlock(slide, sid, model);
+  saveNow();
+  updateStage();
+  return bEl;
+}
+
+function demoteBlock(slide, sid, model, el) {
+  if (selectedBlockEl === el) clearSelection();
+  const s = slideStoreBySid(sid);
+  s.blocks = s.blocks.filter((b) => b.id !== model.id);
+  if (s.promoted && model.promoted != null) {
+    delete s.promoted[model.promoted];
+    const orig = slide.querySelector(`[data-pid="${CSS.escape(String(model.promoted))}"]`);
+    if (orig) orig.classList.remove('promoted-hidden');
+  }
+  el.remove();
+  saveNow();
+  updateStage();
+}
+
+// --- opt-in power feature: promote EVERY promotable authored element on the CURRENT
+//     slide at once -> turns the slide into a free-drag canvas (PowerPoint-style).
+//     Reuses promoteElement; because promotion now leaves a SPACE-PRESERVING placeholder,
+//     each element's measured rect stays correct as we iterate (no cascading reflow), so
+//     every block lands at its authored position. We promote only the OUTERMOST promotable
+//     els (skip a promotable nested inside another promotable, e.g. a <p> inside a promoted
+//     `.cols`) so content is never captured twice -> no duplication on reload/export.
+function promoteAllOnSlide() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return;
+  const els = Array.from(slide.querySelectorAll('[data-pid]:not(.promoted-hidden)'))
+    .filter((el) => !el.closest('.edit-overlay') &&
+                    !(el.parentElement && el.parentElement.closest('[data-pid]')));
+  els.forEach((el) => promoteElement(el));
+  hidePromoteBtn();
+}
+
+// --- floating affordance that follows the hovered promotable element ---
+let promoteBtn = null, promoteTarget = null;
+function ensurePromoteBtn() {
+  if (promoteBtn) return promoteBtn;
+  promoteBtn = document.createElement('button');
+  promoteBtn.id = 'deck-promote-btn'; promoteBtn.dataset.editorChrome = '1';
+  promoteBtn.textContent = '⤴ 可拖拽'; promoteBtn.title = '提升为可自由拖拽的块';
+  promoteBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation(); });
+  promoteBtn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (promoteTarget) promoteElement(promoteTarget);
+    hidePromoteBtn();
+  });
+  document.body.appendChild(promoteBtn);
+  return promoteBtn;
+}
+function positionPromoteBtn(el) {
+  const r = el.getBoundingClientRect();
+  const b = ensurePromoteBtn();
+  b.style.display = 'inline-flex';
+  b.style.top = Math.max(2, r.top + 2) + 'px';
+  b.style.left = Math.min(window.innerWidth - 92, Math.max(2, r.right - 88)) + 'px';
+}
+function hidePromoteBtn() { if (promoteBtn) promoteBtn.style.display = 'none'; promoteTarget = null; }
+
+document.addEventListener('mouseover', (e) => {
+  if (!editing) return;
+  if (promoteBtn && (e.target === promoteBtn || promoteBtn.contains(e.target))) return;
+  const el = eligiblePromote(e.target);
+  if (el) { promoteTarget = el; positionPromoteBtn(el); }
+  else hidePromoteBtn();
+});
+
+// ===========================================================================
+// 4b. Speaker notes (<aside class="notes">) — editable + draggable in edit mode
+//     Persistence: store.slides[sid].notes = { text:"<innerHTML>", x, y }.
+//     · text override applied on boot (also RE-CREATES the aside if it was added
+//       via "＋备注" but absent from the built HTML) so it survives reload/export.
+//     · position (x,y) is a transform applied ONLY in edit mode; present mode keeps
+//       notes display:none (theme.css), so position is visually irrelevant there.
+//     · the drag handle is data-editor-chrome -> stripped on export; the aside
+//       itself is KEPT (no chrome tag) but stays hidden for the audience.
+// ===========================================================================
+function noteEl(slide) { return slide ? slide.querySelector('aside.notes') : null; }
+
+function notesModel(sid) {                 // lazily create the notes sub-store
+  const s = slideStoreBySid(sid);
+  if (!s.notes) s.notes = {};
+  return s.notes;
+}
+
+// innerHTML of a note (its editable body) with editor chrome stripped — what we persist.
+function noteHtml(el) {
+  const src = el.querySelector('.notes-body') || el;
+  const c = src.cloneNode(true);
+  c.querySelectorAll('.notes-handle, [data-editor-chrome]').forEach((n) => n.remove());
+  return c.innerHTML;
+}
+
+function ensureNoteEl(slide, create) {
+  let el = noteEl(slide);
+  if (!el && create) { el = document.createElement('aside'); el.className = 'notes'; slide.appendChild(el); }
+  return el;
+}
+
+// Drag via the handle only (avoids caret / nav conflicts inside contenteditable body).
+function attachNotesDrag(handle, el, slide, sid) {
+  if (handle._dragBound) return; handle._dragBound = true;
+  let startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false;
+  handle.addEventListener('pointerdown', (e) => {
+    if (!editing) return;
+    const m = notesModel(sid);
+    dragging = true;
+    startX = e.clientX; startY = e.clientY;
+    baseX = m.x || 0; baseY = m.y || 0;
+    handle.setPointerCapture(e.pointerId);
+    el.classList.add('dragging');
+    e.preventDefault(); e.stopPropagation();
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const m = notesModel(sid);
+    m.x = baseX + (e.clientX - startX);
+    m.y = baseY + (e.clientY - startY);
+    el.style.transform = `translate(${m.x}px, ${m.y}px)`;
+  });
+  const end = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    el.classList.remove('dragging');
+    try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+    save();
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+}
+
+// Toggle edit affordances on one note. In edit mode the editable region is an
+// inner `.notes-body` (NOT the <aside> itself) — this keeps the non-editable drag
+// handle out of the caret's flow (an empty contenteditable whose only child is a
+// contenteditable=false node drops keystrokes). On exit we UNWRAP the body so the
+// exported/present DOM is a plain <aside class="notes">…text…</aside> (kept, hidden).
+function decorateNote(el, slide, sid, on) {
+  if (!el) return;
+  if (on) {
+    el.classList.add('notes-editing');
+    let handle = el.querySelector(':scope > .notes-handle');
+    if (!handle) {
+      handle = document.createElement('span');
+      handle.className = 'notes-handle'; handle.dataset.editorChrome = '1';
+      handle.contentEditable = 'false'; handle.textContent = '⠿ 拖动备注';
+      el.appendChild(handle);
+      attachNotesDrag(handle, el, slide, sid);
+    }
+    let body = el.querySelector(':scope > .notes-body');
+    if (!body) {
+      body = document.createElement('div');
+      body.className = 'notes-body';
+      // move every existing child (the note text) into the editable body, keep handle out
+      Array.from(el.childNodes).forEach((n) => { if (n !== handle) body.appendChild(n); });
+      el.insertBefore(body, handle);
+    }
+    body.setAttribute('contenteditable', 'true');
+    const m = store.slides[sid] && store.slides[sid].notes;
+    el.style.transform = (m && (m.x || m.y)) ? `translate(${m.x || 0}px, ${m.y || 0}px)` : '';
+  } else {
+    const handle = el.querySelector(':scope > .notes-handle');
+    if (handle) handle.remove();
+    const body = el.querySelector(':scope > .notes-body');
+    if (body) {                            // unwrap: hoist body children back onto the aside
+      while (body.firstChild) el.insertBefore(body.firstChild, body);
+      body.remove();
+    }
+    el.classList.remove('notes-editing', 'dragging');
+    el.removeAttribute('contenteditable');
+    el.style.transform = '';               // present/export: no leftover transform
+  }
+}
+
+function setEditableNotes(on) {
+  liveSlides().forEach((slide) => decorateNote(noteEl(slide), slide, sidOf(slide), on));
+}
+
+// Boot restore: apply persisted text (re-creating the aside if the note was added
+// in a prior session), so exported/reloaded DOM keeps the note (hidden for audience).
+function restoreNotes() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (!s || !s.notes) return;
+    const el = ensureNoteEl(slide, typeof s.notes.text === 'string');
+    if (el && typeof s.notes.text === 'string') el.innerHTML = s.notes.text;
+  });
+}
+
+// Toolbar "＋备注": create (empty, focused) or focus the current slide's note.
+function addNote() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return;
+  const sid = sidOf(slide);
+  let el = noteEl(slide);
+  if (!el) {
+    el = ensureNoteEl(slide, true);
+    notesModel(sid).text = '';
+    decorateNote(el, slide, sid, true);
+    save();
+  } else {
+    decorateNote(el, slide, sid, true);
+  }
+  const body = el.querySelector('.notes-body') || el;
+  body.focus();
+  // place the caret inside the editable body so typing lands here immediately.
+  try {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(body);
+    range.collapse(false);
+    sel.removeAllRanges(); sel.addRange(range);
+  } catch (_) {}
+}
+
+// ===========================================================================
+// 5. Block content editor panel (textarea, live-render for markdown & html)
+// ===========================================================================
+let blockEditPanel = null;
+function buildBlockEditor() {
+  const p = document.createElement('div');
+  p.id = 'deck-blockedit'; p.dataset.editorChrome = '1';
+  p.innerHTML = `<header><span class="be-kind">SOURCE</span><span>live preview</span></header>
+    <textarea spellcheck="false"></textarea>
+    <div class="be-row"><button class="be-close">Close</button></div>`;
+  document.body.appendChild(p);
+  return p;
+}
+function openBlockEditor(slide, sid, model, el) {
+  if (model.type === 'image') {
+    const src = prompt('Image URL or data-URL:', model.src || '');
+    if (src != null) { model.src = src; renderBlock(slide, sid, model); save(); }
+    return;
+  }
+  if (!blockEditPanel) blockEditPanel = buildBlockEditor();
+  const ta = blockEditPanel.querySelector('textarea');
+  blockEditPanel.querySelector('.be-kind').textContent =
+    model.type === 'markdown' ? 'MARKDOWN SOURCE' : 'HTML SOURCE';
+  ta.value = model.content || '';
+  blockEditPanel.style.display = 'flex';
+  ta.focus();
+  const onInput = () => { model.content = ta.value; renderBlock(slide, sid, model); save(); };
+  ta.oninput = onInput;                          // live render + persist raw source
+  blockEditPanel.querySelector('.be-close').onclick = () => { blockEditPanel.style.display = 'none'; ta.oninput = null; };
+}
+
+// ===========================================================================
+// 6. Inline text editing (contenteditable) — stable eids "<sid>:<n>"
+// ===========================================================================
+const TEXT_SEL = 'h1,h2,h3,h4,p,li,figcaption,.takeaway';
+
+function assignEids() {
+  liveSlides().forEach((slide) => {
+    const sid = sidOf(slide);
+    let n = 0;
+    slide.querySelectorAll(TEXT_SEL).forEach((el) => {
+      if (el.closest('.edit-overlay')) return;   // skip free-block internals
+      el.dataset.eid = sid + ':' + (n++);
+    });
+  });
+}
+function applyTextOverrides() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (!s || !s.texts) return;
+    for (const [eid, html] of Object.entries(s.texts)) {
+      const el = slide.querySelector(`[data-eid="${CSS.escape(eid)}"]`);
+      if (el) el.innerHTML = html;
+    }
+  });
+}
+function setEditableText(on) {
+  liveSlides().forEach((slide) => {
+    slide.querySelectorAll('[data-eid]').forEach((el) => {
+      if (on) { el.setAttribute('contenteditable', 'true'); el.classList.add('editable-text'); }
+      else { el.removeAttribute('contenteditable'); el.classList.remove('editable-text'); }
+    });
+  });
+}
+// Delegated: persist any inline text edit under its slide sid.
+document.addEventListener('input', (e) => {
+  if (!editing) return;
+  const note = e.target.closest('aside.notes');
+  if (note) {
+    const slide = note.closest('section.slide');
+    if (slide) { notesModel(sidOf(slide)).text = noteHtml(note); save(); }
+    return;
+  }
+  // inline edit inside a (promoted) html free block -> persist its content
+  const ebBody = e.target.closest('.eb-body');
+  if (ebBody) {
+    const blockEl = ebBody.closest('.edit-block');
+    const slide = blockEl && blockEl.closest('section.slide');
+    const sid = slide && sidOf(slide);
+    const s = sid && store.slides[sid];
+    const m = s && s.blocks && s.blocks.find((b) => b.id === blockEl.dataset.bid);
+    if (m) { m.content = ebBody.innerHTML; save(); }
+    return;
+  }
+  const el = e.target.closest('[data-eid]');
+  if (!el || el.closest('.edit-overlay')) return;
+  const eid = el.dataset.eid;
+  const sid = eid.slice(0, eid.lastIndexOf(':'));
+  slideStoreBySid(sid).texts[eid] = el.innerHTML;
+  save();
+});
+
+// Paste: image -> data-URL block; markdown-looking text -> markdown block.
+document.addEventListener('paste', (e) => {
+  if (!editing) return;
+  const dt = e.clipboardData;
+  if (!dt) return;
+  const slide = liveSlides()[editIdx];
+  const sid = slide ? sidOf(slide) : null;
+  if (!sid) return;
+  const imgItem = Array.from(dt.items || []).find((it) => it.type.startsWith('image/'));
+  if (imgItem) {
+    const file = imgItem.getAsFile();
+    if (file) {
+      e.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => {
+        const model = { id: nextId(), type: 'image', src: reader.result, x: 100, y: 140, w: 420 };
+        slideStoreBySid(sid).blocks.push(model);
+        renderBlock(slide, sid, model); save();
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+  }
+  // markdown text paste into empty space (not while editing inline text / a block textarea)
+  if (!e.target.closest('[data-eid][contenteditable]') && !e.target.closest('.eb-body') &&
+      e.target.tagName !== 'TEXTAREA') {
+    const text = dt.getData('text/plain');
+    if (text && /[#*\-\[`]/.test(text)) {
+      e.preventDefault();
+      const model = { id: nextId(), type: 'markdown', content: text, x: 90, y: 130, w: 520 };
+      slideStoreBySid(sid).blocks.push(model);
+      renderBlock(slide, sid, model); save();
+    }
+  }
+});
+
+// ===========================================================================
+// 7. Slide navigation in edit mode (deck.js is dormant while editing)
+// ===========================================================================
+function showSlide(i) {
+  const live = liveSlides();
+  editIdx = Math.max(0, Math.min(live.length - 1, i));
+  live.forEach((s, k) => s.classList.toggle('active', k === editIdx));
+  hidePromoteBtn();
+  if (toolbar && toolbar._layoutSel && live[editIdx]) toolbar._layoutSel.value = layoutOf(live[editIdx]);
+  refreshFilmstrip();
+  updateStage();                       // re-place + re-fit the newly active slide
+}
+
+// --- edit "stage" geometry ------------------------------------------------
+// PowerPoint-like: the active slide keeps its FULL-VIEWPORT box (inset:0, so the
+// autofit `zoom` behaves exactly as in present — zoom's offset scaling is a no-op
+// at offset 0), and we place that box into the free rectangle purely with a CSS
+// `transform: translate() scale()` (origin 0,0). The free rectangle = viewport
+// minus the top toolbar and left filmstrip (+gap); the box is letterboxed to the
+// live viewport aspect so the staged render is faithful to present. Content fit
+// (zoom) is measured at natural layout first, then folded into the placement
+// scale so the staged slide always fills the stage regardless of fit level.
+const STAGE_GAP = 16;
+function contentNeed(slide) {
+  let minTop = Infinity, maxBot = -Infinity;
+  slide.querySelectorAll('*').forEach((el) => {
+    if (/^deck-/.test(el.id || '')) return;
+    if (el.closest('aside.notes') || el.closest('.eb-handle') || el.classList.contains('notes-handle')) return;
+    if (el.classList.contains('eb-rs')) return;   // resize grips are edit-only chrome (like eb-handle) — don't let a promoted block's grips inflate the edit-fit measurement (would cause a tiny stage zoom-shift on promote)
+    if (el.classList.contains('edit-overlay')) return;   // the overlay is a full-slide (inset:0) chrome layer — measuring IT would peg need to the whole slide height; its .edit-block children (real content) are still measured
+    const r = el.getBoundingClientRect();
+    if (r.height === 0 || r.width === 0) return;
+    if (r.top < minTop) minTop = r.top;
+    if (r.bottom > maxBot) maxBot = r.bottom;
+  });
+  return isFinite(minTop) ? (maxBot - minTop) : 0;
+}
+function updateStage() {
+  if (!editing) return;
+  const live = liveSlides();
+  // clear any stale placement on all slides; only the active one gets staged
+  live.forEach((s, k) => { if (k !== editIdx) { s.style.transform = ''; s.style.transformOrigin = ''; s.style.zoom = ''; } });
+  const slide = live[editIdx];
+  if (!slide) return;
+
+  const vw = window.innerWidth, vh = window.innerHeight;
+  // reserved margins (measured live so ▤ toggle + resize track exactly)
+  let topReserve = 64;
+  if (toolbar && toolbar.style.display !== 'none') {
+    const r = toolbar.getBoundingClientRect();
+    if (r.height) topReserve = r.bottom;
+  }
+  let leftReserve = 0;
+  const fsHidden = document.documentElement.classList.contains('fs-hidden');
+  if (filmstrip && !fsHidden) {
+    const r = filmstrip.getBoundingClientRect();
+    if (r.width) leftReserve = r.right;
+  }
+  const availX = leftReserve + STAGE_GAP, availY = topReserve + STAGE_GAP;
+  const availW = Math.max(120, vw - availX - STAGE_GAP);
+  const availH = Math.max(120, vh - availY - STAGE_GAP);
+  const aspect = vw / vh;
+  let w = availW, h = w / aspect;
+  if (h > availH) { h = availH; w = h * aspect; }
+  const left = availX + (availW - w) / 2;
+  const top = availY + (availH - h) / 2;
+
+  // 1) measure content at NATURAL full-viewport layout (transform + zoom cleared).
+  slide.style.zoom = '';
+  slide.style.transform = 'none';
+  slide.style.transformOrigin = '0 0';
+  const cs = getComputedStyle(slide);
+  const avail = slide.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+  const need = contentNeed(slide);
+  const fit = (need > avail + 1) ? Math.max(0.5, (avail / need) * 0.95) : 1;
+  // 2) CONTENT FIT: `zoom` shrinks content within the (still full-viewport) box —
+  //    the ONLY way to fit content taller than the viewport (a pure transform scales
+  //    box+content together, preserving the overflow ratio → clipping). A pure inset
+  //    box also fails: Chromium's `zoom` scales a fixed element's OFFSET (inset/translate)
+  //    but NOT its transform-scaled size, so an inset box slides off-stage (verified:
+  //    inset-left 202 + zoom .6 → x=121). We exploit that exact composition:
+  //      x_final = translateX * zoom ,  w_final = vw * transformScale  (zoom ⊥ size)
+  //    so we DIVIDE the translate by `fit` to cancel zoom's offset scaling, and use
+  //    plain stageScale for the box size. Net: box fills the stage rect, content fitted.
+  if (fit < 1) slide.style.zoom = fit.toFixed(3);
+  const stageScale = w / vw;                 // scales the full-viewport box to the stage
+  const tx = left / fit, ty = top / fit;     // compensate zoom's scaling of the offset
+  slide.style.transform = `translate(${tx}px, ${ty}px) scale(${stageScale})`;
+}
+
+window.addEventListener('resize', () => { if (editing) requestAnimationFrame(updateStage); });
+
+// ===========================================================================
+// 8. Filmstrip sidebar — 分页面: add / delete / duplicate / drag-reorder
+// ===========================================================================
+let filmstrip = null;
+function buildFilmstrip() {
+  filmstrip = document.createElement('aside');
+  filmstrip.id = 'deck-filmstrip'; filmstrip.dataset.editorChrome = '1';
+  document.body.appendChild(filmstrip);
+  refreshFilmstrip();
+}
+function refreshFilmstrip() {
+  if (!filmstrip) return;
+  const live = liveSlides();
+  filmstrip.innerHTML = '';
+  const add = document.createElement('button');
+  add.className = 'fs-add'; add.textContent = '＋ New slide';
+  add.onclick = () => addSlide();
+  filmstrip.appendChild(add);
+
+  live.forEach((slide, i) => {
+    const card = document.createElement('div');
+    card.className = 'fs-card' + (i === editIdx ? ' current' : '');
+    card.draggable = true;
+    card.dataset.idx = i;
+    const title = slide.dataset.title || (slide.querySelector('h1,h2,h3')?.textContent || 'Slide').trim();
+    card.innerHTML = `<span class="fs-idx">${i + 1}</span>
+      <span class="fs-title">${escapeHtml(title.slice(0, 40))}</span>
+      <span class="fs-sub">${escapeHtml(sidOf(slide) || '')}</span>
+      <div class="fs-ops"><button data-op="dup">复制</button><button data-op="del">删除</button></div>`;
+    card.addEventListener('click', (e) => { if (e.target.closest('.fs-ops')) return; showSlide(i); });
+    card.querySelector('[data-op="dup"]').addEventListener('click', (e) => { e.stopPropagation(); duplicateSlide(i); });
+    card.querySelector('[data-op="del"]').addEventListener('click', (e) => { e.stopPropagation(); deleteSlide(i); });
+
+    // HTML5 drag reorder
+    card.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/plain', String(i)); e.dataTransfer.effectAllowed = 'move'; });
+    card.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      const r = card.getBoundingClientRect();
+      const after = (e.clientY - r.top) > r.height / 2;
+      card.classList.toggle('drop-after', after);
+      card.classList.toggle('drop-before', !after);
+    });
+    card.addEventListener('dragleave', () => card.classList.remove('drop-before', 'drop-after'));
+    card.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const from = parseInt(e.dataTransfer.getData('text/plain'), 10);
+      const r = card.getBoundingClientRect();
+      const after = (e.clientY - r.top) > r.height / 2;
+      let to = i + (after ? 1 : 0);
+      card.classList.remove('drop-before', 'drop-after');
+      reorderSlide(from, to);
+    });
+    filmstrip.appendChild(card);
+  });
+}
+
+// --- structural operations (persist order + created HTML, mark dirty for deck.js resync) ---
+function markDirty() { structureDirty = true; }
+
+function cleanSlideOuterHTML(slide, newSid) {
+  const clone = slide.cloneNode(true);
+  clone.querySelectorAll('.edit-overlay, [data-editor-chrome]').forEach((n) => n.remove());
+  clone.querySelectorAll('[contenteditable]').forEach((n) => { n.removeAttribute('contenteditable'); n.classList.remove('editable-text'); });
+  clone.querySelectorAll('[data-eid]').forEach((n) => n.removeAttribute('data-eid'));
+  clone.querySelectorAll('[data-pid]').forEach((n) => n.removeAttribute('data-pid'));
+  clone.querySelectorAll('.promoted-hidden').forEach((n) => n.classList.remove('promoted-hidden'));
+  clone.classList.remove('active');
+  clone.dataset.sid = newSid;
+  return clone.outerHTML;
+}
+
+function insertSlideNode(node, atIdx) {
+  const live = liveSlides();
+  const ref = live[atIdx] || slideAnchor();
+  document.body.insertBefore(node, ref);
+  ensureOrder();
+  store.order.splice(atIdx, 0, node.dataset.sid);
+  markDirty(); saveNow(); showSlide(atIdx);
+}
+
+function addSlide() {
+  const sid = 'n' + (++uid).toString(36);
+  const html = `<section class="slide" data-sid="${sid}" data-title="New Slide">
+    <h2>New slide</h2>
+    <ul><li>Point one</li><li>Point two</li></ul>
+    <p class="takeaway">👉 takeaway <span class="cite">[edit me]</span></p>
+  </section>`;
+  const node = nodeFromHTML(html);
+  node.dataset.sid = sid;
+  store.created[sid] = html;
+  insertSlideNode(node, editIdx + 1);
+  assignEids(); assignPids(); setEditableText(true); setEditableNotes(true);
+}
+
+function duplicateSlide(i) {
+  const live = liveSlides();
+  const src = live[i]; if (!src) return;
+  const srcSid = sidOf(src);
+  const sid = 'n' + (++uid).toString(36);
+  const html = cleanSlideOuterHTML(src, sid);
+  const node = nodeFromHTML(html);
+  node.dataset.sid = sid;
+  store.created[sid] = html;
+  // copy edits (blocks get fresh ids; texts already baked into html)
+  const srcStore = store.slides[srcSid];
+  if (srcStore && srcStore.layout) slideStoreBySid(sid).layout = srcStore.layout;
+  if (srcStore && srcStore.blocks?.length) {
+    const idMap = new Map();
+    slideStoreBySid(sid).blocks = srcStore.blocks.map((b) => {
+      const nb = Object.assign({}, b, { id: nextId() });
+      idMap.set(b.id, nb.id);
+      return nb;
+    });
+    if (srcStore.promoted) {                       // re-map promoted pids -> new block ids
+      const np = {};
+      for (const [pid, bid] of Object.entries(srcStore.promoted)) if (idMap.has(bid)) np[pid] = idMap.get(bid);
+      slideStoreBySid(sid).promoted = np;
+    }
+  }
+  insertSlideNode(node, i + 1);
+  restoreBlocks(); assignEids(); assignPids(); applyPromotions(); setEditableText(true); setEditableNotes(true);
+}
+
+function deleteSlide(i) {
+  const live = liveSlides();
+  if (live.length <= 1) { alert('At least one slide is required.'); return; }
+  const slide = live[i]; if (!slide) return;
+  if (!confirm(`Delete slide ${i + 1}?`)) return;
+  const sid = sidOf(slide);
+  ensureOrder();
+  store.order = store.order.filter((s) => s !== sid);
+  delete store.created[sid];
+  // keep store.slides[sid] edits around harmlessly (orphaned); prune to stay tidy:
+  delete store.slides[sid];
+  slide.remove();
+  markDirty(); saveNow();
+  showSlide(Math.min(i, liveSlides().length - 1));
+}
+
+function reorderSlide(from, to) {
+  if (from === to || from + 1 === to) { refreshFilmstrip(); return; }
+  const live = liveSlides();
+  const node = live[from]; if (!node) return;
+  ensureOrder();
+  const sid = store.order.splice(from, 1)[0];
+  const insertAt = from < to ? to - 1 : to;
+  store.order.splice(insertAt, 0, sid);
+  // reflect in DOM: reinsert node before the target position's node (or anchor)
+  const others = liveSlides().filter((s) => s !== node);
+  const refNode = others[insertAt] || slideAnchor();
+  document.body.insertBefore(node, refNode);
+  markDirty(); saveNow(); showSlide(insertAt);
+}
+
+// ===========================================================================
+// 9. Toolbar (edit-only chrome) — blocks, theme, export/import, page ops
+// ===========================================================================
+let toolbar = null;
+function buildToolbar() {
+  toolbar = document.createElement('div');
+  toolbar.id = 'deck-toolbar'; toolbar.dataset.editorChrome = '1';
+  const mk = (label, title, fn) => {
+    const b = document.createElement('button');
+    b.textContent = label; b.title = title;
+    b.addEventListener('click', (e) => { e.stopPropagation(); fn(); });
+    return b;
+  };
+  const tag = document.createElement('span');
+  tag.className = 'tb-tag'; tag.textContent = 'EDIT';
+
+  const diskDot = document.createElement('span');
+  diskDot.style.cssText = 'font:600 11px/1 ui-monospace,monospace; white-space:nowrap;';
+  diskDot.title = '编辑持久化状态：serve.py 运行时每次修改自动写入 edits.json';
+  toolbar._diskDot = diskDot;
+
+  const themeSel = document.createElement('select');
+  themeSel.title = 'Theme (t to cycle)';
+  [['', 'Dark-Tech'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = l; themeSel.appendChild(o);
+  });
+  themeSel.value = store.theme || '';
+  themeSel.addEventListener('change', () => applyTheme(themeSel.value));
+  themeSel.addEventListener('click', (e) => e.stopPropagation());
+  toolbar._themeSel = themeSel;
+
+  const layoutSel = document.createElement('select');
+  layoutSel.title = '布局 Layout (current slide)';
+  LAYOUTS.forEach(([v, l]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = l; layoutSel.appendChild(o);
+  });
+  layoutSel.addEventListener('change', () => setSlideLayout(layoutSel.value));
+  layoutSel.addEventListener('click', (e) => e.stopPropagation());
+  toolbar._layoutSel = layoutSel;
+
+  const sep = () => { const s = document.createElement('span'); s.className = 'tb-sep'; return s; };
+
+  toolbar.append(
+    tag,
+    diskDot,
+    mk('＋Markdown', 'Add a Markdown block', () => addBlock('markdown')),
+    mk('＋Image', 'Add an image block (or paste an image)', () => addBlock('image')),
+    mk('＋HTML', 'Add a raw HTML block (AI animations/demos)', () => addBlock('html')),
+    mk('＋备注', 'Add / focus this slide\'s speaker note (hidden from audience)', addNote),
+    mk('⇧ 全部提升', 'Promote EVERY element on this slide to a free-drag block (PowerPoint-style free layout)', promoteAllOnSlide),
+    sep(),
+    mk('◀', 'Previous slide', () => showSlide(editIdx - 1)),
+    mk('▶', 'Next slide', () => showSlide(editIdx + 1)),
+    mk('▤', 'Toggle filmstrip', () => { document.documentElement.classList.toggle('fs-hidden'); updateStage(); }),
+    sep(),
+    layoutSel,
+    themeSel,
+    sep(),
+    mk('导出 HTML', 'Export standalone present-only .html', exportHtml),
+    mk('导出 JSON', 'Export edits patch as JSON', exportJson),
+    mk('导入 JSON', 'Import an edits patch JSON', importJson),
+    mk('重置', 'Discard all edits for this deck', resetEdits),
+    mk('✕', 'Exit edit mode (e)', exitToPresent),
+  );
+  document.body.appendChild(toolbar);
+  renderDiskDot();
+}
+
+// ===========================================================================
+// 10. Theme (persisted) — cycle '' -> 'thu' -> 'thu-dark' -> 'minimal'
+// ===========================================================================
+const THEMES = ['', 'thu', 'thu-dark', 'minimal'];
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t || '';
+  store.theme = t || '';
+  if (toolbar && toolbar._themeSel) toolbar._themeSel.value = store.theme;
+  // theme is NOT content -> persist directly, do NOT push an undo/redo history entry.
+  suppressHistory = true; saveNow(); suppressHistory = false;
+  // Mirror the theme to a peer window (audience/presenter) via deck.js's sync
+  // channel. broadcastTheme is a no-op while deck.js is applying a REMOTE theme,
+  // so presenter⇄audience never ping-pong.
+  if (typeof window.__reproDeckBroadcastTheme === 'function') window.__reproDeckBroadcastTheme(t || '');
+}
+// deck.js applies remote theme messages through this hook so the dropdown +
+// persistence stay in sync (not just document.documentElement.dataset.theme).
+window.__reproDeckApplyTheme = applyTheme;
+function cycleTheme() {
+  const cur = document.documentElement.dataset.theme || '';
+  const i = THEMES.indexOf(cur);
+  applyTheme(THEMES[(i + 1) % THEMES.length]);
+}
+
+// ===========================================================================
+// 11. Export / Import (Blob + a.download / <input type=file>)
+// ===========================================================================
+function download(filename, text, mime) {
+  const blob = new Blob([text], { type: mime || 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function slugify(s) { return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'deck'; }
+
+function exportJson() {
+  saveNow();
+  download(slugify(DECK_TITLE) + '.edits.json', JSON.stringify(store, null, 2), 'application/json');
+}
+
+// Standalone present-only HTML: clone the live doc (edits + structure already in
+// DOM), strip editor chrome + the editor <script>, drop contenteditable.
+function exportHtml() {
+  const wasEditing = editing;
+  if (wasEditing) setEditing(false);      // ensure chrome/contenteditable are off in the snapshot
+  const clone = document.documentElement.cloneNode(true);
+  clone.querySelectorAll('[data-editor-chrome="1"]').forEach((n) => n.remove());
+  clone.querySelectorAll('#deck-editor, #deck-toolbar, #deck-filmstrip, #deck-blockedit').forEach((n) => n.remove());
+  clone.querySelectorAll('#deck-block-css').forEach(() => {});   // keep structural block CSS
+  clone.querySelectorAll('[contenteditable]').forEach((n) => { n.removeAttribute('contenteditable'); n.classList.remove('editable-text'); });
+  clone.querySelectorAll('.edit-block.interactive').forEach((n) => n.classList.remove('interactive'));
+  clone.querySelectorAll('.edit-block.dragging').forEach((n) => n.classList.remove('dragging'));
+  // FRAGMENTS: a standalone export is a static, fully-readable copy — strip the
+  // reveal mechanism entirely (classes + state) so every fragment renders as plain,
+  // visible content and nothing is ever left permanently hidden.
+  clone.querySelectorAll('.fragment').forEach((n) => n.classList.remove(
+    'fragment', 'visible', 'current-fragment',
+    'fade-in', 'fade-out', 'fade-up', 'grow', 'highlight-red', 'highlight-current-red'));
+  clone.classList.remove('editing');
+  const html = '<!DOCTYPE html>\n<html lang="' + (clone.getAttribute('lang') || 'en') + '">' +
+    clone.innerHTML + '</html>';
+  download(slugify(DECK_TITLE) + '.present.html', html, 'text/html');
+  if (wasEditing) setEditing(true);
+}
+
+function importJson() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = 'application/json,.json';
+  inp.addEventListener('change', () => {
+    const file = inp.files && inp.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(reader.result);
+        if (!data || typeof data !== 'object') throw new Error('not an object');
+        store = Object.assign(emptyStore(), data);
+        saveNow();
+        try { sessionStorage.removeItem(HIST_KEY); } catch (_) {}   // fresh history for imported edits
+        sessionStorage.setItem(RESUME_KEY, '1');   // re-enter edit mode after reload
+        location.reload();
+      } catch (err) { alert('Import failed: ' + err.message); }
+    };
+    reader.readAsText(file);
+  });
+  inp.click();
+}
+
+function resetEdits() {
+  if (!confirm('Discard ALL edits for this deck?')) return;
+  localStorage.removeItem(LS_KEY);
+  try { sessionStorage.removeItem(HIST_KEY); } catch (_) {}
+  location.reload();
+}
+
+// ===========================================================================
+// 12. Mode toggle + deck.js resync
+// ===========================================================================
+function setEditing(on) {
+  editing = on;
+  document.body.dataset.edit = on ? '1' : '';   // deck.js reads this to suspend nav
+  if (on && !toolbar) buildToolbar();
+  if (on && !filmstrip) buildFilmstrip();
+  if (toolbar) toolbar.style.display = on ? 'flex' : 'none';
+  if (toolbar && toolbar._themeSel) toolbar._themeSel.value = document.documentElement.dataset.theme || '';
+  document.documentElement.classList.toggle('editing', on);
+  setEditableText(on);
+  setEditableNotes(on);
+  // (re)decorate all blocks and toggle interactivity
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    if (!s || !s.blocks) return;
+    s.blocks.forEach((model) => {
+      const el = overlayFor(slide).querySelector(`[data-bid="${model.id}"]`);
+      if (el) {
+        if (on) decorateBlock(el, slide, sidOf(slide), model);
+        el.classList.toggle('interactive', on);
+        if (model.promoted != null) {                    // keep promoted content text-editable
+          const body = el.querySelector('.eb-body');
+          if (body) {
+            if (on) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
+            else { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
+          }
+        }
+      }
+    });
+  });
+  if (on) refreshFilmstrip();
+  else if (blockEditPanel) blockEditPanel.style.display = 'none';
+  if (!on) hidePromoteBtn();
+  if (!on) {
+    // Strip only the edit-stage PLACEMENT (transform). Keep `zoom`: our edit-fit
+    // reuses deck.js autofit's exact formula/box, so the active slide already carries
+    // deck.js's steady-state zoom (identical to what a present-mode resize converges
+    // to). deck.js autofit is itself non-idempotent across renders, so re-triggering
+    // it would only introduce its own variance — keeping our value is the most
+    // faithful to present. Content is verified non-clipped either way.
+    liveSlides().forEach((s) => { s.style.transform = ''; s.style.transformOrigin = ''; });
+  }
+}
+
+// Enter edit mode; sync editIdx to whatever slide deck.js currently shows.
+function enterEdit() {
+  const live = liveSlides();
+  const active = live.findIndex((s) => s.classList.contains('active'));
+  editIdx = active < 0 ? 0 : active;
+  setEditing(true);
+  showSlide(editIdx);
+  requestAnimationFrame(updateStage);   // re-measure once chrome has painted
+}
+
+// Exit to present mode. If structure changed, reload so deck.js re-captures the
+// slide set (keeps nav + counter correct); otherwise just resync via the hash.
+function exitToPresent() {
+  setEditing(false);
+  if (structureDirty) {
+    saveNow();
+    location.hash = '#' + (editIdx + 1);
+    location.reload();
+  } else {
+    location.hash = '#' + (editIdx + 1);        // deck.js hashchange -> renders correct slide
+  }
+}
+
+// ===========================================================================
+// 12b. PowerPoint-grade editing layer — block SELECTION · UNDO/REDO · CLIPBOARD
+// ---------------------------------------------------------------------------
+// PRECEDENCE RULE (critical — do NOT hijack native text editing):
+//   When focus is inside a contenteditable / textarea / input (`typing` == true,
+//   computed in the keydown handler), Cmd/Ctrl+C/X/V/Z/Y FALL THROUGH to the
+//   browser's native TEXT editing — we never intercept. The block-level
+//   clipboard + structural undo/redo only fire when the user is NOT typing
+//   (and, for copy/cut/delete, a free block is SELECTED). So: caret in a text
+//   box -> native text undo/copy/paste; a block outline selected -> block ops.
+// ===========================================================================
+
+// --- selection (single block is enough; filmstrip still owns slide selection) ---
+let selectedBlockEl = null;
+function clearSelection() {
+  if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
+  selectedBlockEl = null;
+}
+function selectBlock(el) {
+  if (!el) return;
+  if (selectedBlockEl && selectedBlockEl !== el) selectedBlockEl.classList.remove('eb-selected');
+  selectedBlockEl = el;
+  el.classList.add('eb-selected');
+}
+function selectedInfo() {
+  if (!selectedBlockEl || !selectedBlockEl.isConnected) return null;
+  const slide = selectedBlockEl.closest('section.slide');
+  if (!slide) return null;
+  const sid = sidOf(slide);
+  const s = store.slides[sid];
+  const model = s && s.blocks && s.blocks.find((b) => b.id === selectedBlockEl.dataset.bid);
+  return model ? { slide, sid, model, el: selectedBlockEl } : null;
+}
+// Click to select: a click on a free block selects it, UNLESS the click lands in an
+// active (contenteditable) text body — then it's a caret placement, leave it to native
+// text editing (precedence). Click on empty stage / authored content deselects.
+document.addEventListener('mousedown', (e) => {
+  if (!editing) return;
+  const blk = e.target.closest && e.target.closest('.edit-block');
+  if (blk) {
+    const body = e.target.closest('.eb-body');
+    if (body && body.getAttribute('contenteditable') === 'true') return; // typing in block text
+    selectBlock(blk);
+    return;
+  }
+  if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes')) return;
+  clearSelection();
+}, true);
+
+// --- clipboard (block-level, internal model + best-effort system clipboard) ---
+let clipboardModel = null;
+function copySelected() {
+  const info = selectedInfo();
+  if (!info) return false;
+  clipboardModel = JSON.parse(JSON.stringify(info.model));
+  delete clipboardModel.id;            // paste always mints a fresh id
+  delete clipboardModel.promoted;      // a pasted copy is a plain block (no origin binding)
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(JSON.stringify({ __reproBlock: true, model: clipboardModel })).catch(() => {});
+  } catch (_) {}
+  return true;
+}
+function deleteSelected() {
+  const info = selectedInfo();
+  if (!info) return false;
+  const s = slideStoreBySid(info.sid);
+  if (info.model.promoted != null && s.promoted) {   // deleting a promoted block un-hides its original
+    delete s.promoted[info.model.promoted];
+    const orig = info.slide.querySelector(`[data-pid="${CSS.escape(String(info.model.promoted))}"]`);
+    if (orig) orig.classList.remove('promoted-hidden');
+  }
+  s.blocks = s.blocks.filter((b) => b.id !== info.model.id);
+  info.el.remove();
+  clearSelection();
+  saveNow();                            // records history
+  updateStage();
+  return true;
+}
+function cutSelected() {
+  if (!copySelected()) return false;
+  return deleteSelected();
+}
+function pasteClipboard() {
+  if (!clipboardModel) return false;
+  const slide = liveSlides()[editIdx];  // paste onto whichever slide is active (cross-slide OK)
+  if (!slide) return false;
+  const sid = sidOf(slide);
+  const model = JSON.parse(JSON.stringify(clipboardModel));
+  model.id = nextId();
+  delete model.promoted;
+  model.x = (model.x || 0) + 24;
+  model.y = (model.y || 0) + 24;
+  slideStoreBySid(sid).blocks.push(model);
+  const el = renderBlock(slide, sid, model);
+  saveNow();                            // records history
+  selectBlock(el);
+  updateStage();
+  return true;
+}
+
+// --- bounded undo/redo over deep-cloned STORE snapshots (edit-mode only) ---
+const HIST_MAX = 50;
+const HIST_KEY = 'repro-deck-hist::' + DECK_TITLE;
+let history = [];
+let histIdx = -1;
+let historyReady = false;
+function persistHistory() {
+  try { sessionStorage.setItem(HIST_KEY, JSON.stringify({ stack: history, idx: histIdx })); } catch (_) {}
+}
+function recordHistory() {              // called AFTER a mutating op has updated `store`
+  if (!historyReady) return;
+  const snap = JSON.stringify(store);
+  if (snap === history[histIdx]) return;              // dedup no-op saves
+  history = history.slice(0, histIdx + 1);            // truncate any redo tail
+  history.push(snap);
+  if (history.length > HIST_MAX) history.shift();      // drop oldest
+  histIdx = history.length - 1;
+  persistHistory();
+}
+function loadHistory() {
+  try {
+    const raw = sessionStorage.getItem(HIST_KEY);
+    if (raw) {
+      const o = JSON.parse(raw);
+      if (o && Array.isArray(o.stack) && o.stack.length) {
+        history = o.stack;
+        histIdx = Math.min((o.idx == null ? o.stack.length - 1 : o.idx), o.stack.length - 1);
+        historyReady = true;
+        if (history[histIdx] !== JSON.stringify(store)) { history = [JSON.stringify(store)]; histIdx = 0; }
+        persistHistory();
+        return;
+      }
+    }
+  } catch (_) {}
+  history = [JSON.stringify(store)]; histIdx = 0; historyReady = true;
+  persistHistory();
+}
+// Does the persisted slide set/order differ from the live DOM? (slide add/delete/
+// duplicate/reorder undo needs deck.js to re-capture -> reload with the resume flag.)
+function structuralDiffers() {
+  const liveSids = liveSlides().map(sidOf);
+  const want = Array.isArray(store.order) ? store.order : liveSids;
+  if (want.length !== liveSids.length) return true;
+  for (let i = 0; i < want.length; i++) if (want[i] !== liveSids[i]) return true;
+  return false;
+}
+// Re-render the whole deck from `store` so the DOM matches a restored snapshot:
+// text overrides, free blocks, promotions, notes. (Slide-structure changes take the
+// reload path in restoreSnapshot.)
+function rehydrateFromStore() {
+  clearSelection();
+  liveSlides().forEach((slide) => {
+    const sid = sidOf(slide);
+    const s = store.slides[sid];
+    slide.querySelectorAll('[data-eid]').forEach((el) => {
+      if (el.closest('.edit-overlay')) return;
+      const eid = el.dataset.eid;
+      if (s && s.texts && Object.prototype.hasOwnProperty.call(s.texts, eid)) el.innerHTML = s.texts[eid];
+      else if (pristineText.has(eid)) el.innerHTML = pristineText.get(eid);
+    });
+    slide.querySelectorAll('.edit-block').forEach((n) => n.remove());   // drop all free blocks
+  });
+  document.querySelectorAll('.promoted-hidden').forEach((n) => n.classList.remove('promoted-hidden'));
+  liveSlides().forEach((slide) => LAYOUT_NAMES.forEach((n) => slide.classList.remove('layout-' + n)));
+  restoreBlocks();                       // rebuild free blocks from store (decorates when editing)
+  applyPromotions();                     // re-hide originals recorded as promoted
+  applyLayouts();                        // re-apply persisted named layouts
+  setEditableNotes(false);               // unwrap any note editing chrome
+  restoreNotes();                        // reapply persisted note text (recreates asides)
+  if (editing) { setEditableText(true); setEditableNotes(true); }
+}
+function restoreSnapshot(snapJSON) {
+  suppressHistory = true;
+  store = Object.assign(emptyStore(), JSON.parse(snapJSON));
+  store.created ||= {}; store.slides ||= {};
+  try { localStorage.setItem(LS_KEY, JSON.stringify(store)); } catch (_) {}
+  if (structuralDiffers()) {             // slide set changed -> reload so deck.js re-captures
+    persistHistory();
+    sessionStorage.setItem(RESUME_KEY, '1');
+    location.reload();
+    return;
+  }
+  rehydrateFromStore();
+  suppressHistory = false;
+  updateStage();
+}
+function undo() {
+  if (!editing || histIdx <= 0) return;
+  histIdx--;
+  restoreSnapshot(history[histIdx]);
+  persistHistory();
+}
+function redo() {
+  if (!editing || histIdx >= history.length - 1) return;
+  histIdx++;
+  restoreSnapshot(history[histIdx]);
+  persistHistory();
+}
+
+
+document.addEventListener('keydown', (e) => {
+  const typing = e.target.isContentEditable ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '');
+  const meta = e.metaKey || e.ctrlKey;
+  // --- PowerPoint-grade edit ops. PRECEDENCE: while `typing`, we do NOTHING here for
+  //     Cmd/Ctrl+C/X/V/Z/Y so the browser's native TEXT editing (caret copy/paste,
+  //     contenteditable undo) works untouched. These only fire when NOT typing.
+  if (editing && !typing && meta) {
+    const k = (e.key || '').toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); undo(); return; }
+    if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); redo(); return; }
+    if (k === 'c' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
+    if (k === 'x' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); cutSelected(); return; }
+    if (k === 'v' && clipboardModel) { e.preventDefault(); e.stopPropagation(); pasteClipboard(); return; }
+  }
+  if (editing && !typing && !meta && (e.key === 'Delete' || e.key === 'Backspace') && selectedBlockEl) {
+    e.preventDefault(); e.stopPropagation(); deleteSelected(); return;
+  }
+  if (e.key === 'Escape' && editing && selectedBlockEl) {   // Esc first clears selection, not exit
+    e.preventDefault(); e.stopPropagation(); clearSelection(); return;
+  }
+  if ((e.key === 'e' || e.key === 'E') && !typing && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault(); e.stopPropagation();
+    if (editing) exitToPresent(); else enterEdit();
+  } else if ((e.key === 't' || e.key === 'T') && !typing && !e.metaKey && !e.ctrlKey) {
+    e.preventDefault(); e.stopPropagation();
+    cycleTheme();
+  } else if (editing && !typing && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
+    e.preventDefault(); e.stopPropagation(); showSlide(editIdx + 1);
+  } else if (editing && !typing && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
+    e.preventDefault(); e.stopPropagation(); showSlide(editIdx - 1);
+  } else if (e.key === 'Escape' && editing) {
+    e.preventDefault(); e.stopPropagation(); exitToPresent();
+  }
+}, true); // capture: run before deck.js so we can stop nav propagation in edit mode
+
+// ===========================================================================
+// 14. Boot
+// ===========================================================================
+if (store.theme) document.documentElement.dataset.theme = store.theme;  // apply persisted theme
+assignEids();
+assignPids();                                      // stable ids for promotable authored els
+// Pristine authored text per eid (captured BEFORE overrides) so undo can restore the
+// original innerHTML when a snapshot has no override for that element.
+const pristineText = new Map();
+liveSlides().forEach((slide) => {
+  slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (el.closest('.edit-overlay')) return;
+    if (!pristineText.has(el.dataset.eid)) pristineText.set(el.dataset.eid, el.innerHTML);
+  });
+});
+applyTextOverrides();
+restoreBlocks();                                   // edits visible in present mode too
+applyPromotions();                                 // hide originals that were promoted (no dup)
+applyLayouts();                                    // apply each slide's persisted named layout
+restoreNotes();                                    // recreate persisted notes (hidden for audience)
+slides = liveSlides();
+loadHistory();                                     // undo/redo baseline (survives our reloads)
+
+if (sessionStorage.getItem(RESUME_KEY) === '1') {  // resume edit mode after import reload
+  sessionStorage.removeItem(RESUME_KEY);
+  // deck.js boots after us and sets .active from the hash; enter edit on next tick.
+  setTimeout(enterEdit, 0);
+}
+
+console.info('[editor] ready — "e" edit · "t" theme · deck="%s" · %d slides', DECK_TITLE, slides.length);

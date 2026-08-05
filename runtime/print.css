@@ -1,0 +1,54 @@
+/* ---------------------------------------------------------------------------
+   Print → PDF stylesheet. File→Print (Ctrl/Cmd+P) yields one slide per page.
+   Everything here is scoped to @media print so it never affects screen view.
+   Loaded AFTER katex/hljs so these @media print rules win the cascade.
+--------------------------------------------------------------------------- */
+@media print {
+  @page {
+    size: 1280px 720px;
+    margin: 0;
+  }
+
+  /* The screen theme pins `html, body { height:100%; overflow:hidden }`, which
+     clips the printed output to a single page. Let content flow full-length. */
+  html, body {
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Reset the fixed, stacked overlap so slides flow one-per-page. Neutralize
+     the per-slide autofit `zoom` and the active/inactive opacity+transform. */
+  .slide {
+    position: relative !important;
+    inset: auto !important;
+    opacity: 1 !important;
+    transform: none !important;
+    zoom: 1 !important;
+    display: flex !important;
+    width: 1280px;
+    height: 720px;
+    overflow: hidden;
+    break-after: page;
+    break-inside: avoid;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Hide all deck chrome, editor UI, and speaker notes in print. */
+  #deck-progress,
+  #deck-counter,
+  #deck-laser,
+  #deck-help,
+  #deck-presenter,
+  #deck-toolbar,
+  #deck-filmstrip,
+  [data-editor-chrome],
+  .notes {
+    display: none !important;
+  }
+
+  /* No trailing blank page after the final slide. */
+  .slide:last-of-type {
+    break-after: auto;
+  }
+}

@@ -1,0 +1,167 @@
+/* ============================================================================
+ * x-layouts.css — NAMED SEMANTIC LAYOUTS (Slidev-style), native, ZERO-dep.
+ * ----------------------------------------------------------------------------
+ * An author picks a named layout for a slide (editor.js toolbar). The choice is
+ * a single class `layout-<name>` on the `<section class="slide">`. This sheet
+ * arranges the slide's EXISTING children via CSS grid/flex — no absolute
+ * positioning, so content still reflows and the editor/deck autofit (which
+ * measures the natural content height) keeps working. Everything is theme-
+ * agnostic: colors/fonts come from the theme CSS custom properties (--ink,
+ * --accent, --font-serif, …), so layouts render on every theme.
+ *
+ * build.py auto-inlines runtime/x-*.css. The class lives on the slide element,
+ * so it survives present + standalone HTML export automatically.
+ *
+ * `.slide.layout-default` is an explicit NO-OP: identical to today's behaviour
+ * (the base .slide is `display:flex; flex-direction:column; justify-content:
+ * center`). Slides with no stored layout render exactly as before.
+ * ========================================================================== */
+
+/* default: intentional no-op so the dropdown's default value has a real class */
+.slide.layout-default { /* inherits base .slide layout unchanged */ }
+
+/* ---- two-cols -----------------------------------------------------------
+ * Enforce the authored `.cols`/`.col` structure side-by-side (the responsive
+ * stacking media-query is overridden here) and give it a robust fallback for
+ * slides that carry no `.cols` wrapper via CSS multi-column on the flow. */
+.slide.layout-two-cols .cols {
+  display: flex;
+  flex-direction: row;
+  gap: 3vw;
+  align-items: flex-start;
+}
+.slide.layout-two-cols .cols > .col { flex: 1 1 0; min-width: 0; }
+/* fallback: no authored .cols -> flow the block-level children into 2 columns.
+ * Headings (h1/h2) span both columns so the title stays full-width. */
+.slide.layout-two-cols:not(:has(.cols)) > :is(p, ul, ol, blockquote, .q, figure, table, pre) {
+  break-inside: avoid;
+}
+.slide.layout-two-cols:not(:has(.cols)) {
+  column-count: 2;
+  column-gap: 3vw;
+  justify-content: flex-start;
+}
+.slide.layout-two-cols:not(:has(.cols)) > :is(h1, h2) { column-span: all; }
+
+/* ---- center -------------------------------------------------------------
+ * Vertically + horizontally centered content (big statement / focal slides). */
+.slide.layout-center {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+}
+.slide.layout-center > * { max-width: 80%; }
+.slide.layout-center h2::after { left: 50%; transform: translateX(-50%); }
+
+/* ---- section / statement / cover — large centered "divider" slides ------ */
+.slide.layout-section,
+.slide.layout-statement,
+.slide.layout-cover {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: .6em;
+}
+.slide.layout-section :is(h1, h2),
+.slide.layout-statement :is(h1, h2),
+.slide.layout-cover :is(h1, h2) {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: clamp(44px, 7vw, 92px);
+  line-height: 1.05;
+  letter-spacing: -.02em;
+  color: #fff;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.slide.layout-section h2::after,
+.slide.layout-statement h2::after,
+.slide.layout-cover h2::after {
+  left: 50%; transform: translateX(-50%);
+  bottom: -.35em; width: 120px;
+}
+.slide.layout-cover .kicker,
+.slide.layout-cover .subtitle,
+.slide.layout-section .kicker,
+.slide.layout-statement .kicker {
+  color: var(--ink-dim, #9aa7bd);
+  letter-spacing: .18em;
+  text-transform: uppercase;
+  font-size: 14px;
+}
+.slide.layout-statement :is(p, ul, ol) {
+  font-size: clamp(22px, 3vw, 34px);
+  color: var(--ink, #e8edf5);
+  max-width: 70%;
+}
+
+/* ---- image-right / image-left -------------------------------------------
+ * A 2-area grid: a figure/img is pinned to one side spanning full height and
+ * vertically centered; all other (text) children flow in the opposite column.
+ * Reflows normally so autofit still measures the full content height. */
+.slide.layout-image-right,
+.slide.layout-image-left {
+  display: grid;
+  align-content: center;
+  column-gap: 4vw;
+  row-gap: .2em;
+}
+.slide.layout-image-right { grid-template-columns: 1fr 42%; }
+.slide.layout-image-left  { grid-template-columns: 42% 1fr; }
+
+.slide.layout-image-right > :is(figure, img),
+.slide.layout-image-left  > :is(figure, img) {
+  grid-row: 1 / -1;
+  align-self: center;
+  justify-self: center;
+  max-width: 100%;
+  margin: 0;
+}
+.slide.layout-image-right > :is(figure, img) { grid-column: 2; }
+.slide.layout-image-left  > :is(figure, img) { grid-column: 1; }
+
+.slide.layout-image-right > :not(figure):not(img) { grid-column: 1; }
+.slide.layout-image-left  > :not(figure):not(img) { grid-column: 2; }
+
+/* ---- quote --------------------------------------------------------------
+ * Large centered pull-quote styling (theme-agnostic). Targets authored
+ * blockquote / .q so no wrapper is required. */
+.slide.layout-quote {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+}
+.slide.layout-quote :is(blockquote, .q) {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: clamp(26px, 4vw, 46px);
+  font-style: italic;
+  line-height: 1.25;
+  color: #fff;
+  max-width: 82%;
+  border: 0;
+  padding: 0;
+  position: relative;
+}
+.slide.layout-quote :is(blockquote, .q)::before {
+  content: "\201C";
+  font-family: var(--font-serif, Georgia, serif);
+  color: var(--accent, #f0b429);
+  font-size: 1.4em;
+  line-height: 0;
+  margin-right: .08em;
+  vertical-align: -.35em;
+}
+.slide.layout-quote .cite,
+.slide.layout-quote figcaption {
+  margin-top: 1em;
+  font-style: normal;
+  font-size: 18px;
+  color: var(--accent-2, #38bdf8);
+  letter-spacing: .04em;
+}

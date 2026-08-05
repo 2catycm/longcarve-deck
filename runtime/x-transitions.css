@@ -1,0 +1,94 @@
+/* ===========================================================================
+ * x-transitions.css — reveal.js / Slidev-style SLIDE TRANSITION variety
+ * ---------------------------------------------------------------------------
+ * deck.js sets, on <html>, BEFORE each slide swap:
+ *   data-transition-mode = fade | slide | zoom | none   (effective mode of the
+ *                          INCOMING slide: per-slide data-transition || global)
+ *   data-nav             = fwd | bwd                     (nav direction)
+ * and, on the two participating <section class="slide">s during a swap:
+ *   .deck-entering       incoming slide, PARKED at its off-screen start pos with
+ *                        transition:none (deck.js reflows, then removes this and
+ *                        adds .active so it animates IN to identity).
+ *   .deck-leaving        outgoing slide, animates OUT from identity (still at 0
+ *                        when the class lands, so it slides/zooms away cleanly).
+ *
+ * fade (default) is DELIBERATELY absent here: theme.css already owns the base
+ * .slide opacity/transform cross-fade, so [data-transition-mode="fade"] (or no
+ * attribute at all) is byte-for-byte today's look — no regression.
+ *
+ * All effects are opacity + transform only (GPU-friendly). Transforms compose
+ * with autofit's CSS `zoom` on slide CONTENT (deck.js also re-fits on settle so
+ * a scaling transition never leaves content clipped).
+ * =========================================================================== */
+
+/* -------- SLIDE (horizontal, direction-aware) ---------------------------- */
+[data-transition-mode="slide"] .slide {
+  transition: opacity .42s ease, transform .42s cubic-bezier(.2, .7, .2, 1);
+}
+[data-transition-mode="slide"] .slide.active {
+  opacity: 1;
+  transform: none;
+}
+/* incoming parked off-screen (no transition => the jump to start isn't animated) */
+[data-transition-mode="slide"] .slide.deck-entering {
+  transition: none;
+  opacity: 0;
+}
+[data-transition-mode="slide"][data-nav="fwd"] .slide.deck-entering { transform: translateX(100%); }
+[data-transition-mode="slide"][data-nav="bwd"] .slide.deck-entering { transform: translateX(-100%); }
+/* outgoing animates away from identity, opposite side of the incoming */
+[data-transition-mode="slide"][data-nav="fwd"] .slide.deck-leaving { opacity: 0; transform: translateX(-100%); }
+[data-transition-mode="slide"][data-nav="bwd"] .slide.deck-leaving { opacity: 0; transform: translateX(100%); }
+
+/* -------- ZOOM (direction-aware: fwd = zoom in, bwd = zoom out) ----------- */
+[data-transition-mode="zoom"] .slide {
+  transition: opacity .40s ease, transform .40s cubic-bezier(.2, .7, .2, 1);
+}
+[data-transition-mode="zoom"] .slide.active {
+  opacity: 1;
+  transform: none;
+}
+[data-transition-mode="zoom"] .slide.deck-entering {
+  transition: none;
+  opacity: 0;
+}
+[data-transition-mode="zoom"][data-nav="fwd"] .slide.deck-entering { transform: scale(.82); }
+[data-transition-mode="zoom"][data-nav="bwd"] .slide.deck-entering { transform: scale(1.18); }
+[data-transition-mode="zoom"][data-nav="fwd"] .slide.deck-leaving { opacity: 0; transform: scale(1.18); }
+[data-transition-mode="zoom"][data-nav="bwd"] .slide.deck-leaving { opacity: 0; transform: scale(.82); }
+
+/* -------- NONE (instant) -------------------------------------------------- */
+[data-transition-mode="none"] .slide {
+  transition: none !important;
+}
+[data-transition-mode="none"] .slide.active { opacity: 1; transform: none; }
+[data-transition-mode="none"] .slide:not(.active) { opacity: 0; transform: none; }
+
+/* -------- accessibility: honor reduced-motion (fall back to a quick fade) -- */
+/* Neutralizes transforms for slide/zoom so nothing flies across the screen;
+ * theme.css's own reduced-motion rule provides the .12s opacity fade. */
+@media (prefers-reduced-motion: reduce) {
+  [data-transition-mode="slide"] .slide,
+  [data-transition-mode="zoom"] .slide,
+  [data-transition-mode="slide"] .slide.deck-entering,
+  [data-transition-mode="zoom"] .slide.deck-entering,
+  [data-transition-mode="slide"] .slide.deck-leaving,
+  [data-transition-mode="zoom"] .slide.deck-leaving {
+    transition: opacity .12s linear !important;
+    transform: none !important;
+  }
+}
+
+/* -------- transient on-screen indicator when cycling with 'X' ------------- */
+#deck-transition-toast {
+  position: fixed; left: 50%; top: 14px; transform: translateX(-50%) translateY(-8px);
+  z-index: 10001; pointer-events: none; opacity: 0;
+  font-family: var(--font-mono, monospace); font-size: 12px; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--ink, #e8edf5);
+  background: rgba(12, 16, 23, .82); border: 1px solid var(--line, #263145);
+  border-radius: 999px; padding: 6px 14px;
+  transition: opacity .18s ease, transform .18s ease;
+}
+#deck-transition-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+#deck-transition-toast b { color: var(--accent, #f0b429); font-weight: 700; }
+html.editing #deck-transition-toast { display: none !important; }
