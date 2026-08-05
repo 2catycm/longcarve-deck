@@ -1,6 +1,6 @@
-# 講席 Jiangxi · LongCarve Deck
+# 登壇 Dengtan · LongCarve Deck
 
-> *讲席者,讲学之座。* 论文讲演用的幻灯片工具,属于 **雕龍 LongCarve** 论文工程体系。
+> *登坛而讲。* 论文讲演用的幻灯片工具,属于 **雕龍 LongCarve** 论文工程体系。
 > 家族里 [點睛](https://github.com/2catycm/longcarve-figures) 管论文里的图,
 > 本仓管上台讲的那一套。
 
