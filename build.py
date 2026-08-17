@@ -22,6 +22,42 @@ import tomllib
 ENGINE = Path(__file__).resolve().parent
 RUNTIME = ENGINE / "runtime"
 VENDOR = ENGINE / "vendor"
+NODE = ENGINE / "node_modules"
+
+# Where each third-party asset comes from. npm是首选（版本写在 package.json,
+# 跟着上游生态走）；vendor/ 只是离线归档的兜底,让一台没有 node_modules 的机器
+# 仍然构建得出同一份 HTML。
+#
+# 注意哪些能直接从 npm 拿、哪些不能——这是 build.py 这种「拼字符串式构建」的硬边界：
+#   katex        UMD + 独立 fonts/  → npm 可直接内联 ✅
+#   highlight.js npm 包里只有 CJS/ESM(lib/index.js)，浏览器 IIFE 版只在 CDN 上 ❌
+#   mermaid 11   dist/mermaid.min.js 是 esbuild ESM/IIFE，不再挂全局 `mermaid` ❌
+# 后两个要换成 npm，必须先有真正的打包器（见 §Vite 迁移）；在那之前继续用 vendor/。
+ASSETS = {
+    "katex.css":   (NODE / "katex/dist/katex.min.css", VENDOR / "katex/katex.min.css"),
+    "katex.js":    (NODE / "katex/dist/katex.min.js",  VENDOR / "katex/katex.min.js"),
+    "katex.fonts": (NODE / "katex/dist/fonts",         VENDOR / "katex/fonts"),
+    "hljs.dark":   (NODE / "highlight.js/styles/github-dark.min.css", VENDOR / "hljs/github-dark.min.css"),
+    "hljs.light":  (NODE / "highlight.js/styles/github.min.css",      VENDOR / "hljs/github.min.css"),
+    "hljs.js":     (None, VENDOR / "hljs/highlight.min.js"),
+    "mermaid.js":  (None, VENDOR / "mermaid/mermaid.min.js"),
+}
+_asset_src = {}          # name -> "npm" | "vendor", for the build banner
+
+
+def asset(name: str) -> Path:
+    """Resolve a third-party asset, preferring node_modules over vendor/.
+
+    A `None` npm candidate means "this package has no usable browser bundle on
+    npm" — see the ASSETS comment. Do not silently point it at vendor/ and call
+    it npm; the banner is supposed to tell the truth about provenance.
+    """
+    npm, ven = ASSETS[name]
+    if npm is not None and npm.exists():
+        _asset_src[name] = "npm"
+        return npm
+    _asset_src[name] = "vendor"
+    return ven
 
 
 def read(p: Path) -> str:
@@ -84,11 +120,12 @@ def inline_katex_css() -> str:
     We drop the .woff / .ttf fallback sources (every target browser supports
     woff2) so the payload is only the ~20 woff2 faces (~460KB base64).
     """
-    css = read(VENDOR / "katex" / "katex.min.css")
+    css = read(asset("katex.css"))
     if not css:
-        print("WARNING: vendor/katex/katex.min.css missing — math will not render")
+        print("WARNING: katex.min.css missing (neither node_modules nor vendor/)"
+              " — math will not render")
         return ""
-    fonts_dir = VENDOR / "katex" / "fonts"
+    fonts_dir = asset("katex.fonts")
 
     def embed(m):
         fp = fonts_dir / f"{m.group(1)}.woff2"
@@ -105,10 +142,10 @@ def inline_katex_css() -> str:
 def inline_hljs_css() -> str:
     """github-dark as the global default; github (light) scoped to the light
     themes via native CSS nesting so code reads on every theme."""
-    dark = read(VENDOR / "hljs" / "github-dark.min.css")
-    light = read(VENDOR / "hljs" / "github.min.css")
+    dark = read(asset("hljs.dark"))
+    light = read(asset("hljs.light"))
     if not dark:
-        print("WARNING: vendor/hljs github-dark.min.css missing — code theme absent")
+        print("WARNING: highlight.js github-dark.min.css missing — code theme absent")
     out = ["/* ---- highlight.js: github-dark (default) ---- */", dark]
     if light:
         out.append("/* ---- highlight.js: github (light themes override) ---- */")
@@ -119,13 +156,13 @@ def inline_hljs_css() -> str:
 def vendor_js() -> tuple:
     """KaTeX + highlight.js + mermaid as classic (non-module) scripts, so the
     globals exist before the deck.js ES module runs its render pass."""
-    katex = read(VENDOR / "katex" / "katex.min.js")
-    hljs = read(VENDOR / "hljs" / "highlight.min.js")
-    mermaid = read(VENDOR / "mermaid" / "mermaid.min.js")
+    katex = read(asset("katex.js"))
+    hljs = read(asset("hljs.js"))
+    mermaid = read(asset("mermaid.js"))
     for name, blob in (("katex.min.js", katex), ("highlight.min.js", hljs),
                        ("mermaid.min.js", mermaid)):
         if not blob:
-            print(f"WARNING: vendor/{name} missing")
+            print(f"WARNING: {name} missing (neither node_modules nor vendor/)")
     return katex, hljs, mermaid
 
 
@@ -241,6 +278,10 @@ def build(deck_dir: Path) -> int:
                               "\n".join(body)))
     print(f"\nBuilt {out}  ({len(html):,} bytes, {n_slides} slides from "
           f"{len(body) - 1} section file(s) + title, deck.id={deck_id})")
+    npm_used = sorted(k for k, v in _asset_src.items() if v == "npm")
+    ven_used = sorted(k for k, v in _asset_src.items() if v == "vendor")
+    print(f"third-party from npm: {', '.join(npm_used) or '(none)'}")
+    print(f"third-party from vendor/: {', '.join(ven_used) or '(none)'}")
     return 0
 
 

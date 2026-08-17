@@ -16,3 +16,6 @@ edits.json
 
 # OS
 .DS_Store
+
+# npm: 依赖由 package.json + package-lock.json 固定，产物不进仓
+node_modules/
