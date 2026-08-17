@@ -337,6 +337,49 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     outline:2px solid var(--accent-2,#38bdf8);
   }
 
+  /* --- magnetic-alignment guides + live readout (PPTist-style). Both are pure
+     chrome: this <style> and the [data-editor-chrome] nodes are stripped on
+     export, so a guide can never end up in a delivered deck. Guides live INSIDE
+     .edit-overlay, whose offset box is the slide-local coordinate space the snap
+     maths works in, so left/top take the raw local px with no conversion. --- */
+  .eb-guide { position:absolute; pointer-events:none; z-index:20; background:#ff3b8d; }
+  .eb-guide-v { top:0; bottom:0; width:1px; margin-left:-0.5px; }
+  .eb-guide-h { left:0; right:0; height:1px; margin-top:-0.5px; }
+  #deck-drag-badge {
+    position:fixed; display:none; z-index:100000; pointer-events:none;
+    font:600 11px/1.4 ui-monospace,monospace; color:#0c1017;
+    background:var(--accent,#f0b429); padding:2px 6px; border-radius:5px;
+  }
+  /* a locked block refuses drag/resize; show it and hide the grips */
+  html.editing .edit-block.eb-locked { outline:1px solid rgba(255,255,255,.35); }
+  html.editing .edit-block.eb-locked > .eb-rs { display:none; }
+  html.editing .edit-block.eb-locked .eb-handle { background:#8b93a7; }
+
+  /* --- per-slide knob console (dashi-style). Bottom-right so it never fights
+     the toolbar (top) or the filmstrip (left). --- */
+  #deck-knobs {
+    position:fixed; right:14px; bottom:14px; z-index:99997; display:none;
+    min-width:210px; max-width:280px; padding:10px 12px;
+    background:rgba(12,16,23,.94); border:1px solid var(--line,#263145);
+    border-radius:10px; box-shadow:0 12px 34px rgba(0,0,0,.5);
+    font:12px/1.5 system-ui,-apple-system,sans-serif; color:#e6edf7;
+  }
+  #deck-knobs .kp-title {
+    font-weight:700; letter-spacing:.04em; margin-bottom:8px;
+    color:var(--accent,#f0b429); text-transform:none;
+  }
+  #deck-knobs .kp-row {
+    display:grid; grid-template-columns:64px 1fr 30px; gap:8px;
+    align-items:center; margin:6px 0;
+  }
+  #deck-knobs .kp-name { opacity:.8; overflow:hidden; text-overflow:ellipsis; }
+  #deck-knobs .kp-val { text-align:right; font:600 11px ui-monospace,monospace; opacity:.9; }
+  #deck-knobs input[type=range] { width:100%; accent-color:var(--accent,#f0b429); }
+  #deck-knobs select {
+    width:100%; background:#0f141c; color:#e6edf7;
+    border:1px solid var(--line,#263145); border-radius:5px; padding:2px 4px;
+  }
+
   /* --- speaker notes (edit mode): draggable + editable card --- */
   html.editing aside.notes.notes-editing { position:relative; }
   html.editing aside.notes.notes-editing .notes-body {
@@ -550,6 +593,8 @@ function renderBlock(slide, sid, model) {
   el.style.transform = `translate(${model.x || 0}px, ${model.y || 0}px)`;
   if (model.w) el.style.width = model.w + 'px';
   if (model.h) el.style.height = model.h + 'px';
+  if (model.z) el.style.zIndex = String(model.z);
+  el.classList.toggle('eb-locked', !!model.locked);
 
   let body = el.querySelector('.eb-body');
   if (!body) { body = document.createElement('div'); body.className = 'eb-body'; el.appendChild(body); }
@@ -603,30 +648,55 @@ function decorateBlock(el, slide, sid, model) {
 }
 
 // Pointer-events drag: translate block, persist final x/y.
+// Screen deltas are divided by the composite stage scale (same recovery trick as
+// attachResize) so 1px of mouse = 1px slide-local even when the edit stage has
+// shrunk the slide — before this, dragging in a zoomed stage moved the block
+// faster than the cursor and nothing ever landed where you dropped it.
+// Movement is snapped (PPTist-style magnetic alignment) against the slide edges/
+// centre and the other blocks' edges/centres; the matched axes draw guide lines.
+// A whole multi-selection moves together, keeping relative offsets.
 function attachDrag(el, slide, sid, model) {
-  let startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false;
+  let startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false, scale = 1, others = [];
   el.addEventListener('pointerdown', (e) => {
     if (!editing) return;
+    if (model.locked) return;
     if (e.target.closest('.eb-btn')) return;
     if (e.target.closest('.eb-rs')) return;                 // resize grips handle their own pointer
     if (e.target.closest('.eb-body') && e.target.isContentEditable) return;
     dragging = true;
     startX = e.clientX; startY = e.clientY;
     baseX = model.x || 0; baseY = model.y || 0;
+    const rect = el.getBoundingClientRect();
+    scale = (el.offsetWidth > 0) ? (rect.width / el.offsetWidth) : stageScaleNow(slide);
+    if (!scale || !isFinite(scale)) scale = 1;
+    others = coMoveModels(el, slide, sid);   // rest of the multi-selection, with base x/y
     try { el.setPointerCapture(e.pointerId); } catch (_) {}
     el.classList.add('dragging');
     e.preventDefault(); e.stopPropagation();
   });
   el.addEventListener('pointermove', (e) => {
     if (!dragging) return;
-    model.x = baseX + (e.clientX - startX);
-    model.y = baseY + (e.clientY - startY);
+    const rawX = baseX + (e.clientX - startX) / scale;
+    const rawY = baseY + (e.clientY - startY) / scale;
+    const box = { x: rawX, y: rawY, w: el.offsetWidth, h: el.offsetHeight };
+    // Alt/Option temporarily disables magnetism, like every desktop editor.
+    const snap = e.altKey ? { dx: 0, dy: 0, guides: [] } : computeSnap(slide, sid, box, model.id);
+    model.x = Math.round(rawX + snap.dx);
+    model.y = Math.round(rawY + snap.dy);
     el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+    others.forEach((o) => {
+      o.model.x = Math.round(o.bx + (model.x - baseX));
+      o.model.y = Math.round(o.by + (model.y - baseY));
+      o.el.style.transform = `translate(${o.model.x}px, ${o.model.y}px)`;
+    });
+    drawGuides(slide, snap.guides);
+    showBadge(el, `${model.x}, ${model.y}`);
   });
   const end = (e) => {
     if (!dragging) return;
     dragging = false;
     el.classList.remove('dragging');
+    clearGuides(slide); hideBadge();
     try { el.releasePointerCapture(e.pointerId); } catch (_) {}
     save();
   };
@@ -675,6 +745,7 @@ function attachResize(handle, dir, el, slide, sid, model) {
 
   handle.addEventListener('pointerdown', (e) => {
     if (!editing) return;
+    if (model.locked) return;
     active = true;
     sx = e.clientX; sy = e.clientY;
     baseX = model.x || 0; baseY = model.y || 0;
@@ -706,14 +777,27 @@ function attachResize(handle, dir, el, slide, sid, model) {
     }
     model.w = Math.round(w); model.h = Math.round(h);
     model.x = Math.round(x); model.y = Math.round(y);
+    // Snap the MOVING edges only (a resize must not translate the anchored side),
+    // so w/h absorb the correction instead of x/y. Alt disables magnetism.
+    if (!e.altKey) {
+      const sn = computeSnap(slide, sid, { x: model.x, y: model.y, w: model.w, h: model.h },
+                             model.id, { east, west, north, south });
+      if (east)  model.w = Math.max(MIN_W, model.w + sn.dx);
+      if (west)  { model.x += sn.dx; model.w = Math.max(MIN_W, model.w - sn.dx); }
+      if (south) model.h = Math.max(MIN_H, model.h + sn.dy);
+      if (north) { model.y += sn.dy; model.h = Math.max(MIN_H, model.h - sn.dy); }
+      drawGuides(slide, sn.guides);
+    }
     el.style.width = model.w + 'px';
     el.style.height = model.h + 'px';
     el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+    showBadge(el, `${model.w} × ${model.h}`);
   });
   const end = (e) => {
     if (!active) return;
     active = false;
     el.classList.remove('dragging');
+    clearGuides(slide); hideBadge();
     try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
     save();
   };
@@ -1188,6 +1272,7 @@ function showSlide(i) {
   live.forEach((s, k) => s.classList.toggle('active', k === editIdx));
   hidePromoteBtn();
   if (toolbar && toolbar._layoutSel && live[editIdx]) toolbar._layoutSel.value = layoutOf(live[editIdx]);
+  renderKnobPanel();                   // this slide's dials (dashi-style console)
   refreshFilmstrip();
   updateStage();                       // re-place + re-fit the newly active slide
 }
@@ -1474,6 +1559,21 @@ function buildToolbar() {
     mk('＋Image', 'Add an image block (or paste an image)', () => addBlock('image')),
     mk('＋HTML', 'Add a raw HTML block (AI animations/demos)', () => addBlock('html')),
     mk('＋备注', 'Add / focus this slide\'s speaker note (hidden from audience)', addNote),
+    sep(),
+    // --- arrange group (PPTist): align to slide with 1 block selected, align
+    //     within the selection with 2+, distribute with 3+. Shift-click to extend.
+    mk('⇤', '左对齐 (选中 1 个=对齐页面, 2 个以上=对齐选区)', () => alignSelection('left')),
+    mk('⇔', '水平居中', () => alignSelection('hcen')),
+    mk('⇥', '右对齐', () => alignSelection('right')),
+    mk('⤒', '顶对齐', () => alignSelection('top')),
+    mk('⇕', '垂直居中', () => alignSelection('vcen')),
+    mk('⤓', '底对齐', () => alignSelection('bottom')),
+    mk('⋯↔', '水平等距分布 (需选中 3 个以上)', () => distributeSelection('h')),
+    mk('⋮↕', '垂直等距分布 (需选中 3 个以上)', () => distributeSelection('v')),
+    mk('↑层', '置于顶层', () => bumpLayer('front')),
+    mk('↓层', '置于底层', () => bumpLayer('back')),
+    mk('🔒', '锁定 / 解锁选中块 (锁定后不可拖拽缩放)', toggleLock),
+    sep(),
     // "Promote all" is OPT-IN (?promoteall=1) because it is currently unsafe:
     // promotion re-parents a clone into the slide-level .edit-overlay, so any CSS
     // that depends on the original ancestor chain (.cols > .col ul, figure img
@@ -1634,6 +1734,7 @@ function setEditing(on) {
   });
   if (on) refreshFilmstrip();
   else if (blockEditPanel) blockEditPanel.style.display = 'none';
+  renderKnobPanel();                    // show/hide this slide's knob console
   if (!on) hidePromoteBtn();
   if (!on) {
     // Strip only the edit-stage PLACEMENT (transform). Keep `zoom`: our edit-fit
@@ -1681,11 +1782,358 @@ function exitToPresent() {
 //   box -> native text undo/copy/paste; a block outline selected -> block ops.
 // ===========================================================================
 
+// ===========================================================================
+// 9b. MAGNETIC ALIGNMENT + ARRANGE (absorbed from PPTist's editing model)
+//
+// Why this exists: free blocks used to be dropped at raw pixel deltas, so two
+// blocks were never actually flush and nothing lined up with the slide centre.
+// A desktop editor solves that with magnetism, not with a steadier hand.
+//
+// Coordinate space: every number here is SLIDE-LOCAL px — the same unit as
+// model.x/y/w/h and as .edit-overlay's offset box (position:absolute; inset:0),
+// so guides can be positioned with plain left/top and stay correct under the
+// edit stage's zoom (the whole slide is transformed as one).
+// ===========================================================================
+const SNAP_TOL = 6;          // slide-local px; ~1 CSS px on screen at typical stage zoom
+
+function overlayBox(slide) {
+  const ov = overlayFor(slide);
+  return { w: ov.offsetWidth || 0, h: ov.offsetHeight || 0 };
+}
+
+// Every other block on this slide as a local-px rect (skip the one being moved,
+// and skip blocks that are not laid out yet).
+function peerRects(slide, sid, selfId) {
+  const s = store.slides[sid];
+  if (!s || !s.blocks) return [];
+  const ov = overlayFor(slide);
+  return s.blocks.filter((b) => b.id !== selfId).map((b) => {
+    const el = ov.querySelector(`[data-bid="${CSS.escape(b.id)}"]`);
+    return { x: b.x || 0, y: b.y || 0,
+             w: b.w || (el ? el.offsetWidth : 0), h: b.h || (el ? el.offsetHeight : 0) };
+  }).filter((r) => r.w > 0 && r.h > 0);
+}
+
+// Returns {dx, dy, guides}. `edges` (resize only) restricts which of the moving
+// box's own edges may snap: on an east-grip drag only the right edge is live, so
+// snapping the left edge would drag the anchored side and feel broken.
+function computeSnap(slide, sid, box, selfId, edges) {
+  const { w: W, h: H } = overlayBox(slide);
+  const peers = peerRects(slide, sid, selfId);
+  const vTargets = [0, W / 2, W];      // slide left / centre / right
+  const hTargets = [0, H / 2, H];
+  peers.forEach((r) => {
+    vTargets.push(r.x, r.x + r.w / 2, r.x + r.w);
+    hTargets.push(r.y, r.y + r.h / 2, r.y + r.h);
+  });
+  const wantV = edges ? [] : [box.x, box.x + box.w / 2, box.x + box.w];
+  const wantH = edges ? [] : [box.y, box.y + box.h / 2, box.y + box.h];
+  if (edges) {
+    if (edges.west) wantV.push(box.x);
+    if (edges.east) wantV.push(box.x + box.w);
+    if (edges.north) wantH.push(box.y);
+    if (edges.south) wantH.push(box.y + box.h);
+  }
+  const best = (wants, targets) => {
+    let d = 0, at = null, min = SNAP_TOL + 1;
+    wants.forEach((wv) => targets.forEach((tv) => {
+      const diff = tv - wv;
+      if (Math.abs(diff) < Math.abs(min)) { min = diff; d = diff; at = tv; }
+    }));
+    return Math.abs(min) <= SNAP_TOL ? { d, at } : { d: 0, at: null };
+  };
+  const bv = best(wantV, vTargets), bh = best(wantH, hTargets);
+  const guides = [];
+  if (bv.at != null) guides.push({ axis: 'v', at: bv.at });
+  if (bh.at != null) guides.push({ axis: 'h', at: bh.at });
+  return { dx: bv.d, dy: bh.d, guides };
+}
+
+function drawGuides(slide, guides) {
+  const ov = overlayFor(slide);
+  clearGuides(slide);
+  guides.forEach((g) => {
+    const d = document.createElement('div');
+    d.className = 'eb-guide eb-guide-' + g.axis;
+    d.dataset.editorChrome = '1';
+    if (g.axis === 'v') d.style.left = g.at + 'px'; else d.style.top = g.at + 'px';
+    ov.appendChild(d);
+  });
+}
+function clearGuides(slide) {
+  overlayFor(slide).querySelectorAll('.eb-guide').forEach((n) => n.remove());
+}
+
+// Live x,y / w×h readout next to the block being manipulated — the thing that
+// turns "roughly there" into a number you can reproduce on the next slide.
+let badgeEl = null;
+function showBadge(el, text) {
+  if (!badgeEl) {
+    badgeEl = document.createElement('div');
+    badgeEl.id = 'deck-drag-badge';
+    badgeEl.dataset.editorChrome = '1';
+    document.body.appendChild(badgeEl);
+  }
+  const r = el.getBoundingClientRect();
+  badgeEl.textContent = text;
+  badgeEl.style.display = 'block';
+  badgeEl.style.left = Math.round(r.left) + 'px';
+  badgeEl.style.top = Math.max(2, Math.round(r.top) - 24) + 'px';
+}
+function hideBadge() { if (badgeEl) badgeEl.style.display = 'none'; }
+
+// --- multi-selection ------------------------------------------------------
+// selectedBlockEl stays the PRIMARY (all single-block code paths keep working);
+// extraSel holds the additional Shift-clicked blocks. Align/distribute and drag
+// operate on the union.
+let extraSel = [];
+function selectionEls() {
+  const all = selectedBlockEl ? [selectedBlockEl, ...extraSel] : extraSel.slice();
+  return all.filter((el) => el && el.isConnected);
+}
+function clearExtraSel() {
+  extraSel.forEach((el) => el.classList.remove('eb-selected'));
+  extraSel = [];
+}
+function toggleExtraSel(el) {
+  if (el === selectedBlockEl) return;
+  const i = extraSel.indexOf(el);
+  if (i >= 0) { extraSel.splice(i, 1); el.classList.remove('eb-selected'); }
+  else { extraSel.push(el); el.classList.add('eb-selected'); }
+}
+// Models (+ their pre-drag origin) for every co-moving block except the dragged one.
+function coMoveModels(el, slide, sid) {
+  const s = store.slides[sid];
+  if (!s || !s.blocks) return [];
+  return selectionEls().filter((o) => o !== el && o.closest('section.slide') === slide)
+    .map((o) => {
+      const m = s.blocks.find((b) => b.id === o.dataset.bid);
+      return m && !m.locked ? { el: o, model: m, bx: m.x || 0, by: m.y || 0 } : null;
+    }).filter(Boolean);
+}
+
+// --- arrange: align / distribute / z-order / lock --------------------------
+// Align target: with 2+ blocks selected, align to the SELECTION's bounding box
+// (PPTist/Office behaviour); with exactly one, align to the SLIDE. Distribute
+// needs 3+ and spreads the middles evenly between the two extremes.
+function arrangeModels() {
+  const els = selectionEls();
+  if (!els.length) return null;
+  const slide = els[0].closest('section.slide');
+  const sid = sidOf(slide);
+  const s = store.slides[sid];
+  if (!s || !s.blocks) return null;
+  const items = els.filter((el) => el.closest('section.slide') === slide).map((el) => {
+    const m = s.blocks.find((b) => b.id === el.dataset.bid);
+    if (!m || m.locked) return null;
+    return { el, m, w: m.w || el.offsetWidth, h: m.h || el.offsetHeight };
+  }).filter(Boolean);
+  return items.length ? { slide, sid, items } : null;
+}
+function paintArranged(ctx) {
+  ctx.items.forEach(({ el, m }) => { el.style.transform = `translate(${m.x || 0}px, ${m.y || 0}px)`; });
+  saveNow();
+  updateStage();
+}
+function alignSelection(how) {
+  const ctx = arrangeModels();
+  if (!ctx) return;
+  const { items } = ctx;
+  const box = overlayBox(ctx.slide);
+  let L = 0, T = 0, R = box.w, B = box.h;
+  if (items.length > 1) {                    // align within the selection instead
+    L = Math.min(...items.map((i) => i.m.x || 0));
+    T = Math.min(...items.map((i) => i.m.y || 0));
+    R = Math.max(...items.map((i) => (i.m.x || 0) + i.w));
+    B = Math.max(...items.map((i) => (i.m.y || 0) + i.h));
+  }
+  items.forEach((i) => {
+    if (how === 'left')   i.m.x = Math.round(L);
+    if (how === 'hcen')   i.m.x = Math.round((L + R) / 2 - i.w / 2);
+    if (how === 'right')  i.m.x = Math.round(R - i.w);
+    if (how === 'top')    i.m.y = Math.round(T);
+    if (how === 'vcen')   i.m.y = Math.round((T + B) / 2 - i.h / 2);
+    if (how === 'bottom') i.m.y = Math.round(B - i.h);
+  });
+  paintArranged(ctx);
+}
+function distributeSelection(axis) {
+  const ctx = arrangeModels();
+  if (!ctx || ctx.items.length < 3) return;
+  const items = ctx.items.slice().sort((a, b) =>
+    axis === 'h' ? (a.m.x || 0) - (b.m.x || 0) : (a.m.y || 0) - (b.m.y || 0));
+  const first = items[0], last = items[items.length - 1];
+  const startC = axis === 'h' ? (first.m.x || 0) + first.w / 2 : (first.m.y || 0) + first.h / 2;
+  const endC   = axis === 'h' ? (last.m.x || 0) + last.w / 2   : (last.m.y || 0) + last.h / 2;
+  const step = (endC - startC) / (items.length - 1);
+  items.forEach((i, n) => {
+    if (n === 0 || n === items.length - 1) return;
+    const c = startC + step * n;
+    if (axis === 'h') i.m.x = Math.round(c - i.w / 2);
+    else              i.m.y = Math.round(c - i.h / 2);
+  });
+  paintArranged(ctx);
+}
+// z-order: model.z drives style.zIndex (renderBlock applies it). Stored on the
+// model so it survives export/import, unlike DOM sibling order which the editor
+// rebuilds on every boot.
+function bumpLayer(dir) {
+  const ctx = arrangeModels();
+  if (!ctx) return;
+  const all = store.slides[ctx.sid].blocks;
+  const zs = all.map((b) => b.z || 0);
+  const hi = Math.max(0, ...zs), lo = Math.min(0, ...zs);
+  ctx.items.forEach((i) => { i.m.z = (dir === 'front') ? hi + 1 : lo - 1; });
+  ctx.items.forEach((i) => { i.el.style.zIndex = String(i.m.z); });
+  saveNow();
+}
+function toggleLock() {
+  const els = selectionEls();
+  if (!els.length) return;
+  const slide = els[0].closest('section.slide');
+  const s = store.slides[sidOf(slide)];
+  if (!s || !s.blocks) return;
+  els.forEach((el) => {
+    const m = s.blocks.find((b) => b.id === el.dataset.bid);
+    if (!m) return;
+    m.locked = !m.locked;
+    el.classList.toggle('eb-locked', !!m.locked);
+  });
+  saveNow();
+}
+// Arrow-key nudge (1px, Shift = 10px) — the only way to place a block exactly.
+function nudgeSelection(dx, dy) {
+  const ctx = arrangeModels();
+  if (!ctx) return false;
+  ctx.items.forEach((i) => { i.m.x = (i.m.x || 0) + dx; i.m.y = (i.m.y || 0) + dy; });
+  paintArranged(ctx);
+  return true;
+}
+
+// ===========================================================================
+// 9c. PER-SLIDE KNOB CONSOLE (absorbed from dashi-ppt-skill)
+//
+// The idea worth stealing: a generated slide should ship with the DIALS the
+// author will actually reach for — how many modules, which accent, where the
+// emphasis sits — so tuning a page is a slider drag instead of another agent
+// round-trip. We keep our own architecture: the knobs are DECLARED IN THE
+// MARKUP and their effect is plain CSS vars + data-attributes, so present mode,
+// export and print all see the tuned result with no runtime of their own.
+//
+// Author syntax on a <section class="slide">:
+//     data-knobs="cols:2-4=3|accent:violet,cyan,amber=violet|show:1-6=6"
+//   name:min-max=default   -> range slider
+//   name:a,b,c=a           -> select
+// Effects applied to the slide element:
+//   style --k-<name>: <value>      (use in CSS: grid-template-columns: repeat(var(--k-cols),1fr))
+//   data-k-<name>="<value>"        (use in CSS: [data-k-accent="cyan"] { --accent: … })
+//   any descendant with data-knob-count="<name>" keeps only the first <value>
+//   element children (the "drag the slider to add/remove modules" behaviour);
+//   the rest get .knob-hidden, which x-knobs.css hides in every mode.
+// Values persist to store.slides[sid].knobs, so they travel with edits.json.
+// ===========================================================================
+function parseKnobs(slide) {
+  const spec = (slide.dataset.knobs || '').trim();
+  if (!spec) return [];
+  const out = [];
+  spec.split('|').forEach((part) => {
+    const m = /^\s*([A-Za-z][\w-]*)\s*:\s*([^=]+?)\s*(?:=\s*(.*?))?\s*$/.exec(part);
+    if (!m) return;
+    const [, name, body, def] = m;
+    const range = /^(-?\d+)\s*-\s*(-?\d+)$/.exec(body);
+    if (range) {
+      const min = +range[1], max = +range[2];
+      out.push({ name, type: 'range', min, max, def: def != null && def !== '' ? +def : min });
+    } else {
+      const options = body.split(',').map((s) => s.trim()).filter(Boolean);
+      if (options.length) out.push({ name, type: 'select', options, def: def || options[0] });
+    }
+  });
+  return out;
+}
+function knobValue(sid, knob) {
+  const s = store.slides[sid];
+  const v = s && s.knobs ? s.knobs[knob.name] : undefined;
+  if (v === undefined || v === null || v === '') return knob.def;
+  return knob.type === 'range' ? +v : v;
+}
+function applyKnobsToSlide(slide) {
+  const knobs = parseKnobs(slide);
+  if (!knobs.length) return;
+  const sid = sidOf(slide);
+  knobs.forEach((k) => {
+    const v = knobValue(sid, k);
+    slide.style.setProperty('--k-' + k.name, String(v));
+    slide.dataset['k' + k.name.charAt(0).toUpperCase() + k.name.slice(1)] = String(v);
+    slide.querySelectorAll(`[data-knob-count="${CSS.escape(k.name)}"]`).forEach((box) => {
+      Array.from(box.children).forEach((child, i) => {
+        child.classList.toggle('knob-hidden', i >= (+v || 0));
+      });
+    });
+    // Spotlight the nth child (1-based). Done in JS because nth-child() cannot
+    // take a CSS var; x-knobs.css only supplies the dim/highlight styling.
+    slide.querySelectorAll(`[data-knob-focus="${CSS.escape(k.name)}"]`).forEach((box) => {
+      Array.from(box.children).forEach((child, i) => {
+        child.classList.toggle('knob-focused', i === (+v || 1) - 1);
+      });
+    });
+  });
+}
+function applyKnobs() { liveSlides().forEach(applyKnobsToSlide); }
+
+let knobPanel = null;
+function renderKnobPanel() {
+  const slide = liveSlides()[editIdx];
+  const knobs = slide ? parseKnobs(slide) : [];
+  if (!knobPanel) {
+    knobPanel = document.createElement('div');
+    knobPanel.id = 'deck-knobs';
+    knobPanel.dataset.editorChrome = '1';
+    document.body.appendChild(knobPanel);
+  }
+  if (!editing || !knobs.length) { knobPanel.style.display = 'none'; return; }
+  const sid = sidOf(slide);
+  knobPanel.style.display = 'block';
+  knobPanel.innerHTML = '<div class="kp-title">控制台 · 本页</div>';
+  knobs.forEach((k) => {
+    const row = document.createElement('label');
+    row.className = 'kp-row';
+    const v = knobValue(sid, k);
+    const nameEl = document.createElement('span');
+    nameEl.className = 'kp-name'; nameEl.textContent = k.name;
+    let input;
+    if (k.type === 'range') {
+      input = document.createElement('input');
+      input.type = 'range'; input.min = k.min; input.max = k.max; input.step = 1; input.value = v;
+    } else {
+      input = document.createElement('select');
+      k.options.forEach((o) => {
+        const op = document.createElement('option');
+        op.value = o; op.textContent = o; if (o === String(v)) op.selected = true;
+        input.appendChild(op);
+      });
+    }
+    const valEl = document.createElement('span');
+    valEl.className = 'kp-val'; valEl.textContent = String(v);
+    input.addEventListener('input', () => {
+      const s = slideStoreBySid(sid);
+      s.knobs = s.knobs || {};
+      s.knobs[k.name] = k.type === 'range' ? +input.value : input.value;
+      valEl.textContent = String(s.knobs[k.name]);
+      applyKnobsToSlide(slide);
+      save(); updateStage();
+    });
+    row.append(nameEl, input, valEl);
+    knobPanel.appendChild(row);
+  });
+}
+
 // --- selection (single block is enough; filmstrip still owns slide selection) ---
 let selectedBlockEl = null;
 function clearSelection() {
   if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = null;
+  clearExtraSel();
 }
 function selectBlock(el) {
   if (!el) return;
@@ -1711,6 +2159,9 @@ document.addEventListener('mousedown', (e) => {
   if (blk) {
     const body = e.target.closest('.eb-body');
     if (body && body.getAttribute('contenteditable') === 'true') return; // typing in block text
+    // Shift-click extends the selection (align/distribute/nudge then act on all).
+    if (e.shiftKey && selectedBlockEl && blk !== selectedBlockEl) { toggleExtraSel(blk); return; }
+    if (!e.shiftKey) clearExtraSel();
     selectBlock(blk);
     return;
   }
@@ -1837,6 +2288,7 @@ function rehydrateFromStore() {
   restoreBlocks();                       // rebuild free blocks from store (decorates when editing)
   applyPromotions();                     // re-hide originals recorded as promoted
   applyLayouts();                        // re-apply persisted named layouts
+  applyKnobs();                          // re-apply persisted knob values
   setEditableNotes(false);               // unwrap any note editing chrome
   restoreNotes();                        // reapply persisted note text (recreates asides)
   if (editing) { setEditableText(true); setEditableNotes(true); }
@@ -1891,6 +2343,15 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && editing && selectedBlockEl) {   // Esc first clears selection, not exit
     e.preventDefault(); e.stopPropagation(); clearSelection(); return;
   }
+  // Arrow-key nudge of the SELECTED block(s): 1px, Shift = 10px. Must come before
+  // the slide-navigation arrows below, otherwise ←/→ would flip the page instead.
+  if (editing && !typing && !meta && selectionEls().length &&
+      /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
+    const step = e.shiftKey ? 10 : 1;
+    const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+    const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+    if (nudgeSelection(dx, dy)) { e.preventDefault(); e.stopPropagation(); return; }
+  }
   if ((e.key === 'e' || e.key === 'E') && !typing && !e.metaKey && !e.ctrlKey) {
     e.preventDefault(); e.stopPropagation();
     if (editing) exitToPresent(); else enterEdit();
@@ -1925,6 +2386,7 @@ applyTextOverrides();
 restoreBlocks();                                   // edits visible in present mode too
 applyPromotions();                                 // hide originals that were promoted (no dup)
 applyLayouts();                                    // apply each slide's persisted named layout
+applyKnobs();                                      // apply each slide's persisted knob values
 restoreNotes();                                    // recreate persisted notes (hidden for audience)
 slides = liveSlides();
 loadHistory();                                     // undo/redo baseline (survives our reloads)
@@ -1936,3 +2398,76 @@ if (sessionStorage.getItem(RESUME_KEY) === '1') {  // resume edit mode after imp
 }
 
 console.info('[editor] ready — "e" edit · "t" theme · deck="%s" · %d slides', DECK_TITLE, slides.length);
+
+// ===========================================================================
+// 15. ?selftest=1 — in-page assertions for the EDIT-ONLY behaviour
+// ---------------------------------------------------------------------------
+// Why in-page: snapping / align / nudge / lock / the knob console only exist
+// after a real pointer or keyboard interaction, which `chrome --dump-dom` cannot
+// produce and which no Playwright is installed here to drive. So the suite runs
+// itself inside the page and writes its verdict into #lcdeck-selftest, where
+// qa_smoke.py reads it out of the dumped DOM. Only active with the query flag,
+// so a delivered deck never runs it. It mutates the store, hence the reset at
+// the end — never point it at a deck whose edits you care about.
+// ===========================================================================
+if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
+  const results = [];
+  const t = (name, ok, detail) => results.push(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
+  try {
+    enterEdit();
+    const slide = liveSlides()[editIdx];
+    const sid = sidOf(slide);
+    slideStoreBySid(sid).blocks = [];
+    const mk2 = (x, y) => {
+      const m = { id: nextId(), type: 'html', content: '<p>t</p>', x, y, w: 200, h: 100 };
+      slideStoreBySid(sid).blocks.push(m);
+      return { m, el: renderBlock(slide, sid, m) };
+    };
+    const a = mk2(100, 100), b = mk2(303, 400);   // b.x is 3px off a.x -> inside SNAP_TOL
+
+    const snap = computeSnap(slide, sid, { x: 303, y: 400, w: 200, h: 100 }, b.m.id);
+    t('snap pulls a near-flush edge into line', snap.dx === -3, `dx=${snap.dx}`);
+    t('snap emits a guide for the matched axis', snap.guides.some((g) => g.axis === 'v'),
+      JSON.stringify(snap.guides));
+    // 717/717+200 lines up with nothing on the x axis (the y axis is left out of
+    // the claim on purpose: whether 613 happens to sit near a horizontal target
+    // depends on the deck's viewport height, which a unit claim must not assume).
+    const far = computeSnap(slide, sid, { x: 717, y: 613, w: 200, h: 100 }, b.m.id);
+    t('snap stays off beyond the tolerance on the unmatched axis',
+      far.dx === 0 && !far.guides.some((g) => g.axis === 'v'),
+      `dx=${far.dx} guides=${JSON.stringify(far.guides)}`);
+
+    selectBlock(a.el); toggleExtraSel(b.el);
+    t('shift-click builds a multi-selection', selectionEls().length === 2,
+      String(selectionEls().length));
+    alignSelection('left');
+    t('align-left flushes the selection', a.m.x === 100 && b.m.x === 100,
+      `${a.m.x}/${b.m.x}`);
+    nudgeSelection(0, -5);
+    t('arrow nudge moves every selected block', a.m.y === 95 && b.m.y === 395,
+      `${a.m.y}/${b.m.y}`);
+    bumpLayer('front');
+    t('layer bump writes a z on the model', (a.m.z || 0) > 0, String(a.m.z));
+    clearExtraSel(); selectBlock(b.el); toggleLock();
+    t('lock flag set + reflected on the element',
+      b.m.locked === true && b.el.classList.contains('eb-locked'));
+
+    const knobSlide = liveSlides().find((s) => s.dataset.knobs);
+    if (knobSlide) {
+      showSlide(liveSlides().indexOf(knobSlide));
+      const panel = document.getElementById('deck-knobs');
+      const inputs = panel ? panel.querySelectorAll('input,select').length : 0;
+      t('knob console renders one control per declared knob',
+        !!panel && panel.style.display === 'block' && inputs === parseKnobs(knobSlide).length,
+        `${inputs}/${parseKnobs(knobSlide).length}`);
+    } else t('knob console (no knobbed slide in this deck)', true, 'skipped');
+  } catch (err) {
+    t('suite ran without throwing', false, String(err && err.message || err));
+  }
+  try { localStorage.removeItem(LS_KEY); } catch (_) {}   // never leave test edits behind
+  const bad = results.filter((r) => r.startsWith('FAIL'));
+  const out = document.createElement('pre');
+  out.id = 'lcdeck-selftest';
+  out.textContent = (bad.length ? 'SELFTEST FAILED\n' : 'SELFTEST OK\n') + results.join('\n');
+  document.body.appendChild(out);
+}, 300);

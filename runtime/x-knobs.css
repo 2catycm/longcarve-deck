@@ -1,0 +1,68 @@
+/* 講席 Jiangxi — x-knobs.css
+ *
+ * Styling hooks for the per-slide KNOB console (see editor.js §9c, absorbed from
+ * dashi-ppt-skill's "每页都自带控制台" idea). The console itself is edit-mode
+ * chrome; THIS file is the part that must survive present / export / print,
+ * because it is what turns a knob VALUE into layout.
+ *
+ * A knob named `foo` sets, on the <section class="slide">:
+ *     --k-foo: <value>          and        data-k-foo="<value>"
+ * Use the CSS var for numbers you feed into calc()/repeat(), and the attribute
+ * for discrete choices you want to select on.
+ *
+ * Author example:
+ *   <section class="slide" data-knobs="cols:2-4=3|accent:violet,cyan,amber=violet|show:1-6=6">
+ *     <div class="knob-grid" data-knob-count="show">
+ *       <div class="kcard">…</div>  <!-- 6 of these; the slider hides the tail -->
+ *     </div>
+ *   </section>
+ */
+
+/* --- module count: children past the knob value are dropped in EVERY mode.
+   display:none (not visibility) so the grid actually reflows to the new count,
+   which is the whole point of the "drag to add/remove modules" dial. --- */
+.knob-hidden { display: none !important; }
+
+/* --- column grid driven by a numeric knob (default 3 if no knob declared) --- */
+.knob-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--k-cols, 3), minmax(0, 1fr));
+  gap: var(--knob-gap, 0.9em);
+  align-items: stretch;
+}
+
+/* --- a plain module card, so a knob demo needs no bespoke CSS per talk --- */
+.kcard {
+  padding: 0.85em 1em;
+  border: 1px solid var(--line, #263145);
+  border-left: 3px solid var(--accent, #f0b429);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.kcard > :first-child { margin-top: 0; }
+.kcard > :last-child { margin-bottom: 0; }
+
+/* --- accent palette switchable per slide WITHOUT leaving the theme: only the
+   accent pair is overridden, so type/background/spacing stay the theme's. This
+   is the "风格内配色切换" idea; it is deliberately a small closed set — a free
+   colour picker is how decks stop looking like one deck. --- */
+.slide[data-k-accent="violet"] { --accent: #a78bfa; --accent-2: #38bdf8; }
+.slide[data-k-accent="cyan"]   { --accent: #22d3ee; --accent-2: #a78bfa; }
+.slide[data-k-accent="amber"]  { --accent: #f0b429; --accent-2: #fb7185; }
+.slide[data-k-accent="rose"]   { --accent: #fb7185; --accent-2: #f0b429; }
+.slide[data-k-accent="lime"]   { --accent: #a3e635; --accent-2: #22d3ee; }
+
+/* --- density: one dial for the speaker-led (few words, big type) vs
+   reading-first (dense, self-contained) split, instead of hand-tuning sizes. --- */
+.slide[data-k-density="1"] { --knob-scale: 1.14; --knob-gap: 1.2em; }
+.slide[data-k-density="2"] { --knob-scale: 1.00; --knob-gap: 0.9em; }
+.slide[data-k-density="3"] { --knob-scale: 0.90; --knob-gap: 0.65em; }
+.slide[data-k-density] :is(p, li, .kcard) { font-size: calc(1em * var(--knob-scale, 1)); }
+
+/* --- emphasis: the nth module gets the spotlight, the rest recede. Lets a
+   speaker re-point a page at the last minute without rewriting it. The
+   .knob-focused class is placed by editor.js from a [data-knob-focus="<knob>"]
+   container, because nth-child() cannot take a CSS var. --- */
+[data-knob-focus] > * { opacity: 0.55; transition: opacity .25s ease; }
+[data-knob-focus] > .knob-focused { opacity: 1; }
+.knob-focused { box-shadow: 0 0 0 2px var(--accent, #f0b429); border-radius: 10px; }

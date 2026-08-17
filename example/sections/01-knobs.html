@@ -1,0 +1,30 @@
+<!-- Self-test for the features absorbed from PPTist (editing) and dashi (knobs).
+     Open with `e` to see the knob console (bottom-right) and the align toolbar. -->
+<section class="slide" data-title="控制台自检"
+         data-knobs="cols:1-4=3|show:1-6=5|accent:violet,cyan,amber,rose,lime=violet|density:1-3=2|focus:1-5=2">
+  <h2>每页自带控制台：拖滑杆改结构，不用回去改代码</h2>
+  <div class="knob-grid" data-knob-count="show" data-knob-focus="focus">
+    <div class="kcard"><strong>模块 1</strong><p>show 滑杆控制显示几个</p></div>
+    <div class="kcard"><strong>模块 2</strong><p>focus 滑杆控制哪个被点亮</p></div>
+    <div class="kcard"><strong>模块 3</strong><p>cols 滑杆控制几列</p></div>
+    <div class="kcard"><strong>模块 4</strong><p>accent 下拉换风格内配色</p></div>
+    <div class="kcard"><strong>模块 5</strong><p>density 滑杆换讲述/自读密度</p></div>
+    <div class="kcard"><strong>模块 6</strong><p>默认被 show=5 隐藏</p></div>
+  </div>
+  <p class="takeaway">👉 knob 值写进 edits.json，演示与导出都看到调好的结果
+    <span class="cite">[dashi-ppt-skill 控制台; verify]</span></p>
+  <aside class="notes">按 e 进编辑模式，右下角出现「控制台 · 本页」。</aside>
+</section>
+
+<section class="slide" data-title="磁吸对齐自检">
+  <h2>自由块现在会吸附，而不是靠手稳</h2>
+  <ul>
+    <li class="fragment">拖动自由块时吸附到页面左/中/右、上/中/下，以及其它块的边与中线；命中的轴画粉线
+      <span class="cite">[PPTist 磁性对齐; verify]</span></li>
+    <li class="fragment">按住 <code>Alt</code> 临时关掉磁吸；方向键微调 1px，<code>Shift</code>+方向键 10px</li>
+    <li class="fragment">Shift 点选多个块 → 工具栏 <code>⇤ ⇔ ⇥ ⤒ ⇕ ⤓</code> 对齐、<code>⋯↔ ⋮↕</code> 等距分布</li>
+    <li class="fragment">拖动/缩放时左上角显示 <code>x, y</code> 与 <code>w × h</code>，可复现到下一页</li>
+  </ul>
+  <p class="takeaway">👉 先修「放不准」，再谈自由排版；这是 promote 当年爆掉的另一半原因
+    <span class="cite">[deck/README.md §3.2]</span></p>
+</section>

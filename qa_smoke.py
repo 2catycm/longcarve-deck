@@ -76,6 +76,12 @@ def checks(dom: str, src: str) -> list:
           "cs-line" in dom or "hl-dim" in dom or "is-active" in dom)
     gated("fragments present", 'class="fragment' in src, 'class="fragment' in dom)
     gated("named layout preserved", "layout-" in src, "layout-" in dom)
+    # Knob console: a declared knob must reach the DOM as --k-<name> + data-k-<name>,
+    # and a data-knob-count container must have hidden its tail children. Without
+    # this, a knob silently does nothing and the page looks "just fine" but static.
+    gated("knobs applied (--k-* + data-k-*)", "data-knobs=" in src,
+          "--k-" in dom and "data-k-" in dom)
+    gated("knob-count trimmed children", "data-knob-count=" in src, "knob-hidden" in dom)
 
     # Unconditional: these must hold for any deck the engine builds.
     # The citation floor is counted on the SOURCE, not the DOM: the inlined runtime
@@ -91,6 +97,14 @@ def checks(dom: str, src: str) -> list:
         (f"citation floor ({n_cites} cites / {n_slides} slides)", n_cites >= n_slides),
     ]
     return out
+
+
+def render(chrome: Path, index: Path, query: str = "") -> tuple:
+    r = subprocess.run([str(chrome), "--no-sandbox", "--disable-gpu",
+                        "--virtual-time-budget=9000", "--dump-dom",
+                        index.as_uri() + query],
+                       capture_output=True, text=True, timeout=180)
+    return r.stdout, r.stderr
 
 
 def main() -> int:
@@ -120,20 +134,33 @@ def main() -> int:
         return 2
 
     chrome = find_chromium()
-    r = subprocess.run([str(chrome), "--no-sandbox", "--disable-gpu",
-                        "--virtual-time-budget=8000", "--dump-dom", index.as_uri()],
-                       capture_output=True, text=True, timeout=180)
-    dom = r.stdout
+    dom, err = render(chrome, index)
     if len(dom) < 1000:
-        print("ERROR: Chromium produced no DOM.\n" + r.stderr[-2000:])
+        print("ERROR: Chromium produced no DOM.\n" + err[-2000:])
         return 2
 
     # Console errors from the page. Chromium's stderr is noisy with GPU/font/dbus
     # complaints that say nothing about our code, so filter to real JS failures.
-    js_err = [ln for ln in r.stderr.splitlines()
+    js_err = [ln for ln in err.splitlines()
               if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
 
     result = checks(dom, src)
+
+    # Second pass with ?selftest=1: editor.js runs its own in-page suite for the
+    # interaction-only behaviour (snapping / align / nudge / lock / knob console)
+    # that --dump-dom cannot reach, and prints the verdict into #lcdeck-selftest.
+    st_dom, st_err = render(chrome, index, "?selftest=1")
+    m = re.search(r'<pre id="lcdeck-selftest">(.*?)</pre>', st_dom, re.S)
+    if not m:
+        result.append(("editor selftest reported", False))
+    else:
+        body = m.group(1)
+        result.append(("editor selftest", body.lstrip().startswith("SELFTEST OK")))
+        for ln in body.strip().splitlines()[1:]:
+            print("      " + ln.strip())
+    js_err += [ln for ln in st_err.splitlines()
+               if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
+
     failed = [n for n, ok in result if not ok]
     for n, ok in result:
         print(("PASS  " if ok else "FAIL  ") + n)

@@ -25,7 +25,7 @@
 `talks/<日期>-<主题>/`）。引擎里**不放任何具体讲稿的信息**。
 
 ```bash
-# 自检：构建 + headless 渲染 + 10 项特性断言（无需 npm/pip 安装）
+# 自检：构建 + headless 渲染 + 特性断言 + 编辑器交互自检（无需 npm/pip 安装）
 python3 qa_smoke.py
 
 # 构建某一场讲演（生成 <deck>/index.html）
@@ -40,8 +40,14 @@ python3 serve.py example                # → http://localhost:8420/index.html
 python3 serve.py example --port 8000
 ```
 
-`--deck` 缺省是引擎旁的 `example/`（自检页）。`deck.toml` 必填 `deck.id` 与
-`deck.title`，其余（`kicker` / `subtitle` / `notes` / `theme`）可选：
+`--deck` 缺省是引擎旁的 `example/`（自检页）。`qa_smoke.py` 跑两遍渲染：一遍验
+「build.py 有没有漏内联 / 运行时有没有加载即抛」，一遍带 `?selftest=1` 让 `editor.js`
+在页面内跑自己的交互自检（磁吸、对齐、微调、锁定、控制台）——`--dump-dom` 摸不到指针
+事件，本机也没有 Playwright，所以这套断言写在页面里、结果写进 `#lcdeck-selftest`。
+`?selftest=1` 会改动 store 并在结束时清掉本 deck 的 localStorage，**不要对着有价值的
+编辑跑它**。
+
+`deck.toml` 必填 `deck.id` 与 `deck.title`，其余（`kicker` / `subtitle` / `notes` / `theme`）可选：
 
 ```toml
 [deck]
@@ -138,6 +144,10 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | `＋Image` | 新增图片块（弹窗填 URL / data-URL；也可直接**粘贴图片** → FileReader 转 data-URL 块） |
 | `＋HTML` | 新增原始 HTML 块（`innerHTML` 注入，用于 AI 自定义动画 / demo） |
 | `＋备注` | 为当前页新增 / 聚焦讲者备注（`<aside class="notes">`，观众不可见） |
+| `⌗ 对齐组` `⇤ ⇔ ⇥ ⤒ ⇕ ⤓` | 对齐选中块：选中 1 个=对齐页面，选中 2 个以上=对齐选区包围盒（见 §3.7） |
+| `⋯↔` `⋮↕` | 水平 / 垂直等距分布（需选中 3 个以上） |
+| `↑层` `↓层` | 置顶 / 置底（写 `model.z`，随导出与导入一起走） |
+| `🔒` | 锁定 / 解锁选中块（锁定后不响应拖拽与缩放） |
 | `⇧ 全部提升 (实验)` | **默认不显示**，需在 URL 上加 `?promoteall=1` 才出现。已知会破坏依赖祖先的样式，见 §3.2 |
 | `◀` / `▶` | 上一页 / 下一页（编辑内导航） |
 | `▤` | 显示 / 隐藏左侧缩略图栏 |
@@ -169,6 +179,8 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | 操作 | 键 | 条件 |
 |------|----|------|
 | 选中块 | 单击块（点击激活的文本体不算选中，是放光标） | 编辑模式 |
+| 追加选中 | `Shift` + 单击另一个块 | 编辑模式（见 §3.7） |
+| 微调位置 | `←↑→↓`（`Shift` 为 10px） | 非打字、已选块（优先于翻页） |
 | 复制 | `Cmd/Ctrl + C` | 非打字、已选块 |
 | 剪切 | `Cmd/Ctrl + X` | 非打字、已选块 |
 | 粘贴 | `Cmd/Ctrl + V` | 非打字、剪贴板有块（粘到当前页，偏移 +24px） |
@@ -188,6 +200,44 @@ theme = ""                    # "" | thu | thu-dark | minimal
 ### 3.6 编辑“舞台”（stage）
 
 编辑时当前页被缩放安置进“视口减去顶部工具栏和左侧缩略图栏（+间距）”的自由矩形里，**任何 chrome 都不会遮挡幻灯片**；内容 fit（zoom）先按自然布局测量，再折叠进安置缩放，保证舞台渲染忠实于演示。
+
+### 3.7 磁吸对齐与排列（吸收自 PPTist）
+
+自由块以前是按**原始像素增量**落点的：舞台缩放过的页面里，鼠标走 1px 块要走 1/缩放比 px，所以谁都对不齐、也从来落不到松手的地方。现在：
+
+- **屏幕位移换算**：拖拽与缩放共用同一套 `rect.width / offsetWidth` 复合缩放还原，1px 鼠标 = 1px 幻灯片本地坐标。
+- **磁吸**：拖动时吸附到页面的左/中/右、上/中/下，以及本页**其它块**的左/中/右、上/中/下；命中的轴画一条粉色参考线。阈值 6 本地 px，按住 `Alt` 临时关闭。
+- **缩放只吸移动的那条边**：拉东侧手柄时只有右边参与吸附，否则会把锚定的那一侧也拖走。
+- **数字读数**：拖动显示 `x, y`，缩放显示 `w × h`（左上角小徽章），下一页要复现同一位置时直接抄。
+- **多选**：`Shift` 点选追加。整个选区一起拖，保持相对位置。
+- **对齐 / 分布**：选 1 个=对齐页面，选 2 个以上=对齐**选区包围盒**（Office / PPTist 行为）；分布需要 3 个以上，把中线在两端之间等距铺开。
+- **方向键微调**：1px，`Shift` 为 10px —— 这是唯一能把块放到精确位置的方式。
+- **层级与锁定**：`↑层 / ↓层` 写 `model.z`（不靠 DOM 兄弟顺序，编辑器每次启动都会重建它）；锁定块不响应拖拽缩放。
+
+参考线与读数都是 `[data-editor-chrome]` + 编辑期 `<style>`，导出时一并剥离，不可能出现在交付的 deck 里。
+
+### 3.8 每页控制台 knobs（吸收自 dashi-ppt-skill）
+
+值得偷的那个点子：**生成出来的页应该自带作者真正会去拧的旋钮**——显示几个模块、用哪个强调色、重点落在第几块——这样调一页是拖一下滑杆，而不是再让 agent 跑一轮。我们保留自己的架构：旋钮**声明在标记里**，效果只是 CSS 变量 + `data-` 属性，所以演示、导出、打印都直接看到调好的结果，不需要各自的运行时。
+
+作者语法写在 `<section class="slide">` 上：
+
+```html
+<section class="slide"
+         data-knobs="cols:1-4=3|show:1-6=5|accent:violet,cyan,amber=violet|density:1-3=2|focus:1-5=2">
+  <div class="knob-grid" data-knob-count="show" data-knob-focus="focus">
+    <div class="kcard">模块 1</div>
+    …
+  </div>
+</section>
+```
+
+- `name:min-max=default` → 滑杆；`name:a,b,c=a` → 下拉。
+- 效果落在该 `<section>` 上：`--k-<name>: <值>` 与 `data-k-<name>="<值>"`。数字用变量（`repeat(var(--k-cols),1fr)`），离散选项用属性选择器（`[data-k-accent="cyan"]`）。
+- `data-knob-count="<knob>"` 的容器只保留前 N 个**元素子节点**，其余加 `.knob-hidden`（`display:none`，所以栅格会真的重排）——这就是「拖滑杆增减模块」。
+- `data-knob-focus="<knob>"` 的容器把第 N 个子节点加 `.knob-focused` 点亮、其余压暗（`nth-child()` 吃不了 CSS 变量，所以这一步在 JS 里做）。
+- 编辑模式下右下角出现「控制台 · 本页」，每个旋钮一个控件；值写进 `store.slides[sid].knobs`，随 `edits.json` 一起走。
+- `runtime/x-knobs.css` 提供开箱可用的 `.knob-grid` / `.kcard` / 5 组风格内配色 / 3 档密度，**它必须随产物内联**（旋钮值变成版式靠它）。配色刻意是个封闭小集合：自由取色是 deck 不再像同一份 deck 的开始。
 
 ---
 
@@ -314,7 +364,6 @@ flowchart LR
 浏览器 `Ctrl/⌘ + P` → 打印 / 另存 PDF。`print.css` 保证一页一张、去除 chrome。
 
 ### 6.4 vendor 目录
-
 `vendor/` 存放被内联的第三方库（都是本地文件，构建期读入）：`katex/`（js + css + woff2 字体）、`hljs/`（js + 明/暗主题 css）、`mermaid/`（js，见 §4.6）。
 
 ---
@@ -325,7 +374,7 @@ flowchart LR
 deck/                         # ← 引擎（本仓）
 ├── build.py                  # 构建器：deck.toml + sections → 单文件 index.html
 ├── serve.py                  # 本地服务(默认 :8420)；PUT /__save_edits__ → edits.json
-├── qa_smoke.py               # headless 自检：构建 + 渲染 + 10 项特性断言
+├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── runtime/
 │   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
@@ -333,6 +382,7 @@ deck/                         # ← 引擎（本仓）
 │   ├── theme.css             # 基础主题（Dark-Tech）
 │   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
+│   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
 │   └── print.css             # 打印/PDF
 ├── vendor/                   # katex / hljs / mermaid（构建期内联源）
 └── example/                  # ← 一场「讲演」的形状（这一份是引擎自检页）
@@ -367,10 +417,12 @@ deck/                         # ← 引擎（本仓）
   "slides": {
     "<sid>": {
       "layout": "default|two-cols|image-right|…",   // 命名布局
+      "knobs":  { "<knob 名>": 3 | "cyan" },         // 每页控制台的旋钮值 (§3.8)
       "texts":  { "<eid>": "<innerHTML 覆盖>" },     // 就地文本编辑
       "blocks": [                                     // 自由块
         { "id","type":"markdown|image|html",
           "content"|"src", "x","y","w","h",
+          "z": 0, "locked": false,                    // 层级与锁定 (§3.7)
           "promoted": "<pid>" }                       // 若为提升块
       ],
       "notes": { "text":"<innerHTML>", "x","y" },     // 讲者备注
@@ -387,9 +439,14 @@ deck/                         # ← 引擎（本仓）
 
 ---
 
-## 8. 与 reveal.js / Slidev 的关系
+## 8. 与 reveal.js / Slidev / PPTist / dashi 的关系
 
 本框架已原生实现 reveal.js 的多数核心（fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF），并从 Slidev 选择性借鉴了命名布局、代码行步进、画笔批注等好点子——但坚持**零依赖、单文件、离线**路线，不引入 Node / Vue / 引擎。其独家护城河是**单文件即托管即离线**与**浏览器内 WYSIWYG 拖拽编辑器**（Slidev 明确没有 GUI 编辑器）。
+
+2026-08 又定向吸收了两处别人做得更专业的地方：
+
+- **[PPTist](https://github.com/pipipi-pikachu/PPTist)（Vue3 在线 PPT 编辑器）** — 它的强项是**编辑体验**。吸收了：磁性对齐 + 参考线、屏幕位移按舞台缩放换算、拖动/缩放数字读数、多选 + 对齐 + 等距分布、层级、锁定、方向键微调（§3.7）。**没有**吸收它的画布式元素模型（形状/线条/表格/图表/富文本工具栏/PPTX 导入导出）：那要一个 Vue 运行时和一套自己的元素 schema，和我们「DOM 即真源 + 单文件」的路线正面冲突。
+- **[dashi-ppt-skill](https://github.com/chuspeeism/dashi-ppt-skill)（AI agent 出网页 PPT）** — 它的强项是**生成之后怎么改**。吸收了：每页自带控制台（滑杆/下拉调模块数量、列数、风格内配色、密度、页面重点，§3.8）。**没有**吸收它的 12 套主题 × 1020 个版式库与 PPTX 导出：版式库是内容资产不是引擎能力，该长在各场讲稿里；PPTX 导出在它那边是专有组件，且和我们「一份 HTML 交付到底」的定位无关。
 
 ## 由来与许可
 

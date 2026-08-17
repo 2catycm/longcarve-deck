@@ -79,10 +79,34 @@ talks/<date>-<topic>/
   slider 实时重算、before/after 对比滑块、算法 step-through、diff 高亮。
   **贴论文原图截图是下限，不是目标。**
 
+## 每页控制台 knobs —— 让页面可调，而不是只能重生成
+
+在 `<section>` 上声明旋钮，编辑模式右下角自动出现「控制台 · 本页」：
+
+```html
+<section class="slide"
+         data-knobs="cols:1-4=3|show:1-6=5|accent:violet,cyan,amber=violet|density:1-3=2|focus:1-5=2">
+  <div class="knob-grid" data-knob-count="show" data-knob-focus="focus">
+    <div class="kcard">…</div>   <!-- 写满 6 个，滑杆决定露几个 -->
+  </div>
+</section>
+```
+
+- 语法：`name:min-max=default` 滑杆 / `name:a,b,c=a` 下拉，`|` 分隔。
+- 效果：该 `<section>` 上得到 `--k-<name>` 与 `data-k-<name>`。数字用变量
+  （`repeat(var(--k-cols),1fr)`），离散值用属性选择器（`[data-k-accent="cyan"]`）。
+- `data-knob-count="<knob>"` 容器只保留前 N 个子节点（其余 `display:none`，栅格真重排）。
+- `data-knob-focus="<knob>"` 容器点亮第 N 个子节点、压暗其余。
+- `x-knobs.css` 已给了 `.knob-grid` / `.kcard` / 5 组风格内配色 / 3 档密度，直接用。
+- 值存进 `edits.json`，演示与导出看到的是调好的结果——**不要为了换个列数去重写这一页。**
+
 ## 排版底线
 
 不滚动、不溢出、面板不重叠、字号不低于舒适阅读。超了就**拆页**，不靠缩放硬塞。
 autofit 会逐页自动缩放，但它是安全网，不是排版手段。
+
+自由块的位置有磁吸：拖动会对齐到页面和其它块的边与中线（`Alt` 临时关闭），方向键
+微调 1px（`Shift` 10px），`Shift` 点选多个后可对齐/等距分布。**但先用命名布局。**
 
 ## 已知不要碰的功能
 
