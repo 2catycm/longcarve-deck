@@ -1,0 +1,43 @@
+<section class="slide" data-title="Fragment 自检">
+  <h2>按空格应该看到三条依次出现，第三条变红</h2>
+  <ul>
+    <li class="fragment">第一条 · 默认淡入 <span class="cite">[SPEC.md §动画与交互]</span></li>
+    <li class="fragment fade-up">第二条 · 从下方淡入上移 <span class="cite">[SPEC.md §动画与交互]</span></li>
+    <li class="fragment highlight-red">第三条 · 出现时变红 <span class="cite">[SPEC.md §动画与交互]</span></li>
+  </ul>
+  <p class="takeaway">👉 隐藏用 opacity/transform，所以三步之间版面不跳动。</p>
+  <aside class="notes">如果一次全出现，说明 fragment 逻辑或 x-transitions.css 没内联进来。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="布局 + KaTeX 自检">
+  <h2>命名布局 layout-two-cols 与块级公式各测一次</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li>本页 <code>&lt;section class="slide layout-two-cols"&gt;</code> <span class="cite">[x-layouts.css]</span></li>
+        <li>右栏是 <code>.eq</code> 盒子里的块级公式 <span class="cite">[SPEC.md §动画与交互]</span></li>
+      </ul>
+      <p class="note">行内公式：$e^{i\pi} + 1 = 0$ 应该被 KaTeX 渲染，而不是显示原始 <code>$…$</code>。</p>
+    </div>
+    <div class="col">
+      <div class="eq">$$\hat{A}_i = \frac{r_i - \operatorname{mean}(r)}{\operatorname{std}(r)} \tag{1}$$</div>
+      <p class="takeaway">👉 字体是 base64 内联的，断网也应该正常显示。</p>
+    </div>
+  </div>
+</section>
+
+<section class="slide" data-title="代码步进 + Mermaid 自检">
+  <h2>代码按行分四步高亮；下方流程图应渲染成图而非文本</h2>
+  <pre data-line-steps="1|2-3|4|all"><code class="language-python">cfg = load_config(deck_dir)          # ① 读 deck.toml
+body = [title_slide(cfg)]            # ② 生成标题页
+body += [read(f) for f in sections]  #    拼接 sections/*.html
+write(index_html)                    # ③ 内联主题/KaTeX/hljs/mermaid 后落盘</code></pre>
+  <pre class="mermaid">
+flowchart LR
+  A["deck.toml"] --> B["build.py"]
+  C["sections/*.html"] --> B
+  D["runtime/ + vendor/"] --> B
+  B --> E["index.html (单文件, 离线)"]
+</pre>
+  <figcaption class="cite" style="text-align:center">构建链路 <span class="cite">[build.py docstring]</span></figcaption>
+</section>

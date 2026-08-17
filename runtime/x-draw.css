@@ -1,5 +1,5 @@
 /* ============================================================
-   RePro Deck — Drawing / Annotation overlay (present-mode)
+   講席 Jiangxi — Drawing / Annotation overlay (present-mode)
    Auto-inlined by build.py (runtime/x-*.css). Zero-dep.
    A single fixed full-viewport SVG sits above the active slide.
    Strokes are always VISIBLE; 'd' only toggles the drawing TOOLS.

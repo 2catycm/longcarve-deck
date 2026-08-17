@@ -20,21 +20,48 @@
 
 ## 1. 快速开始
 
+本仓是**引擎**，讲稿是**内容**，两者分离：引擎在仓根（`build.py` / `runtime/` /
+`vendor/`），每一场讲演是一个自带 `deck.toml` 的目录（`example/`，或论文仓里的
+`talks/<日期>-<主题>/`）。引擎里**不放任何具体讲稿的信息**。
+
 ```bash
+# 自检：构建 + headless 渲染 + 10 项特性断言（无需 npm/pip 安装）
+python3 qa_smoke.py
+
+# 构建某一场讲演（生成 <deck>/index.html）
+python3 build.py --deck example
+python3 build.py --deck ../../talks/0818-xxx
+
 # 方式一：直接打开（离线，file:// 可用）
-xdg-open deck/index.html          # 或浏览器里拖入该文件
+xdg-open example/index.html
 
-# 方式二：本地服务（推荐——演讲者/观众双窗口同步需要同源 http）
-cd deck && python3 -m http.server 8000
-#  → http://localhost:8000/index.html
-
-# 重建 index.html（改了 sections/ 或 runtime/ 之后）
-python3 deck/build.py
+# 方式二：本地服务（推荐——双窗口同步 + 编辑落盘需要同源 http）
+python3 serve.py example                # → http://localhost:8420/index.html
+python3 serve.py example --port 8000
 ```
 
-`build.py` 会自动收录 `sections/*.html`（按文件名排序）与 `runtime/x-*.css`、`runtime/theme-*.css`，无需改构建脚本。
+`--deck` 缺省是引擎旁的 `example/`（自检页）。`deck.toml` 必填 `deck.id` 与
+`deck.title`，其余（`kicker` / `subtitle` / `notes` / `theme`）可选：
 
-> **双窗口同步提示**：演讲者 + 观众窗口的实时同步走 `BroadcastChannel` / `localStorage` 事件，在**同源 http** 下最可靠；`file://` 下浏览器可能隔离存储导致不同步，故正式演讲建议用 `python3 -m http.server`。
+```toml
+[deck]
+id = "0818-progedit"          # 存储命名空间，见下方警告
+title = "标题页 h1（可带 <span class=\"accent\">…</span>）"
+kicker = "组会 · 论文讲解"
+subtitle = "副标题"
+notes = "标题页的讲者备注"
+theme = ""                    # "" | thu | thu-dark | minimal
+```
+
+> **`deck.id` 一经使用不要改。** 它是 `localStorage` / `BroadcastChannel` /
+> 观众窗口名的命名空间（`build.py` 写进 `<html data-deck-id>`）。改了它，之前所有
+> 浏览器内编辑和画笔标注都会变成孤儿。标题页文案可以随便改，`id` 不行。
+
+`build.py` 会自动收录 `<deck>/sections/*.html`（按文件名排序）与 `runtime/x-*.css`、
+`runtime/theme-*.css`，无需改构建脚本；`<deck>/edits.json` 若存在会被烘焙进
+`index.html`（`<script id="deck-baked-edits">`），因此浏览器里的编辑能随产物一起分发。
+
+> **双窗口同步提示**：演讲者 + 观众窗口的实时同步走 `BroadcastChannel` / `localStorage` 事件，在**同源 http** 下最可靠；`file://` 下浏览器可能隔离存储导致不同步，故正式演讲建议用 `serve.py`。
 
 ---
 
@@ -87,7 +114,7 @@ python3 deck/build.py
 
 ### 2.4 观众窗口同步
 
-演讲者窗口与观众窗口（`?audience=1` 或 `#audience`）通过单条 `BroadcastChannel('repro-deck')`（带 `localStorage` 事件回退）保持同步，协议消息类型：
+演讲者窗口与观众窗口（`?audience=1` 或 `#audience`）通过单条 `BroadcastChannel('lcdeck::' + <deck.id>)`（带 `localStorage` 事件回退）保持同步，协议消息类型：
 
 - `nav`：当前页 index **+ fragment 步数**（逐步动画也同步）。
 - `theme`：主题切换。
@@ -111,7 +138,7 @@ python3 deck/build.py
 | `＋Image` | 新增图片块（弹窗填 URL / data-URL；也可直接**粘贴图片** → FileReader 转 data-URL 块） |
 | `＋HTML` | 新增原始 HTML 块（`innerHTML` 注入，用于 AI 自定义动画 / demo） |
 | `＋备注` | 为当前页新增 / 聚焦讲者备注（`<aside class="notes">`，观众不可见） |
-| `⇧ 全部提升` | 把当前页所有可提升的作者元素一次性提升为自由拖拽块（PowerPoint 式自由排版） |
+| `⇧ 全部提升 (实验)` | **默认不显示**，需在 URL 上加 `?promoteall=1` 才出现。已知会破坏依赖祖先的样式，见 §3.2 |
 | `◀` / `▶` | 上一页 / 下一页（编辑内导航） |
 | `▤` | 显示 / 隐藏左侧缩略图栏 |
 | 布局下拉 | 设置**当前页**的命名语义布局（见 §5.7） |
@@ -128,7 +155,12 @@ python3 deck/build.py
 - **拉伸**：8 个手柄（4 角 + 4 边）；角手柄双轴、边手柄单轴；`nw/n/w` 会同时移动原点；图片块角拖锁定纵横比（按 `Shift` 解锁）。屏幕位移经 stage 缩放换算为幻灯片本地像素。
 - **提升（promote）**：把在流内的作者元素“提升”为自由块——原元素变成**不可见但保留占位**的占位符（`.promoted-hidden`，`visibility:hidden`），因此提升瞬间下方内容不会塌陷、autofit 仍按全高测量。提升块以 `type:"html"` 存储，内容在编辑模式下仍可就地改文字。
 - **收回（demote）**：提升块手柄上的 `⤵` 把内容收回流内，恢复原占位元素。
-- **全部提升**：见工具栏 `⇧ 全部提升`（只提升最外层可提升元素，避免嵌套重复捕获）。
+- **全部提升（不要用）**：`⇧ 全部提升` 已降级为 `?promoteall=1` 才出现的实验功能。它会「把结构搞爆」，是四个原因叠加：
+  1. 提升是把克隆节点**重新挂到页级 `.edit-overlay`** 下，凡是依赖祖先链的 CSS（`.cols > .col ul`、`figure img` 的宽度上限……）立刻失配——爆的是**样式作用域**，不是位置；
+  2. 模型只冻结 `w`、从不记 `h`，而块是绝对定位且无碰撞处理，重排后会压到下一块；
+  3. 位置是一次性 px 快照，**换主题**（4 套主题字体度量不同）、改文字、字体迟到加载都不会重算；
+  4. `promoteAllOnSlide` 只提升最外层元素，于是双栏页整块 `.cols` 变成一个不透明盒子，autofit 的测量基准同时也变了。
+  想要自由排版请优先用**命名布局** `layout-*`（§4.7），或用悬浮的 `⤴` 逐个提升并当场检查效果。
 
 ### 3.3 块选择 + 剪贴板 + 撤销/重做
 
@@ -172,7 +204,7 @@ python3 deck/build.py
     <div class="col">…</div>
     <div class="col"><figure><img src="assets/fig2.png" alt=""><figcaption>Fig. 2 …</figcaption></figure></div>
   </div>
-  <ul><li>要点 <span class="cite">[RePro §3.2, Eq. 5]</span></li></ul>
+  <ul><li>要点 <span class="cite">[Paper §3.2, Eq. 5]</span></li></ul>
   <p class="takeaway">👉 一句话结论</p>
   <aside class="notes">讲者备注（观众不可见）</aside>
 </section>
@@ -212,9 +244,20 @@ python3 deck/build.py
 
 Markdown 围栏 ``` ```lang ``` 或直接 `<pre><code class="language-x">…</code></pre>`，由内联的 highlight.js 渲染（默认 github-dark 主题，浅色主题自动切 github 亮色）。
 
-### 4.6 Mermaid（尚未接线）
+### 4.6 Mermaid（已接线）
 
-`vendor/mermaid/mermaid.min.js` 已随仓库 vendored，但当前 `build.py` **未**内联它、运行时也**未**处理 ` ```mermaid ` 块——即**目前不支持** mermaid 渲染。要启用需在 `build.py` 增加内联并在运行时加渲染逻辑（对标 KaTeX 的接入方式）。
+```html
+<pre class="mermaid">
+flowchart LR
+  A[sections/*.html] --> B[build.py]
+  B --> C[index.html]
+</pre>
+```
+
+`build.py` 通过 `vendor_mermaid_js()` 内联 `vendor/mermaid/mermaid.min.js`，`deck.js`
+的 `renderMermaidIn()` 把 `<pre class="mermaid">` / `<div class="mermaid">` /
+` ```mermaid `（mini-md 产出的 `code.language-mermaid`）转成 inline SVG（离线、无网络
+请求），换主题时 `reRenderMermaid()` 按主题明暗重渲染。
 
 ### 4.7 命名布局
 
@@ -222,7 +265,9 @@ Markdown 围栏 ``` ```lang ``` 或直接 `<pre><code class="language-x">…</co
 
 ### 4.8 引文约定
 
-**硬性规则**：每页至少一条在文引用 `<span class="cite">[来源, 定位]</span>`，例：`[RePro §3.1, Eq. 2]`、`[RePro Table 2]`、`[墨韵解读; verify]`。
+**硬性规则**：每页至少一条在文引用 `<span class="cite">[来源, 定位]</span>`，例：
+`[ProX §3.1, Eq. 2]`、`[RefineX Table 2]`、`[某篇二手解读; verify]`。缩写在该场讲演
+自己的 `SOURCES.md` 里定义（引擎不认识任何具体论文），细则见 `SPEC.md` 硬性规则一。
 
 ---
 
@@ -247,14 +292,16 @@ Markdown 围栏 ``` ```lang ``` 或直接 `<pre><code class="language-x">…</co
 
 ### 6.1 `build.py` 流程
 
-`python3 deck/build.py` 生成 `deck/index.html`：
+`python3 build.py --deck <dir>` 生成 `<dir>/index.html`：
 
-1. 读 `runtime/theme.css`（基础）+ 所有 `runtime/theme-*.css`（备用主题）+ 所有 `runtime/x-*.css`（drawing / layouts / codestep 等特性）。
-2. 内联 KaTeX CSS（把 `fonts/*.woff2` 全部 base64 成 data-URL，删掉 woff/ttf 回退，保证离线）+ KaTeX JS。
-3. 内联 highlight.js（github-dark 为全局默认，github 亮色 scope 到 `thu`/`minimal`）+ JS。
-4. 内联 `print.css`（`@media print` 一页一张）。
-5. 生成标题页，按文件名顺序拼入 `sections/*.html`。
-6. 组装：`<head>` 里各 `<style>`，`<body>` 里全部 slide + 三个脚本——**先 KaTeX/hljs（classic script 定义全局），再 `editor.js`，最后 `deck.js`**（编辑器先重建结构，deck.js 再捕获最终 slide 集）。
+1. 读 `<dir>/deck.toml`（缺失或缺 `id`/`title` 直接报错退出 2，并打印最小模板）。
+2. 读 `runtime/theme.css`（基础）+ 所有 `runtime/theme-*.css`（备用主题）+ 所有 `runtime/x-*.css`（drawing / layouts / codestep 等特性）。
+3. 内联 KaTeX CSS（把 `fonts/*.woff2` 全部 base64 成 data-URL，删掉 woff/ttf 回退，保证离线）+ KaTeX JS。
+4. 内联 highlight.js（github-dark 为全局默认，github 亮色 scope 到 `thu`/`minimal`）+ JS，以及 mermaid JS。
+5. 内联 `print.css`（`@media print` 一页一张）。
+6. 由 `deck.toml` 生成标题页，按文件名顺序拼入 `<dir>/sections/*.html`。
+7. `<dir>/edits.json` 若存在且是合法 JSON，烘焙成 `<script type="application/json" id="deck-baked-edits">`（非法 JSON 只告警、不阻断）。
+8. 组装：`<html lang="zh" data-deck-id="<deck.id>">`、`<head>` 里各 `<style>`，`<body>` 里全部 slide + 脚本——**先 KaTeX/hljs/mermaid（classic script 定义全局），再 `editor.js`，最后 `deck.js`**（编辑器先重建结构，deck.js 再捕获最终 slide 集）。
 
 图片保持相对路径（`<img src="assets/…">`），需与 `index.html` 一起分发。
 
@@ -268,43 +315,52 @@ Markdown 围栏 ``` ```lang ``` 或直接 `<pre><code class="language-x">…</co
 
 ### 6.4 vendor 目录
 
-`deck/vendor/` 存放被内联的第三方库（都是本地文件，构建期读入）：`katex/`（js + css + woff2 字体）、`hljs/`（js + 明/暗主题 css）、`mermaid/`（已 vendored 但当前未接线，见 §4.6）。
+`vendor/` 存放被内联的第三方库（都是本地文件，构建期读入）：`katex/`（js + css + woff2 字体）、`hljs/`（js + 明/暗主题 css）、`mermaid/`（js，见 §4.6）。
 
 ---
 
 ## 7. 目录结构 + 持久化 / 数据格式
 
 ```
-deck/
-├── build.py              # 构建器：内联主题+KaTeX+hljs+print+sections → index.html
-├── index.html            # 构建产物（单文件，可 file:// 打开）
-├── SPEC.md               # 幻灯片片段作者契约
-├── sections/*.html       # 内容片段（按名排序自动收录）
-├── assets/               # 图片等相对资源
+deck/                         # ← 引擎（本仓）
+├── build.py                  # 构建器：deck.toml + sections → 单文件 index.html
+├── serve.py                  # 本地服务(默认 :8420)；PUT /__save_edits__ → edits.json
+├── qa_smoke.py               # headless 自检：构建 + 渲染 + 10 项特性断言
+├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── runtime/
-│   ├── deck.js           # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
-│   ├── editor.js         # 编辑模式运行时（WYSIWYG）
-│   ├── theme.css         # 基础主题（Dark-Tech）
+│   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
+│   ├── editor.js             # 编辑模式运行时（WYSIWYG）
+│   ├── theme.css             # 基础主题（Dark-Tech）
 │   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
-│   └── print.css         # 打印/PDF
-├── vendor/               # katex / hljs / mermaid（构建期内联源）
-└── qa_*.mjs / qa/        # headless 校验脚本
+│   └── print.css             # 打印/PDF
+├── vendor/                   # katex / hljs / mermaid（构建期内联源）
+└── example/                  # ← 一场「讲演」的形状（这一份是引擎自检页）
+    ├── deck.toml             # 必填 id/title；标题页与命名空间的唯一来源
+    ├── sections/*.html       # 内容片段（按名排序自动收录）
+    ├── assets/               # 图片等相对资源
+    ├── edits.json            # 浏览器内编辑落盘（gitignore；构建时烘焙进产物）
+    └── index.html            # 构建产物（gitignore，4~5 MB）
 ```
 
 ### 持久化 key
 
-- **编辑补丁**：`localStorage["repro-deck-edits::" + <deck 标题>]`（标题取自 `.slide.title h1`）。
-- **画笔标注**：`localStorage["repro-deck-drawings::" + <deck 标题>]`（独立 key，不碰编辑 store）。
-- **跨窗口同步**：`localStorage["repro-deck-sync"]`（BroadcastChannel 的回退通道）。
-- **撤销历史**：`sessionStorage["repro-deck-hist::" + <deck 标题>]`。
+全部以 `deck.toml` 的 **`deck.id`** 为命名空间（由 `<html data-deck-id>` 传给运行时；
+手写的老 `index.html` 没有该属性时回退到标题页 h1 的 slug）：
+
+- **编辑补丁**：`localStorage["lcdeck-edits::" + <deck.id>]`
+- **画笔标注**：`localStorage["lcdeck-drawings::" + <deck.id>]`（独立 key，不碰编辑 store）
+- **跨窗口同步**：`localStorage["lcdeck-sync::" + <deck.id>]`（`BroadcastChannel('lcdeck::' + <deck.id>)` 的回退通道）
+- **撤销历史**：`sessionStorage["lcdeck-hist::" + <deck.id>]`
+- **观众窗口名**：`lcdeck-audience::<deck.id>`
 
 ### 编辑 JSON patch 结构（`store`）
 
 ```jsonc
 {
   "version": 2,
-  "deckTitle": "<稳定 deck 标识（标题页 h1）>",
+  "deckId": "<deck.toml 的 deck.id —— 稳定命名空间>",
+  "deckTitle": "<标题页 h1 文本，仅供显示/老版本兼容>",
   "theme": "" | "thu" | "thu-dark" | "minimal",
   "order": ["<sid>", …] | undefined,        // 完整页序；undefined = 自然顺序
   "created": { "<sid>": "<outerHTML>" },     // 仅新建/复制的页保存 HTML
@@ -324,16 +380,16 @@ deck/
 }
 ```
 
-稳定 id：build.py 产出的页按初始 DOM 序得 `data-sid = "b0","b1"…`；新建/复制页得 `"n<base36>"`（HTML 存 `created`）；文本元素得 `data-eid = "<sid>:<n>"`；可提升元素得 `data-pid = "<sid>:p<n>"`。删除内建页 = 从 `order` 里省略。所有持久化**自动、按 deck 标题**去重，无手动保存。
+稳定 id：build.py 产出的页按初始 DOM 序得 `data-sid = "b0","b1"…`；新建/复制页得 `"n<base36>"`（HTML 存 `created`）；文本元素得 `data-eid = "<sid>:<n>"`；可提升元素得 `data-pid = "<sid>:p<n>"`。删除内建页 = 从 `order` 里省略。所有持久化**自动、按 `deck.id`** 隔离，无手动保存。
+
+`serve.py` 起服务时，编辑器可以 `PUT /__save_edits__` 把这份 store 落成
+`<deck>/edits.json`；下次 `build.py` 会把它烘焙进 `index.html`，于是产物自带编辑。
 
 ---
 
 ## 8. 与 reveal.js / Slidev 的关系
 
-本框架已原生实现 reveal.js 的多数核心（fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF），并从 Slidev 选择性借鉴了命名布局、代码行步进、画笔批注等好点子——但坚持**零依赖、单文件、离线**路线，不引入 Node / Vue / 引擎。其独家护城河是**单文件即托管即离线**与**浏览器内 WYSIWYG 拖拽编辑器**（Slidev 明确没有 GUI 编辑器）。完整对标与移植取舍见 `presenter/doc/slidev-comparison.md`，reveal 对齐工作流见 `presenter/doc/reveal-parity-workflow.md`。
-```
-
-
+本框架已原生实现 reveal.js 的多数核心（fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF），并从 Slidev 选择性借鉴了命名布局、代码行步进、画笔批注等好点子——但坚持**零依赖、单文件、离线**路线，不引入 Node / Vue / 引擎。其独家护城河是**单文件即托管即离线**与**浏览器内 WYSIWYG 拖拽编辑器**（Slidev 明确没有 GUI 编辑器）。
 
 ## 由来与许可
 

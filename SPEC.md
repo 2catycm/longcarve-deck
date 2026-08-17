@@ -1,43 +1,92 @@
-# Deck Slide Contract (READ FIRST — all content agents obey this)
+# Deck Slide Contract — 所有写内容的 agent 必读
 
-We are building ONE academic talk on **RePro** (Yu & Xiong, 2025, CMU LTI, arXiv:2510.10681v1).
-Each content agent writes an HTML **fragment** file `deck/sections/NN-name.html` containing a
-sequence of `<section class="slide">` blocks. A build step concatenates them into `deck/index.html`.
-Do NOT write `<html>`, `<head>`, `<body>`, `<style>`, or `<script>` — only slide fragments.
+本文件是**引擎侧的通用契约**，与任何一场具体演讲无关。每一场演讲（talk）自己带一份
+`SOURCES.md` 说明「这一场的一手论文、图表映射、引用缩写」；那些信息**不允许**写进
+本文件——否则换个话题这份契约就失效了。
 
-## Slide markup convention
+## 一场 talk 的目录形状
+
+```
+talks/<date>-<topic>/
+├── deck.toml        # 唯一的自我命名处：deck.id / title / kicker / subtitle / notes / theme
+├── BRIEF.md         # 本场目标、受众、时长、什么算讲成功
+├── OUTLINE.md       # 问题驱动的大纲（先列研究问题，再填论据）
+├── SOURCES.md       # 一手论文（citekey）、图表 ↔ 文件名映射、本场引用缩写
+├── sections/*.html  # 内容片段，按文件名排序拼接
+├── assets/          # 图片等相对资源，随 index.html 一起分发
+└── index.html       # 构建产物
+```
+
+构建：`python3 longcarve/deck/build.py --deck talks/<date>-<topic>`
+演讲：`python3 longcarve/deck/serve.py talks/<date>-<topic>`（编辑自动写盘到 `edits.json`）
+
+`deck.id` 是 localStorage / BroadcastChannel / 观众窗口的命名空间。**改了它等于丢弃
+这一场已有的全部编辑与批注**，所以定下来就不要动；改标题文案不影响它。
+
+## 片段写法
+
+每个 `sections/*.html` 只放若干 `<section class="slide">`。**不要**写 `<html>` /
+`<head>` / `<body>` / `<style>` / `<script>`——`build.py` 负责其余部分。
+
 ```html
-<section class="slide" data-title="Short Title">
-  <h2>Slide headline (the ONE message)</h2>
-  <div class="cols">           <!-- optional 2-col layout -->
-    <div class="col">...</div>
-    <div class="col"><figure><img src="assets/24462f34_fig2.png" alt=""><figcaption>Fig. 2 …</figcaption></figure></div>
+<section class="slide" data-title="简短标题">
+  <h2>本页唯一的核心信息</h2>
+  <div class="cols">
+    <div class="col">
+      <ul><li>要点 <span class="cite">[来源, 定位]</span></li></ul>
+    </div>
+    <div class="col">
+      <figure><img src="assets/fig2.png" alt=""><figcaption>Fig. 2 …</figcaption></figure>
+    </div>
   </div>
-  <ul><li>point <span class="cite">[RePro §3.2, Eq. 5]</span></li></ul>
-  <p class="takeaway">👉 one-line takeaway</p>
+  <p class="takeaway">👉 一句话结论</p>
+  <aside class="notes">讲者备注（观众看不到）</aside>
 </section>
 ```
 
-## HARD RULE: every single slide MUST carry at least one in-text citation
-Use `<span class="cite">[source, locator]</span>`. Locator = paper section/equation/table/figure/page,
-OR the interpretation doc. Prefer PRIMARY source (the PDF). Format examples:
-- `[RePro Abstract]`, `[RePro §3.1, Eq. 2]`, `[RePro Table 2]`, `[RePro Fig. 1b]`, `[RePro §5.4]`
-- If a claim comes only from the secondary 墨韵知音 interpretation, mark `[墨韵解读; verify]`.
+`data-title` 供页码标题、总览网格、`/` 搜索使用。
 
-## Available CSS classes (provided by runtime/theme.css — just use them)
-`.slide .cols .col .cite .takeaway .kpi .kpi-num .badge .eq .two .note .q` (`.q` = a research-question callout box).
+## 硬规则一：每页至少一条在文引用
 
-## Available figures in deck/assets/ (mapping confirmed from PDF)
-- `24462f34_fig1.png` = Figure 1: (a) downstream perf vs data pool; (b) key-point support/omit/contradict recall
-- `24462f34_fig2.png` = Figure 2: RePro overview (Rephraser Training + Web Recycling pipeline)
-- `24462f34_fig3.png` = Figure 3: performance vs unique token budget (2-3× efficiency)
-- `24462f34_fig4.png` = Figure 4: RL validation curves w/ vs w/o faithfulness rewards
-- `24462f34_fig5.png` = Figure 5: fastText vs data-influence reward (reward hacking)
-- `24462f34_fig6.png` = Figure 6: reward-related feature distributions (DataMan/BERTScore/structure/length)
-- `24462f34_fig7/8/9.png`, `img_0/1.png` = extra figures/appendix; inspect before using
-Paper PDF: `paper/Yu和Xiong - 2025 - RePro ....pdf`
-Secondary interpretation: `二手整理/墨韵知音解读/映照解读 _ REPRO_ ....html` (Chinese deep read; NOT fully trusted — locate in PDF)
+`<span class="cite">[来源, 定位]</span>`，定位精确到 §/Eq./Table/Fig./页码。
+优先**一手 PDF**；若某条论断只来自二手解读，必须标 `; verify` 提醒回原文核对
+（例：`[某解读; verify]`）。来源缩写在本场 `SOURCES.md` 里约定。
 
-## Tone
-Academic group-meeting talk. Logic = Problem → Method → Results → Conclusion (Aristotle: Logos-first).
-Each slide = ONE message. Concise, no fluff. Chinese is fine (audience is a Chinese lab group).
+## 硬规则二：一页一条信息
+
+`<h2>` 写的是这一页要让听众记住的**那一句话**，不是章节名。装不下就拆页，不缩字号。
+
+## 可用的语义 class（runtime/theme.css 提供，直接用）
+
+`.cols .col` 双栏 · `.cite` 引用 · `.takeaway` 页尾结论 · `.kpi .kpi-num` 大数字 ·
+`.badge` 标签 · `.eq` 块公式盒 · `.two` · `.note` 补充说明 · `.q` 研究问题 callout。
+
+## 动画与交互 —— 这一节是与「传统 PPT」的分界线
+
+- **fragment 逐步显示**：任意元素加 `class="fragment"`。变体：`fade-out` / `fade-up` /
+  `grow` / `highlight-red` / `highlight-current-red`；`data-fragment-index="N"` 让相同
+  N 的元素成组同步出现。隐藏走 opacity/transform 而非 `display:none`，所以 autofit
+  一次量全高、步进之间不跳动。**凡是有推进节奏的论证页都该用。**
+- **代码行步进**：`<pre data-line-steps="1|2-4|5|all"><code class="language-python">`。
+- **命名布局**：给 `<section>` 加 `layout-<name>`，由 `x-layouts.css` 排版：`default /
+  two-cols / image-left / image-right / center / quote / section / statement / cover`。
+  **优先用它，不要靠编辑器自由拖拽去摆版式。**
+- **数学**：行内 `$…$` / `\(…\)`，块级 `$$…$$` / `\[…\]`（KaTeX 已内联，离线可用）。
+- **Mermaid**：` ```mermaid ` 或 `<pre class="mermaid">`，已 vendored 并内联，离线渲染。
+- **切页过渡**：`data-transition="fade|slide|zoom|none"`（首页的值是全局默认，单页可
+  覆盖，演示中 `X` 现场切换）。
+- **针对方法的特别演示**：用 inline `<svg>` 或少量脚本做 pipeline 逐段点亮、参数
+  slider 实时重算、before/after 对比滑块、算法 step-through、diff 高亮。
+  **贴论文原图截图是下限，不是目标。**
+
+## 排版底线
+
+不滚动、不溢出、面板不重叠、字号不低于舒适阅读。超了就**拆页**，不靠缩放硬塞。
+autofit 会逐页自动缩放，但它是安全网，不是排版手段。
+
+## 已知不要碰的功能
+
+编辑器工具栏的 `⇧ 全部提升` 默认隐藏（需 `?promoteall=1` 才出现）。它会把元素
+clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、`figure img`
+的宽度约束等）随即失配；且只冻结宽度不冻结高度、px 坐标不随主题/文字变化重算。
+要自由版式请用命名布局。

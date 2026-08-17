@@ -1,4 +1,4 @@
-// RePro Deck — in-browser EDIT MODE (方案B runtime, works alongside deck.js).
+// 講席 Jiangxi (LongCarve Deck) — in-browser EDIT MODE (runs alongside deck.js).
 // Vanilla ES module, ZERO deps, file:// safe (no fetch / CORS / network).
 //
 // Maps 1:1 to presenter/doc/技术需求.md:
@@ -18,7 +18,7 @@
 // the final <section class="slide"> set (correct nav + counter).
 // -------------------------------------------------------------------------
 //
-// PERSISTENCE SCHEMA  (localStorage key = "repro-deck-edits::" + <deck title>)
+// PERSISTENCE SCHEMA  (localStorage key = "lcdeck-edits::" + <deck.id>)
 // JSON value:
 //   {
 //     "version": 2,
@@ -47,15 +47,25 @@
 // ===========================================================================
 // 0. Stable deck identity + store load
 // ===========================================================================
+// DECK_ID comes from <html data-deck-id="…"> (build.py writes deck.toml's
+// deck.id). It is the storage namespace, so it must NOT change when the title
+// slide is reworded — that would orphan every edit. The h1 slug is only a
+// fallback for hand-written index.html files predating deck.toml.
+const DECK_ID = (() => {
+  const attr = (document.documentElement.dataset.deckId || '').trim();
+  if (attr) return attr;
+  const h1 = document.querySelector('.slide.title h1');
+  return (h1 ? h1.textContent : 'deck').trim().replace(/\s+/g, '-').slice(0, 80);
+})();
 const DECK_TITLE = (() => {
   const h1 = document.querySelector('.slide.title h1');
-  return (h1 ? h1.textContent : 'RePro Deck').trim().replace(/\s+/g, ' ').slice(0, 120);
+  return (h1 ? h1.textContent : DECK_ID).trim().replace(/\s+/g, ' ').slice(0, 120);
 })();
-const LS_KEY = 'repro-deck-edits::' + DECK_TITLE;
-const RESUME_KEY = 'repro-deck-resume-edit';   // sessionStorage flag to re-enter edit after reload
+const LS_KEY = 'lcdeck-edits::' + DECK_ID;
+const RESUME_KEY = 'lcdeck-resume-edit';   // sessionStorage flag to re-enter edit after reload
 
 function emptyStore() {
-  return { version: 2, deckTitle: DECK_TITLE, theme: '', order: undefined, created: {}, slides: {} };
+  return { version: 2, deckId: DECK_ID, deckTitle: DECK_TITLE, theme: '', order: undefined, created: {}, slides: {} };
 }
 
 let store = emptyStore();
@@ -73,7 +83,7 @@ try {
   const rawBaked = baked ? baked.textContent.trim() : '';
   if (rawBaked) {
     const b = JSON.parse(rawBaked);
-    if (b && typeof b === 'object' && b.deckTitle === DECK_TITLE &&
+    if (b && typeof b === 'object' && (b.deckId ? b.deckId === DECK_ID : b.deckTitle === DECK_TITLE) &&
         (!hadLocalStore || (b.savedAt || 0) > (store.savedAt || 0))) {
       store = Object.assign(emptyStore(), b);
       console.info('[editor] using baked edits (savedAt=%s)', new Date(b.savedAt || 0).toISOString());
@@ -1464,7 +1474,17 @@ function buildToolbar() {
     mk('＋Image', 'Add an image block (or paste an image)', () => addBlock('image')),
     mk('＋HTML', 'Add a raw HTML block (AI animations/demos)', () => addBlock('html')),
     mk('＋备注', 'Add / focus this slide\'s speaker note (hidden from audience)', addNote),
-    mk('⇧ 全部提升', 'Promote EVERY element on this slide to a free-drag block (PowerPoint-style free layout)', promoteAllOnSlide),
+    // "Promote all" is OPT-IN (?promoteall=1) because it is currently unsafe:
+    // promotion re-parents a clone into the slide-level .edit-overlay, so any CSS
+    // that depends on the original ancestor chain (.cols > .col ul, figure img
+    // max-width, …) stops matching; only w is frozen (never h) so a reflow can
+    // overlap the next block; and the px rect is a one-shot snapshot that is not
+    // recomputed on theme switch or text edit. On a two-col slide it also promotes
+    // the whole .cols as ONE opaque box. Use named layouts (layout-*) instead, or
+    // promote single elements via the hover ⤴ affordance and check the result.
+    (new URLSearchParams(location.search).has('promoteall')
+      ? mk('⇧ 全部提升 (实验)', '把本页所有元素提升为自由拖拽块。已知会破坏依赖祖先的样式，请改用命名布局 layout-*', promoteAllOnSlide)
+      : ''),
     sep(),
     mk('◀', 'Previous slide', () => showSlide(editIdx - 1)),
     mk('▶', 'Next slide', () => showSlide(editIdx + 1)),
@@ -1496,11 +1516,11 @@ function applyTheme(t) {
   // Mirror the theme to a peer window (audience/presenter) via deck.js's sync
   // channel. broadcastTheme is a no-op while deck.js is applying a REMOTE theme,
   // so presenter⇄audience never ping-pong.
-  if (typeof window.__reproDeckBroadcastTheme === 'function') window.__reproDeckBroadcastTheme(t || '');
+  if (typeof window.__lcDeckBroadcastTheme === 'function') window.__lcDeckBroadcastTheme(t || '');
 }
 // deck.js applies remote theme messages through this hook so the dropdown +
 // persistence stay in sync (not just document.documentElement.dataset.theme).
-window.__reproDeckApplyTheme = applyTheme;
+window.__lcDeckApplyTheme = applyTheme;
 function cycleTheme() {
   const cur = document.documentElement.dataset.theme || '';
   const i = THEMES.indexOf(cur);
@@ -1708,7 +1728,7 @@ function copySelected() {
   delete clipboardModel.promoted;      // a pasted copy is a plain block (no origin binding)
   try {
     if (navigator.clipboard && navigator.clipboard.writeText)
-      navigator.clipboard.writeText(JSON.stringify({ __reproBlock: true, model: clipboardModel })).catch(() => {});
+      navigator.clipboard.writeText(JSON.stringify({ __lcDeckBlock: true, model: clipboardModel })).catch(() => {});
   } catch (_) {}
   return true;
 }
@@ -1752,7 +1772,7 @@ function pasteClipboard() {
 
 // --- bounded undo/redo over deep-cloned STORE snapshots (edit-mode only) ---
 const HIST_MAX = 50;
-const HIST_KEY = 'repro-deck-hist::' + DECK_TITLE;
+const HIST_KEY = 'lcdeck-hist::' + DECK_ID;
 let history = [];
 let histIdx = -1;
 let historyReady = false;

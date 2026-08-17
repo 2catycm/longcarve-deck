@@ -1,8 +1,26 @@
-// RePro Deck runtime — vanilla ES module, zero deps, file:// safe.
+// 講席 Jiangxi (LongCarve Deck) runtime — vanilla ES module, zero deps, file:// safe.
 // Paginates <section class="slide">, keyboard nav, progress bar,
 // slide counter, deep-link via location.hash.
 
 const slides = Array.from(document.querySelectorAll('section.slide'));
+
+// ---- deck identity ----------------------------------------------------------
+// DECK_ID is the storage namespace (localStorage / BroadcastChannel / audience
+// window name), written by build.py from deck.toml's deck.id. It must stay
+// stable when the title slide is reworded, otherwise every persisted edit and
+// annotation is orphaned. DECK_TITLE is display-only (tab title, help header).
+// Declared HERE, at the top: the sync keys below are evaluated at module load.
+const DECK_ID = (() => {
+  const attr = (document.documentElement.dataset.deckId || '').trim();
+  if (attr) return attr;
+  const h1 = document.querySelector('.slide.title h1');
+  return (h1 ? h1.textContent : 'deck').trim().replace(/\s+/g, '-').slice(0, 80);
+})();
+const DECK_TITLE = (() => {
+  const h1 = document.querySelector('.slide.title h1');
+  return (h1 ? h1.textContent : DECK_ID).trim().replace(/\s+/g, ' ').slice(0, 120);
+})();
+
 let idx = 0;
 
 // ===========================================================================
@@ -116,7 +134,7 @@ function render() {
   const h = `#${idx + 1}`;
   if (location.hash !== h) history.replaceState(null, '', h);
   document.title = (slides[idx]?.dataset.title
-    ? slides[idx].dataset.title + ' — ' : '') + 'RePro Deck';
+    ? slides[idx].dataset.title + ' — ' : '') + DECK_TITLE;
   enhance(slides[idx]);            // math/code must render BEFORE autofit measures
   applyFrags(slides[idx], fragStep);   // reveal-state BEFORE autofit (frags occupy layout regardless)
   autofit(slides[idx]);
@@ -774,7 +792,7 @@ const kb = (...keys) => keys.map(k => `<kbd>${k}</kbd>`).join(' / ');
 helpEl.innerHTML = `
 <div class="hh-card" role="dialog" aria-modal="true" aria-label="快捷键帮助">
   <h3>快捷键 · Keyboard Shortcuts</h3>
-  <div class="hh-sub">RePro Deck</div>
+  <div class="hh-sub">${DECK_TITLE}</div>
   <div class="hh-cols">
     <div class="hh-group">
       <h4>演示 Present</h4>
@@ -1042,10 +1060,10 @@ const AUDIENCE = /(?:^|[?&])audience(?:=|&|$)/.test(location.search) ||
 // BroadcastChannel never echoes to the sender and 'storage' only fires in OTHER
 // windows, so cross-window loops can't form; the src check + applyingRemote flag
 // are belt-and-braces so applying a remote update never rebroadcasts.
-const SYNC_KEY = 'repro-deck-sync';
+const SYNC_KEY = 'lcdeck-sync::' + DECK_ID;
 const SRC_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 let bc = null;
-try { bc = ('BroadcastChannel' in window) ? new BroadcastChannel('repro-deck') : null; }
+try { bc = ('BroadcastChannel' in window) ? new BroadcastChannel('lcdeck::' + DECK_ID) : null; }
 catch (_) { bc = null; }
 let applyingRemote = false;   // guard so applying a remote update never rebroadcasts
 function post(msg) {
@@ -1059,7 +1077,7 @@ function syncOut() { post({ type: 'nav', idx, frag: fragStep }); }
 // (deck.js owns the channel; editor.js owns theme state). Suppressed while we are
 // applying a remote theme so presenter⇄audience never ping-pong.
 function broadcastTheme(theme) { post({ type: 'theme', theme: theme || '' }); }
-window.__reproDeckBroadcastTheme = broadcastTheme;
+window.__lcDeckBroadcastTheme = broadcastTheme;
 function applyRemote(payload) {
   let d; try { d = JSON.parse(payload); } catch (_) { return; }
   if (!d || d.src === SRC_ID) return;              // ignore our own echo
@@ -1082,7 +1100,7 @@ function applyRemote(payload) {
     applyingRemote = true;
     // Prefer editor.js's applyTheme (updates dropdown + persists); fall back to a
     // bare dataset write when the editor module isn't present.
-    if (typeof window.__reproDeckApplyTheme === 'function') window.__reproDeckApplyTheme(theme);
+    if (typeof window.__lcDeckApplyTheme === 'function') window.__lcDeckApplyTheme(theme);
     else document.documentElement.dataset.theme = theme;
     applyingRemote = false;
   } else if (type === 'laser') {
@@ -1124,15 +1142,11 @@ window.addEventListener('storage', (e) => {
 // Prefer the edited text in localStorage (store.slides[sid].notes.text); fall back
 // to the inline <aside class="notes"> (editor.js also restores persisted notes into
 // that aside before we boot, so the inline read already reflects most edits).
-const DECK_TITLE = (() => {
-  const h1 = document.querySelector('.slide.title h1');
-  return (h1 ? h1.textContent : 'RePro Deck').trim().replace(/\s+/g, ' ').slice(0, 120);
-})();
 function persistedNotes(slide) {
   const sid = slide && slide.dataset.sid;
   if (sid) {
     try {
-      const raw = localStorage.getItem('repro-deck-edits::' + DECK_TITLE);
+      const raw = localStorage.getItem('lcdeck-edits::' + DECK_ID);
       if (raw) {
         const st = JSON.parse(raw);
         const t = st && st.slides && st.slides[sid] && st.slides[sid].notes
@@ -1350,7 +1364,7 @@ function renderPresenter() {
 function openAudience() {
   const base = location.href.split('#')[0].split('?')[0];
   const url = base + '?audience=1#' + (idx + 1);
-  const w = window.open(url, 'repro-audience');
+  const w = window.open(url, 'lcdeck-audience::' + DECK_ID);
   syncOut();                       // push current index so a fresh window catches up
   if (w) { try { w.focus(); } catch (_) {} }
 }
@@ -1581,7 +1595,7 @@ window.addEventListener('touchend', (e) => {
 // slide CONTENT, not the viewport) — this is why strokes line up across the
 // presenter and #audience windows. vector-effect=non-scaling-stroke keeps line
 // widths constant in px despite the non-uniform viewBox stretch.
-// Strokes broadcast over the EXISTING BroadcastChannel ('repro-deck') so the
+// Strokes broadcast over the EXISTING per-deck BroadcastChannel so the
 // audience window mirrors annotations live; echo-guarded via applyingRemote.
 // Present-mode chrome (data-editor-chrome="1") => exportHtml() strips it.
 // Optional persistence in localStorage under a DISTINCT key (separate from the
@@ -1589,7 +1603,7 @@ window.addEventListener('touchend', (e) => {
 const SVGNS = 'http://www.w3.org/2000/svg';
 const DRAW_TOOLS = ['pen', 'highlighter', 'arrow', 'rect', 'ellipse', 'eraser'];
 const DRAW_COLORS = ['#f0b429', '#f87171', '#38bdf8', '#34d399', '#ffffff'];
-const DRAW_LS_KEY = 'repro-deck-drawings::' + DECK_TITLE;
+const DRAW_LS_KEY = 'lcdeck-drawings::' + DECK_ID;
 
 let drawOn = false;                 // are the TOOLS active (capture + toolbar)?
 let drawTool = 'pen';
@@ -1820,7 +1834,7 @@ function clearAll() {
   postDraw('drawall', {});
 }
 
-// ---- sync: reuse the existing 'repro-deck' channel; carry the slide key so the
+// ---- sync: reuse the existing per-deck channel; carry the slide key so the
 // audience applies to the right slide even if its index model matched by sid ----
 function postDraw(kind, extra) {
   post(Object.assign({ type: kind, key: curKey() }, extra));
@@ -1837,7 +1851,7 @@ function toggleDraw(force) {
   renderStrokes();
 }
 // expose the broadcast entry point for headless verification/documentation
-window.__reproDeckPostDraw = postDraw;
+window.__lcDeckPostDraw = postDraw;
 
 loadDrawings();
 

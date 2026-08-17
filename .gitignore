@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 
 # 构建产物与本地状态
+# */index.html 是 build.py 生成的单文件产物(内联 KaTeX/hljs/mermaid, 4~5 MB),
+# 真源头是 deck.toml + sections/, 不入库。
+*/index.html
 export/
 *.flat.html
 edits.json
