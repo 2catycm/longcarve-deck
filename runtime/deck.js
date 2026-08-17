@@ -608,6 +608,10 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault(); next(); break;
     case 'ArrowLeft': case 'PageUp':
       e.preventDefault(); prev(); break;
+    case 'Backspace':
+      // return from a data-goto jump (no-op when the stack is empty)
+      if (jumpStack.length) { e.preventDefault(); jumpBack(); }
+      break;
     case 'Home': e.preventDefault(); go(0); break;
     case 'End': e.preventDefault(); go(slides.length - 1, 'backward'); break;
     case 'f': case 'F':
@@ -648,6 +652,81 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault(); cycleTransition(); break;
   }
 });
+
+// ===========================================================================
+// IN-DECK JUMPS + RETURN STACK — body ↔ appendix cross-references
+// ---------------------------------------------------------------------------
+// Authoring: any element with data-goto jumps to the target slide on click:
+//   <a data-goto="appendix-proof">详见附录</a>       — target = <section id="…">
+//   <a data-goto="12">跳到第 12 页</a>               — or a 1-based page number
+// (data-title="…" also matches, as a fallback, so untagged slides stay reachable.)
+// Each jump pushes the ORIGIN (slide idx + fragment step) onto a return stack;
+// Backspace or the floating "↩ 返回" button pops it and restores that exact spot.
+// Orthogonal to existing machinery: navigation goes through go()/render(), so
+// hash, progress, and audience-window sync all behave as for any other nav; the
+// stack is per-window, in-memory only (deliberately not synced or persisted —
+// a "back" is the presenter's gesture, the audience just follows the nav).
+const jumpStack = [];
+function slideIndexByRef(ref) {
+  ref = String(ref || '').trim();
+  if (!ref) return -1;
+  if (/^\d+$/.test(ref)) { const n = +ref; return (n >= 1 && n <= slides.length) ? n - 1 : -1; }
+  return slides.findIndex((s) => s.id === ref || s.dataset.title === ref);
+}
+function jumpTo(ref) {
+  const t = slideIndexByRef(ref);
+  if (t < 0) { console.warn('[deck] data-goto: no slide matches "' + ref + '"'); return; }
+  if (t === idx) return;
+  jumpStack.push({ idx, frag: fragStep });
+  go(t, t > idx ? 'forward' : 'backward');
+  updateBackBtn();
+}
+function jumpBack() {
+  const from = jumpStack.pop();
+  updateBackBtn();
+  if (!from) return;
+  // restore the exact spot: slide AND fragment step (go() would reset frags)
+  idx = clamp(from.idx);
+  fragStep = Math.max(0, Math.min(fragTotal(slides[idx]), from.frag || 0));
+  pendingDir = 'backward';
+  render();
+}
+const backBtn = document.createElement('button');
+backBtn.id = 'deck-back';
+backBtn.setAttribute('data-editor-chrome', 'skip');   // present-only aid
+backBtn.innerHTML = '↩ 返回 <kbd>⌫</kbd>';
+backBtn.style.display = 'none';
+backBtn.addEventListener('click', (e) => { e.stopPropagation(); jumpBack(); });
+document.body.appendChild(backBtn);
+const backStyle = document.createElement('style');
+backStyle.textContent = `
+#deck-back {
+  position: fixed; right: 18px; bottom: 46px; z-index: 100;
+  font-family: var(--font-mono, monospace); font-size: 13px; cursor: pointer;
+  color: var(--ink, #e8edf5); background: rgba(12,16,23,.72);
+  border: 1px solid var(--accent, #f0b429); border-radius: 999px;
+  padding: 6px 14px; opacity: .85; transition: opacity .2s;
+}
+#deck-back:hover { opacity: 1; }
+#deck-back kbd {
+  font-family: var(--font-mono, monospace); font-size: 11px;
+  color: var(--accent, #f0b429);
+}
+html.editing #deck-back { display: none !important; }
+`;
+document.head.appendChild(backStyle);
+function updateBackBtn() { backBtn.style.display = jumpStack.length ? 'block' : 'none'; }
+// delegated: works for authored sections, baked edits, and editor-created blocks
+document.addEventListener('click', (e) => {
+  if (document.body.dataset.edit === '1') return;   // editor owns clicks
+  const el = e.target.closest && e.target.closest('[data-goto]');
+  if (!el) return;
+  e.preventDefault(); e.stopPropagation();          // never fall through to half-click nav
+  jumpTo(el.getAttribute('data-goto'));
+}, true);   // capture: beats the half-click nav listener below
+// expose for headless verification / tooling
+window.__deckJumpTo = jumpTo;
+window.__deckJumpBack = jumpBack;
 
 // --- click / tap: right half = next, left half = prev ---
 document.addEventListener('click', (e) => {
@@ -813,6 +892,7 @@ helpEl.innerHTML = `
         <dt>滚轮 wheel</dt><dd>翻页 page</dd>
         <dt>点击 click</dt><dd>右半下一页 / 左半上一页</dd>
         <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
+        <dt>${kb('⌫')}</dt><dd>返回跳转前的页 return from data-goto jump</dd>
       </dl>
     </div>
     <div class="hh-group">
