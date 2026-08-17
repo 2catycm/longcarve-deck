@@ -1,6 +1,6 @@
 [deck]
 id = "example"
-title = "講席 <span class=\"accent\">·</span> 引擎自检"
+title = "登壇 <span class=\"accent\">·</span> 引擎自检"
 kicker = "LongCarve Deck · smoke test"
 subtitle = "这一份不是演讲稿，是给 build.py / runtime 的自检页：fragment、代码步进、KaTeX、Mermaid、命名布局各测一遍"
 notes = "跑 python3 build.py --deck example 后打开，逐个按空格看动画是否推进、公式与流程图是否渲染。"

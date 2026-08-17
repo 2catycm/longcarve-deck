@@ -1,4 +1,4 @@
-// 講席 Jiangxi (LongCarve Deck) runtime — vanilla ES module, zero deps, file:// safe.
+// 登壇 Dengtan (LongCarve Deck) runtime — vanilla ES module, zero deps, file:// safe.
 // Paginates <section class="slide">, keyboard nav, progress bar,
 // slide counter, deep-link via location.hash.
 

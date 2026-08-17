@@ -1,4 +1,4 @@
-// 講席 Jiangxi (LongCarve Deck) — in-browser EDIT MODE (runs alongside deck.js).
+// 登壇 Dengtan (LongCarve Deck) — in-browser EDIT MODE (runs alongside deck.js).
 // Vanilla ES module, ZERO deps, file:// safe (no fetch / CORS / network).
 //
 // Maps 1:1 to presenter/doc/技术需求.md:
