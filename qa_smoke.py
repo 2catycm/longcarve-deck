@@ -53,22 +53,44 @@ def find_chromium() -> Path:
     raise SystemExit(3)
 
 
-def checks(dom: str) -> list:
-    """(name, ok) — each one maps to a specific thing build.py must have inlined."""
-    return [
-        ("KaTeX rendered (>=2 formulas)", dom.count('class="katex') >= 2),
-        ("Mermaid -> svg", bool(re.search(r'aria-roledescription="flowchart', dom))
-                           or bool(re.search(r'class="[^"]*mermaid[^"]*"[^>]*>\s*<svg', dom))),
-        ("highlight.js tokenized code", "hljs-" in dom),
-        ("code line-stepping wired", "data-line-steps" in dom
-                                     and ("cs-line" in dom or "hl-dim" in dom or "is-active" in dom)),
-        ("fragments present", 'class="fragment' in dom),
-        ("named layout preserved", "layout-" in dom),
+def checks(dom: str, src: str) -> list:
+    """(name, ok) — feature checks are gated on the deck SOURCE actually using the
+    feature, so this works as a per-talk gate too, not just on example/. A deck
+    with no formulas should not fail "KaTeX rendered"; a deck WITH formulas that
+    renders none is a genuine build/runtime failure."""
+    out = []
+
+    def gated(name, used, ok):
+        if used:
+            out.append((name, ok))
+        else:
+            out.append((name + " (skipped: unused)", True))
+
+    gated("KaTeX rendered", re.search(r"\$\$?|\\\(|\\\[", src),
+          'class="katex' in dom)
+    gated("Mermaid -> svg", "mermaid" in src,
+          bool(re.search(r'aria-roledescription="flowchart', dom))
+          or bool(re.search(r'class="[^"]*mermaid[^"]*"[^>]*>\s*<svg', dom)))
+    gated("highlight.js tokenized code", "<code" in src, "hljs-" in dom)
+    gated("code line-stepping wired", "data-line-steps" in src,
+          "cs-line" in dom or "hl-dim" in dom or "is-active" in dom)
+    gated("fragments present", 'class="fragment' in src, 'class="fragment' in dom)
+    gated("named layout preserved", "layout-" in src, "layout-" in dom)
+
+    # Unconditional: these must hold for any deck the engine builds.
+    # The citation floor is counted on the SOURCE, not the DOM: the inlined runtime
+    # modules also contain 'class="slide' inside their templates, so a DOM count
+    # would be silently wrong.
+    n_slides = len(re.findall(r'<section[^>]*\bclass="[^"]*\bslide\b', src))
+    n_cites = src.count('class="cite')
+    out += [
         ("deck identity on <html>", 'data-deck-id="' in dom),
         ("present chrome built", "deck-progress" in dom or "deck-counter" in dom),
         ("help overlay built", "deck-help" in dom),
         ("title slide active", bool(re.search(r'class="slide title active"', dom))),
+        (f"citation floor ({n_cites} cites / {n_slides} slides)", n_cites >= n_slides),
     ]
+    return out
 
 
 def main() -> int:
@@ -91,6 +113,12 @@ def main() -> int:
         print(f"ERROR: {index} missing")
         return 2
 
+    src = "\n".join(f.read_text(encoding="utf-8")
+                    for f in sorted((deck / "sections").glob("*.html")))
+    if not src.strip():
+        print(f"ERROR: {deck}/sections/*.html is empty — nothing to check")
+        return 2
+
     chrome = find_chromium()
     r = subprocess.run([str(chrome), "--no-sandbox", "--disable-gpu",
                         "--virtual-time-budget=8000", "--dump-dom", index.as_uri()],
@@ -105,8 +133,9 @@ def main() -> int:
     js_err = [ln for ln in r.stderr.splitlines()
               if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
 
-    failed = [n for n, ok in checks(dom) if not ok]
-    for n, ok in checks(dom):
+    result = checks(dom, src)
+    failed = [n for n, ok in result if not ok]
+    for n, ok in result:
         print(("PASS  " if ok else "FAIL  ") + n)
     for ln in js_err:
         print("FAIL  console: " + ln.strip())
@@ -114,7 +143,7 @@ def main() -> int:
     if failed or js_err:
         print(f"\n{len(failed) + len(js_err)} problem(s).")
         return 1
-    print(f"\nAll {len(checks(dom))} checks passed, no JS errors.")
+    print(f"\nAll {len(result)} checks passed, no JS errors.")
     return 0
 
 
