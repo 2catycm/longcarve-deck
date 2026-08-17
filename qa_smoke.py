@@ -99,11 +99,27 @@ def checks(dom: str, src: str) -> list:
     return out
 
 
-def render(chrome: Path, index: Path, query: str = "") -> tuple:
-    r = subprocess.run([str(chrome), "--no-sandbox", "--disable-gpu",
-                        "--virtual-time-budget=9000", "--dump-dom",
-                        index.as_uri() + query],
-                       capture_output=True, text=True, timeout=180)
+def read_verdict(dom: str, el_id: str):
+    """Pull the text of a verdict <pre> out of the dumped DOM.
+
+    Takes the LAST match on purpose: build.py inlines the runtime sources, so a
+    comment that mentions the tag would otherwise be matched instead of the real
+    element (which is appended at the end of <body>).
+    """
+    found = re.findall(r'<pre id="%s"[^>]*>(.*?)</pre>' % re.escape(el_id), dom, re.S)
+    return found[-1] if found else None
+
+
+def render(chrome: Path, index: Path, query: str = "", window: str = "") -> tuple:
+    # A fixed --window-size matters for the layout audit: headless defaults to
+    # 800x600, which is smaller than any real projector and would report
+    # clipping that nobody will ever see.
+    cmd = [str(chrome), "--no-sandbox", "--disable-gpu",
+           "--virtual-time-budget=9000", "--dump-dom"]
+    if window:
+        cmd.append("--window-size=" + window)
+    cmd.append(index.as_uri() + query)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     return r.stdout, r.stderr
 
 
@@ -111,6 +127,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--deck", default=str(ENGINE / "example"))
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--viewport", default="1600,900",
+                    help="W,H used for the rendered-state layout audit")
     a = ap.parse_args()
     deck = Path(a.deck).resolve()
 
@@ -150,15 +168,31 @@ def main() -> int:
     # interaction-only behaviour (snapping / align / nudge / lock / knob console)
     # that --dump-dom cannot reach, and prints the verdict into #lcdeck-selftest.
     st_dom, st_err = render(chrome, index, "?selftest=1")
-    m = re.search(r'<pre id="lcdeck-selftest">(.*?)</pre>', st_dom, re.S)
-    if not m:
+    body = read_verdict(st_dom, "lcdeck-selftest")
+    if body is None:
         result.append(("editor selftest reported", False))
     else:
-        body = m.group(1)
         result.append(("editor selftest", body.lstrip().startswith("SELFTEST OK")))
         for ln in body.strip().splitlines()[1:]:
             print("      " + ln.strip())
     js_err += [ln for ln in st_err.splitlines()
+               if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
+
+    # Third pass with ?audit=1 at a fixed viewport: deck.js measures the RENDERED
+    # layout of every slide (clipped content / boxes escaping the stage /
+    # sub-11px type) and prints the verdict into #lcdeck-audit. This is the one
+    # check that looks at what the audience will actually see.
+    au_dom, au_err = render(chrome, index, "?audit=1", window=a.viewport)
+    body = read_verdict(au_dom, "lcdeck-audit")
+    if body is None:
+        result.append((f"layout audit reported @{a.viewport}", False))
+    else:
+        ok = body.lstrip().startswith("AUDIT OK")
+        result.append((f"layout audit @{a.viewport}", ok))
+        if not ok:
+            for ln in body.strip().splitlines()[1:]:
+                print("      " + ln.strip())
+    js_err += [ln for ln in au_err.splitlines()
                if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
 
     failed = [n for n, ok in result if not ok]

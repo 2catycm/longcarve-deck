@@ -40,10 +40,16 @@ python3 serve.py example                # → http://localhost:8420/index.html
 python3 serve.py example --port 8000
 ```
 
-`--deck` 缺省是引擎旁的 `example/`（自检页）。`qa_smoke.py` 跑两遍渲染：一遍验
+`--deck` 缺省是引擎旁的 `example/`（自检页）。`qa_smoke.py` 跑**三遍**渲染：一遍验
 「build.py 有没有漏内联 / 运行时有没有加载即抛」，一遍带 `?selftest=1` 让 `editor.js`
 在页面内跑自己的交互自检（磁吸、对齐、微调、锁定、控制台）——`--dump-dom` 摸不到指针
 事件，本机也没有 Playwright，所以这套断言写在页面里、结果写进 `#lcdeck-selftest`。
+第三遍带 `?audit=1` 在**固定视口**（`--viewport`，缺省 `1600,900`）量**渲染后的版式**：
+每页有没有被 `overflow:hidden` 裁掉、有没有元素跑出舞台、有没有小于 11px 的正文，
+结果写进 `#lcdeck-audit`。这是唯一一项看「观众实际会看到什么」的检查，
+补上了此前 README 里承认的那个缺口（`scrollHeight` 单独看不够）。
+`.katex / svg / .mermaid / .cite / .footnote` 子树豁免字号下限：前三个是渲染内部脚手架，
+后两个是主题故意的 `.62em`。
 `?selftest=1` 会改动 store 并在结束时清掉本 deck 的 localStorage，**不要对着有价值的
 编辑跑它**。
 

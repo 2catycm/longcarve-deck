@@ -1857,3 +1857,75 @@ loadDrawings();
 
 if (slides.length) { fromHash(); enhanceAll(); render(); }
 else console.warn('[deck] no slides found');
+
+// ---------------------------------------------------------------------------
+// 16. ?audit=1 — RENDERED-STATE layout gate
+// ---------------------------------------------------------------------------
+// The long-standing hole in qa_smoke.py: it reads the DOM but never asks whether
+// the page actually FITS. `.slide` is `position:fixed; inset:0` with
+// `overflow:hidden`, so anything too tall is silently clipped on stage and
+// nobody notices until they are standing in front of the room.
+//
+// Every slide is laid out even while inactive (display:flex + opacity:0), so all
+// of them can be measured in one pass without navigating. The verdict goes into
+// the #lcdeck-audit element, which qa_smoke.py reads out of --dump-dom. (Never
+// write that tag literally in a comment — build.py inlines this file, so the
+// literal would end up in index.html and the reader's regex would match it.)
+//
+// Absorbed from jinwyp/open-ppt-skill: its export_images.py renders every page
+// to an image and hands it to a VLM to judge overflow / empty regions. There is
+// no VLM in this gate, so we take the mechanically checkable half — clipping,
+// out-of-stage boxes, unreadable type — and leave taste to the human.
+if (new URLSearchParams(location.search).has('audit')) setTimeout(() => {
+  const TOL = 2;            // px; sub-pixel rounding is not a bug
+  const MIN_FONT = 11;      // below this the back row cannot read it
+  const bad = [];
+  const note = (i, msg) => bad.push(`slide ${i + 1}: ${msg}`);
+
+  slides.forEach((s, i) => {
+    // 1. clipped content — the slide's scroll box overflows its border box
+    if (s.scrollHeight - s.clientHeight > TOL) {
+      note(i, `content clipped vertically by ${s.scrollHeight - s.clientHeight}px`);
+    }
+    if (s.scrollWidth - s.clientWidth > TOL) {
+      note(i, `content clipped horizontally by ${s.scrollWidth - s.clientWidth}px`);
+    }
+
+    const box = s.getBoundingClientRect();
+    s.querySelectorAll('*').forEach((el) => {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+      if (el.classList.contains('knob-hidden')) return;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) return;
+
+      // 2. an element sticking out of the stage
+      if (r.right - box.right > TOL || box.left - r.left > TOL ||
+          r.bottom - box.bottom > TOL || box.top - r.top > TOL) {
+        const cls = String(el.className || '').split(/\s+/)[0];
+        note(i, `<${el.tagName.toLowerCase()}${cls ? '.' + cls : ''}> escapes the stage`);
+      }
+
+      // 3. unreadable type (leaf nodes carrying actual text only)
+      //    Exempt: KaTeX / mermaid internals (1px struts and other measuring
+      //    scaffolding we do not author) and `.cite` / `.footnote`, which the
+      //    theme deliberately sets at .62em — that is a design decision, not a
+      //    defect, and failing on it would make the gate un-passable.
+      if (el.children.length === 0 && el.textContent.trim()
+          && !el.closest('.katex, svg, .mermaid, .cite, .footnote')) {
+        const fs = parseFloat(cs.fontSize);
+        if (fs && fs < MIN_FONT) note(i, `font-size ${fs}px < ${MIN_FONT}px floor`);
+      }
+    });
+  });
+
+  // de-duplicate: one page usually trips the same rule on many siblings
+  const uniq = [...new Set(bad)];
+  const out = document.createElement('pre');
+  out.id = 'lcdeck-audit';
+  out.style.display = 'none';
+  out.textContent = uniq.length
+    ? 'AUDIT FAILED\n' + uniq.join('\n')
+    : `AUDIT OK (${slides.length} slides at ${window.innerWidth}x${window.innerHeight})`;
+  document.body.appendChild(out);
+}, 1200);   // after KaTeX / mermaid / hljs reflow; they change heights
