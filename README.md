@@ -35,9 +35,10 @@ python3 build.py --deck ../../talks/0818-xxx
 # 方式一：直接打开（离线，file:// 可用）
 xdg-open example/index.html
 
-# 方式二：本地服务（推荐——双窗口同步 + 编辑落盘需要同源 http）
-python3 serve.py example                # → http://localhost:8420/index.html
+# 方式二：本地服务（推荐——双窗口同步 + 编辑落盘 + 批注建卡需要同源 http）
+python3 serve.py example                # → http://<本机 IP>:8420/index.html（默认绑 0.0.0.0）
 python3 serve.py example --port 8000
+python3 serve.py example --host 127.0.0.1     # 只想本机可见时显式收窄
 ```
 
 `--deck` 缺省是引擎旁的 `example/`（自检页）。`qa_smoke.py` 跑**三遍**渲染：一遍验
@@ -91,6 +92,7 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 | `End` | 末页（进入时全量显示该页 fragment） |
 | `F` | 全屏 / 退出全屏 |
 | `L` | 激光笔（红点跟随光标，位置同步到观众窗口） |
+| `Z` | 放大镜（与激光笔并列的指点工具：圆形镜片放大当前页局部，滚轮调 1.5–6× 倍率，位置与倍率同步到观众窗口；开启时点击零交互） |
 | `D` | 画笔标注工具（笔 / 荧光 / 箭头 / 矩形 / 椭圆 / 橡皮；`Ctrl/⌘+Z` 撤销） |
 | `P` | 演讲者模式（观众窗口内不可用） |
 | `O` / `Esc` | 总览网格 overview（演讲者模式开启时 `O` 不触发；`Esc` 优先关演讲者台） |
@@ -108,8 +110,26 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 ### 2.2 鼠标 / 触摸
 
 - **点击**：屏幕右侧（>32% 宽度处）下一页，左侧（<32%）上一页；点击链接不翻页。
+  点击语义一共五种：**要点**=聚焦高亮（spotlight 模式）· **引文¶**=弹原文佐证卡 ·
+  **图片**=放大成卡片 · **按钮/链接/`data-goto`**=演示与跳转 · **空白**=翻页。
 - **滚轮 / 触控板**：滚动翻页（有 30px 阈值 + 420ms 冷却；在 `.scrollable` / `[data-scroll]` 且真的可滚动的元素里滚动不翻页）。
 - **触摸滑动**：水平滑动 ≥40px 且比竖直位移更明显时翻页（左滑下一页、右滑上一页）；竖直拖动保留给滚动。
+
+### 2.2.1 图片卡与卡内缩放（只在卡片弹出时生效）
+
+点幻灯片里的图片 → 弹出**图片卡**（`#deck-imgcard`）；引文佐证卡（`#deck-cite-pop`）
+用的是同一套缩放行为：
+
+- **滚轮**：以光标为锚点缩放（×1.12/格，1–8×）
+- **`Alt` + 滚轮**：快挡（×1.35/格）——这就是「局部临时放大」的手势
+- **拖拽**平移 · **双击** 1×⇄2.5×（落在双击点）· **`0`** 复位 · **`Esc` / 点空白**关闭
+- 卡片打开时，方向键 / 空格 / 滚轮**不再翻页**（卡片接管键盘与滚轮），
+  关掉卡片后立刻恢复。**没有卡片时滚轮永远是翻页**，幻灯片本身不会被缩放。
+- 缩放与平移通过 `imgcard` / `imgzoom` 同步到观众窗口：讲者放大到哪一块，
+  投影上就是同一块。
+
+放大镜（`Z`）是另一条路子：它不弹卡、不接管点击语义，只是一枚跟随光标的圆形镜片，
+适合「讲着讲着想让大家看清这一小块」；卡片适合「这张图我要讲一会儿」。
 
 ### 2.3 演讲者模式（`P`）
 
@@ -151,6 +171,8 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 - `cite`：引文佐证卡（`spec` = 该 cite 的 `data-cite-src` / `data-cite-img` 值，
   `''` = 关闭）——讲者点开原文佐证，观众看到同一张。
 - `pause`：黑屏 / 白屏状态。
+- `mag`：放大镜开关 + 倍率 + 位置（位置同样走内容锚点，兜底 rect 相对坐标）。
+- `imgcard` / `imgzoom`：图片卡（按元素路径指明是哪张图，`null` = 关闭）与卡内缩放/平移。
 - `draw` / `drawlive` / `drawall`：画笔标注（提交后的整页笔迹 / 进行中的实时笔迹 / 清除全部），按 slide key 定位；笔迹坐标同样按当前页 rect 归一化到 0..1000 viewBox。
 
 **为什么不同步鼠标本身**：只有激光笔（`L`）会在观众端画点，普通鼠标移动不广播。
@@ -169,6 +191,8 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 | 按钮 | 作用 |
 |------|------|
 | 雕龍 logo | 工具栏最左侧的品牌标识（朱红印章 + 鎏金龍纹 inline SVG + `雕龍 / LONGCARVE` 字标），仅编辑模式可见（`data-editor-chrome=1`，导出与打印时剥离） |
+| `👁 透视` | **透视眼**：进入拾取态，悬停高亮组件并显示它的类型，点击弹卡看该组件的**类型 / 锚点 / 代码**（自由块显示作者写的 Markdown/HTML 源码，其余显示去掉编辑脚手架后的 HTML），可复制代码或锚点，`Esc` 退出。见 §3.9 |
+| `☝ 批注` | **批注手指**：点组件写一条给 AI 的意见，落盘 + 自动建 board 卡，卡里带该组件的锚点。见 §3.9 |
 | `＋Markdown` | 新增一个 Markdown 自由块（内置迷你 md 解析：标题 / 列表 / `**粗**` / `*斜*` / `` `代码` `` / ``` 围栏 / `[链接]()` / `---`），弹出源码编辑面板实时渲染 |
 | `＋Image` | 新增图片块（弹窗填 URL / data-URL；也可直接**粘贴图片** → FileReader 转 data-URL 块） |
 | `＋HTML` | 新增原始 HTML 块（`innerHTML` 注入，用于 AI 自定义动画 / demo） |
@@ -267,6 +291,42 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 - `data-knob-focus="<knob>"` 的容器把第 N 个子节点加 `.knob-focused` 点亮、其余压暗（`nth-child()` 吃不了 CSS 变量，所以这一步在 JS 里做）。
 - 编辑模式下右下角出现「控制台 · 本页」，每个旋钮一个控件；值写进 `store.slides[sid].knobs`，随 `edits.json` 一起走。
 - `runtime/x-knobs.css` 提供开箱可用的 `.knob-grid` / `.kcard` / 5 组风格内配色 / 3 档密度，**它必须随产物内联**（旋钮值变成版式靠它）。配色刻意是个封闭小集合：自由取色是 deck 不再像同一份 deck 的开始。
+
+### 3.9 透视眼 + 批注手指（人 → AI 的闭环）
+
+两个「点一下组件」的工具，共用同一个拾取器与**同一套组件地址**：
+
+```
+{ deck, slide: N, slides: M, sid, title, path: [2,0,1], kind, tag, cls, bid }
+```
+
+`path` 是从该页 `section.slide` 根节点起的 **childIndex 链**——不随窗口尺寸、
+主题、重渲染而变，任何 agent 重新打开这份 deck 都能用
+`window.__deckPathEl(slide, path)` 一步下钻回同一个元素。这就是闭环的支点。
+
+- **`👁 透视`（透视眼 / 代码视角）**：悬停时高亮组件并在角标写它的**类型**
+  （`页尾结论 takeaway` / `双栏容器 cols` / `在文引用 cite` / `自由块 free block`…），
+  点击弹卡显示类型 + 锚点 + 代码。自由块给的是**作者写的 Markdown / HTML 源码**
+  （不是渲染后的 DOM）；其余元素给去掉 `contenteditable` / `data-eid` /
+  `editable-text` 等编辑脚手架后的 HTML。可复制代码、复制锚点 JSON，或直接
+  「就这里提意见 →」转到批注。
+- **`☝ 批注`（批注手指）**：点组件写一条给 AI 的意见 + 选优先级（P0/P1/P2），
+  提交后：
+  1. **先**写进 `store.feedback`（随 `edits.json` 落盘）——人的意见永不因为服务不通而丢；
+  2. `POST /__feedback__` 给 `serve.py`：追加 `feedback.jsonl`（耐久记录），
+     再调 board API 建卡（`title: 讲稿批注: pN <组件> — <意见前 40 字>`，
+     `origin: human_direct`，正文含上面的锚点、当时的文本片段与 HTML）；
+  3. 卡号写回该条 feedback，页面上该组件带 `📌 #NN P1` 徽标（下次进编辑模式还在）。
+  看板不可达或 `file://` 打开时，状态栏显示「看板不可达，已存本地」，
+  条目留 `pending: true`，随导出的 JSON 一起带走。
+
+于是 AI 领卡时看到的不是「第 3 页那个框有点怪」，而是可执行的坐标 + 当时的代码。
+建卡走的是 board 的 REST API，所以卡片天然进 `revision_plan/cards/`，
+和其它任务卡同一套优先级与流程。
+
+环境变量（`serve.py` 读）：`LC_BOARD_API`（默认 `http://127.0.0.1:8787`）、
+`LC_BOARD_GROUP`（默认 `90_inbox`）。`serve.py` 默认绑 `0.0.0.0`
+（讲演常常要用另一台机器/手机打开），端口默认 `8420`。
 
 ---
 
@@ -405,7 +465,8 @@ flowchart LR
 ```
 deck/                         # ← 引擎（本仓）
 ├── build.py                  # 构建器：deck.toml + sections → 单文件 index.html
-├── serve.py                  # 本地服务(默认 :8420)；PUT /__save_edits__ → edits.json
+├── serve.py                  # 本地服务(默认 0.0.0.0:8420)；PUT /__save_edits__ → edits.json
+│                             #   POST /__feedback__ → feedback.jsonl + board 建卡(批注手指)
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── runtime/

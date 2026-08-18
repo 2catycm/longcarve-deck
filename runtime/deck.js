@@ -142,6 +142,7 @@ function render() {
   renderStrokes();                 // show THIS slide's annotations (per-slide store)
   syncOut();                       // drive the audience window (guarded vs. remote)
   if (presenterOpen) renderPresenter();   // keep the console previews/notes live
+  if (magOn) magRefresh();                // the lens holds a clone: re-clone on nav
 }
 
 // --- shrink-to-fit: dense slides scale down so nothing overflows/overlaps ---
@@ -561,7 +562,7 @@ function prev() {
   go(idx - 1, 'backward');
 }
 // a same-slide fragment step leaves idx untouched: just re-sync + refresh the console.
-function afterStep() { syncOut(); if (presenterOpen) renderPresenter(); }
+function afterStep() { syncOut(); if (presenterOpen) renderPresenter(); if (magOn) magRefresh(); }
 
 // --- deep link ---
 function fromHash() {
@@ -615,6 +616,15 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (navSuspended(e)) return;   // let editor/inputs own keys in edit mode
+  // A zoom card owns the keyboard while open: +/-/0 zoom, Esc closes, and slide
+  // nav is held back so a stray arrow doesn't page out from under the crop.
+  if (anyCardOpen()) {
+    if (zoomKeys(e)) { e.preventDefault(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); closeImgCard(); closeCitePop(); return; }
+    if (['ArrowRight', 'ArrowLeft', ' ', 'PageDown', 'PageUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault(); return;
+    }
+  }
   // Undo the last annotation while the drawing tools are active (Ctrl/Cmd+Z).
   if (drawOn && (e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
     e.preventDefault(); undoStroke(); return;
@@ -642,6 +652,9 @@ document.addEventListener('keydown', (e) => {
       break;
     case 'l': case 'L':
       e.preventDefault(); toggleLaser(); break;
+    case 'z': case 'Z':
+      // 放大镜 — the laser's twin: a POINTING tool, clicks stay inert while up.
+      e.preventDefault(); toggleMag(); break;
     case 'd': case 'D':
       // Drawing tools — present-mode only (help/overview/palette handled above).
       e.preventDefault(); toggleDraw(); break;
@@ -740,7 +753,7 @@ function updateBackBtn() { backBtn.style.display = jumpStack.length ? 'block' : 
 // delegated: works for authored sections, baked edits, and editor-created blocks
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;   // editor owns clicks
-  if (laserOn || drawOn) return;                    // pointing modes never jump
+  if (laserOn || drawOn || magOn) return;            // pointing modes never jump
   const el = e.target.closest && e.target.closest('[data-goto]');
   if (!el) return;
   e.preventDefault(); e.stopPropagation();          // never fall through to half-click nav
@@ -814,6 +827,7 @@ function openCitePop(cite) {
   img.src = uri;
   img.alt = 'source evidence';
   body.appendChild(img);
+  attachZoom(body, img, { sync: true });     // 佐证卡也能局部放大看清原文
   citePopEl.classList.add('open');
   citeOpenFor = cite;
   cite.classList.add('cite-active');
@@ -848,7 +862,7 @@ document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;
   // laser = POINTING, not interacting: clicks must not open evidence (mirrors
   // the spotlight + half-click-nav guards, so the laser is globally inert).
-  if (laserOn || drawOn || pauseMode) return;
+  if (laserOn || drawOn || magOn || pauseMode) return;
   if (citeOpenFor && !(e.target.closest && e.target.closest('#deck-cite-pop'))) {
     e.preventDefault(); e.stopPropagation();        // any outside click only closes
     closeCitePop();
@@ -866,6 +880,189 @@ document.addEventListener('keydown', (e) => {
 window.__deckCiteEvidence = CITE_EVIDENCE;
 window.__deckOpenCite = openCitePop;
 window.__deckCloseCite = closeCitePop;
+
+// ===========================================================================
+// ZOOMABLE CARD — click a figure to blow it up; zoom/pan INSIDE the card only
+// ---------------------------------------------------------------------------
+// One zoom behaviour, two hosts: the image card built here and the cite evidence
+// card. Rules (deliberately narrow, so the wheel keeps meaning "next page" on a
+// slide): zoom is ONLY live while a card is open, and only for events inside it.
+//   wheel        zoom about the cursor (×1.12/notch)
+//   Alt + wheel  coarse zoom (×1.35/notch) — the "局部临时放大" gesture
+//   drag         pan · dblclick 1x⇄2.5x at the point · +/-/0 keys · Esc closes
+// Zoom/pan mirrors to the audience window so the room sees the same crop.
+const ZOOM_MIN = 1, ZOOM_MAX = 8;
+function attachZoom(host, img, opts) {
+  const st = { k: 1, tx: 0, ty: 0, drag: null, sync: !!(opts && opts.sync) };
+  host._zoom = st;
+  img.style.transformOrigin = '0 0';
+  img.style.willChange = 'transform';
+  const apply = (quiet) => {
+    img.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.k})`;
+    host.classList.toggle('zoomed', st.k > 1.001);
+    if (st.sync && !quiet) post({ type: 'imgzoom', k: st.k, tx: st.tx, ty: st.ty });
+  };
+  host._applyZoom = apply;
+  const zoomAt = (cx, cy, factor) => {
+    const r = img.getBoundingClientRect();
+    const k2 = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, st.k * factor));
+    if (k2 === st.k) return;
+    // keep the point under the cursor fixed
+    const ix = (cx - r.left) / st.k, iy = (cy - r.top) / st.k;
+    st.tx += ix * (st.k - k2); st.ty += iy * (st.k - k2);
+    st.k = k2;
+    if (st.k <= 1.001) { st.k = 1; st.tx = 0; st.ty = 0; }
+    apply();
+  };
+  host._zoomAt = zoomAt;
+  host.addEventListener('wheel', (e) => {
+    e.preventDefault(); e.stopPropagation();       // never reaches the deck's paging
+    zoomAt(e.clientX, e.clientY, (e.deltaY < 0 ? 1 : -1) > 0
+      ? (e.altKey ? 1.35 : 1.12) : (e.altKey ? 1 / 1.35 : 1 / 1.12));
+  }, { passive: false });
+  host.addEventListener('dblclick', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (st.k > 1.001) { st.k = 1; st.tx = 0; st.ty = 0; apply(); }
+    else zoomAt(e.clientX, e.clientY, 2.5);
+  });
+  host.addEventListener('pointerdown', (e) => {
+    if (st.k <= 1.001) return;                     // nothing to pan at 1x
+    st.drag = { x: e.clientX, y: e.clientY };
+    try { host.setPointerCapture(e.pointerId); } catch (_) {}
+    host.classList.add('panning');
+  });
+  host.addEventListener('pointermove', (e) => {
+    if (!st.drag) return;
+    st.tx += e.clientX - st.drag.x; st.ty += e.clientY - st.drag.y;
+    st.drag = { x: e.clientX, y: e.clientY };
+    apply();
+  });
+  const end = () => { st.drag = null; host.classList.remove('panning'); };
+  host.addEventListener('pointerup', end);
+  host.addEventListener('pointercancel', end);
+  return st;
+}
+function zoomKeys(e) {                              // +/-/0 while a card is open
+  const host = openZoomHost();
+  if (!host || !host._zoom) return false;
+  const st = host._zoom, r = host.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  if (e.key === '+' || e.key === '=') { host._zoomAt(cx, cy, 1.25); return true; }
+  if (e.key === '-' || e.key === '_') { host._zoomAt(cx, cy, 1 / 1.25); return true; }
+  if (e.key === '0') { st.k = 1; st.tx = 0; st.ty = 0; host._applyZoom(); return true; }
+  return false;
+}
+function openZoomHost() {
+  if (imgCardEl && imgCardEl.classList.contains('open')) return imgCardEl.querySelector('.zc-body');
+  if (citePopEl && citePopEl.classList.contains('open')) return citePopEl.querySelector('.cp-body');
+  return null;
+}
+function anyCardOpen() { return !!openZoomHost(); }
+
+// ---- the image card (present mode: click any figure/img) -------------------
+let imgCardEl = null, imgCardFor = null;
+function buildImgCard() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');
+  style.textContent = `
+#deck-imgcard {
+  position: fixed; inset: 0; z-index: 9998; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(4,7,12,.72); backdrop-filter: blur(5px);
+  font-family: var(--font-body, system-ui);
+}
+#deck-imgcard.open { display: flex; }
+html.editing #deck-imgcard { display: none !important; }
+#deck-imgcard .zc-card {
+  width: min(1180px, 92vw); max-height: 90vh; display: flex; flex-direction: column;
+  background: var(--bg-2, #121826); color: var(--ink, #e8edf5);
+  border: 1px solid var(--line, #263145); border-top: 3px solid var(--accent-2, #38bdf8);
+  border-radius: 14px; box-shadow: 0 30px 90px rgba(0,0,0,.6); overflow: hidden;
+}
+#deck-imgcard .zc-head, #deck-imgcard .zc-foot {
+  display: flex; align-items: baseline; gap: 12px; padding: 9px 14px;
+  font: 12px/1.4 var(--font-mono, ui-monospace, monospace); color: var(--ink-dim, #9aa7bd);
+  border-bottom: 1px solid var(--line, #263145);
+}
+#deck-imgcard .zc-foot { border-bottom: 0; border-top: 1px solid var(--line, #263145); justify-content: space-between; }
+#deck-imgcard .zc-kicker { color: var(--accent-2, #38bdf8); letter-spacing: .12em; text-transform: uppercase; }
+#deck-imgcard .zc-close { margin-left: auto; background: none; border: 0; color: var(--ink-dim, #9aa7bd); font-size: 18px; cursor: pointer; }
+#deck-imgcard .zc-close:hover { color: var(--accent, #f0b429); }
+#deck-imgcard .zc-body {
+  flex: 1 1 auto; min-height: 0; overflow: hidden; position: relative;
+  background: #0b0f16; cursor: zoom-in; touch-action: none;
+}
+#deck-imgcard .zc-body.zoomed { cursor: grab; }
+#deck-imgcard .zc-body.panning { cursor: grabbing; }
+#deck-imgcard .zc-body img { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; }
+/* the cite evidence card gets the same zoom affordances */
+#deck-cite-pop .cp-body { overflow: hidden !important; cursor: zoom-in; touch-action: none; }
+#deck-cite-pop .cp-body.zoomed { cursor: grab; }
+#deck-cite-pop .cp-body.panning { cursor: grabbing; }
+`;
+  document.head.appendChild(style);
+  const el = document.createElement('div');
+  el.id = 'deck-imgcard';
+  el.setAttribute('data-editor-chrome', 'skip');
+  el.innerHTML = `
+    <div class="zc-card" role="dialog" aria-modal="true" aria-label="图片放大">
+      <div class="zc-head">
+        <span class="zc-kicker">图片 · Figure</span>
+        <span class="zc-cap"></span>
+        <button class="zc-close" title="关闭 (Esc)">✕</button>
+      </div>
+      <div class="zc-body"></div>
+      <div class="zc-foot">
+        <span>滚轮缩放 · <b>Alt+滚轮</b> 快挡 · 拖拽平移 · 双击 1×⇄2.5× · <kbd>0</kbd> 复位</span>
+        <span><kbd>Esc</kbd> / 点空白处关闭</span>
+      </div>
+    </div>`;
+  document.body.appendChild(el);
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.target === el || e.target.closest('.zc-close')) closeImgCard();
+  }, true);
+  imgCardEl = el;
+}
+function openImgCard(img) {
+  if (!img || !img.src) return false;
+  if (!imgCardEl) buildImgCard();
+  const fig = img.closest('figure');
+  const cap = (fig && fig.querySelector('figcaption')) ? fig.querySelector('figcaption').textContent
+    : (img.getAttribute('alt') || '');
+  imgCardEl.querySelector('.zc-cap').textContent = (cap || '').trim();
+  const body = imgCardEl.querySelector('.zc-body');
+  body.innerHTML = '';
+  const big = document.createElement('img');
+  big.src = img.currentSrc || img.src;
+  big.alt = img.getAttribute('alt') || '';
+  body.appendChild(big);
+  attachZoom(body, big, { sync: true });
+  imgCardEl.classList.add('open');
+  imgCardFor = img;
+  const s = slides[idx];
+  post({ type: 'imgcard', p: s ? elPath(s, img) : null });
+  return true;
+}
+function closeImgCard() {
+  if (!imgCardEl || !imgCardEl.classList.contains('open')) return;
+  imgCardEl.classList.remove('open');
+  imgCardFor = null;
+  post({ type: 'imgcard', p: null });
+}
+// present-mode click: a figure opens the card. Registered CAPTURE and before the
+// spotlight/half-click listeners, and inert in every pointing mode, so the laser
+// stays a pointer and the drawing tools keep the pointer.
+document.addEventListener('click', (e) => {
+  if (document.body.dataset.edit === '1') return;
+  if (laserOn || drawOn || pauseMode || magOn) return;
+  if (anyCardOpen()) return;                       // a card owns its own clicks
+  if (e.target.closest('[data-editor-chrome], a, button, [data-goto], .cite-evid')) return;
+  const img = e.target.closest('section.slide img');
+  if (!img || !slides[idx] || !slides[idx].contains(img)) return;
+  e.preventDefault(); e.stopPropagation();
+  openImgCard(img);
+}, true);
 
 // ===========================================================================
 // SPOTLIGHT click interaction (only in [behavior] fragments = "spotlight")
@@ -910,7 +1107,7 @@ if (SPOTLIGHT) document.addEventListener('click', (e) => {
   // so spotlighting a fragment must work while presenting. Clicks on the console
   // itself are excluded by the [data-editor-chrome] guard below.
   if (overviewOpen || helpOpen || paletteOpen) return;
-  if (pauseMode || laserOn || drawOn) return;
+  if (pauseMode || laserOn || drawOn || magOn) return;
   if (e.target.closest('a, button, input, select, textarea, [data-goto], [data-editor-chrome], [contenteditable="true"]')) return;
   const frag = e.target.closest('.fragment');
   if (frag && slides[idx] && slides[idx].contains(frag)) {
@@ -931,7 +1128,7 @@ document.addEventListener('click', (e) => {
   if (overviewOpen || e.target.closest('#deck-overview')) return;  // overview owns its own clicks
   if (pauseMode) { setPause(null); return; }      // blanked: a click resumes, no nav
   if (helpOpen) return;                           // help open: clicks manage the modal
-  if (laserOn) return;                            // clicks are for pointing, not nav
+  if (laserOn || magOn) return;                   // clicks are for pointing, not nav
   if (drawOn) return;                             // drawing tools own pointer input
   if (e.target.closest('a')) return;
   if (e.target.closest('[data-editor-chrome]')) return;   // console / palette / toolbars
@@ -948,6 +1145,8 @@ document.addEventListener('click', (e) => {
 let wheelCooldown = false, wheelAccum = 0;
 window.addEventListener('wheel', (e) => {
   if (navSuspended(e)) return;                     // never page while editing/typing
+  if (anyCardOpen()) return;                       // a card owns the wheel (zoom)
+  if (magOn) { e.preventDefault(); magZoomStep(e.deltaY < 0 ? 1 : -1); return; }  // lens power
   // ignore wheels inside a genuinely scrollable element (e.g. a tall html block)
   const sc = e.target.closest('.scrollable, [data-scroll]');
   if (sc && sc.scrollHeight > sc.clientHeight + 2) return;
@@ -1077,6 +1276,117 @@ function moveRemoteLaser(x, y, a) {
   laser.style.top = (r.top + y * r.height) + 'px';
 }
 
+// --- 放大镜 magnifier ('z' toggles) : a lens that magnifies the LIVE slide ----
+// Parallel to the laser: a POINTING tool, so clicks stay inert while it is up.
+// The lens holds a scaled clone of the active slide (same trick the presenter
+// previews use — no library, works offline, survives file://), offset so the
+// point under the cursor sits at the lens centre. Position is mirrored to the
+// audience through the same content anchor as the laser, so the room sees the
+// same region blown up, not a differently-placed circle.
+let magOn = false, magEl = null, magInner = null, magK = 2.5;
+const MAG_R = 150;                                  // lens radius in px
+function buildMag() {
+  const style = document.createElement('style');
+  style.setAttribute('data-editor-chrome', '1');
+  style.textContent = `
+#deck-mag {
+  position: fixed; z-index: 9995; display: none; pointer-events: none;
+  width: ${MAG_R * 2}px; height: ${MAG_R * 2}px; margin-left: ${-MAG_R}px; margin-top: ${-MAG_R}px;
+  border-radius: 50%; overflow: hidden; background: var(--bg, #0c1017);
+  border: 3px solid var(--accent-2, #38bdf8);
+  box-shadow: 0 0 0 2px rgba(4,7,12,.6), 0 18px 50px rgba(0,0,0,.6);
+}
+#deck-mag .mg-inner { position: absolute; transform-origin: 0 0; }
+/* the cloned slide inside the lens carries .active, whose pointer-events:auto
+   would otherwise beat the lens's none and shadow the real content — which
+   breaks elementFromPoint, i.e. the content anchor the audience lens needs. */
+#deck-mag, #deck-mag * { pointer-events: none !important; }
+#deck-mag .mg-k {
+  position: absolute; right: 6px; bottom: 6px; z-index: 2;
+  font: 700 10px/1 ui-monospace, monospace; color: #0c1017;
+  background: var(--accent-2, #38bdf8); padding: 3px 5px; border-radius: 4px;
+}
+html.editing #deck-mag { display: none !important; }
+`;
+  document.head.appendChild(style);
+  magEl = document.createElement('div');
+  magEl.id = 'deck-mag';
+  magEl.setAttribute('data-editor-chrome', '1');
+  magEl.innerHTML = '<div class="mg-inner"></div><span class="mg-k"></span>';
+  document.body.appendChild(magEl);
+  magInner = magEl.querySelector('.mg-inner');
+}
+function magRefresh() {                             // re-clone the current slide
+  if (!magOn || !magInner) return;
+  const s = slides[idx];
+  if (!s) return;
+  const r = slideViewRect();
+  magInner.innerHTML = '';
+  const clone = s.cloneNode(true);
+  clone.classList.add('active');
+  clone.removeAttribute('id'); clone.removeAttribute('data-sid');
+  clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+  clone.querySelectorAll('[data-editor-chrome], aside.notes, .edit-overlay').forEach((n) => n.remove());
+  clone.style.position = 'absolute';
+  clone.style.inset = 'auto';
+  clone.style.width = r.width + 'px';
+  clone.style.height = r.height + 'px';
+  clone.style.transform = 'none';
+  clone.style.opacity = '1';
+  magInner.appendChild(clone);
+  magEl.querySelector('.mg-k').textContent = magK.toFixed(1) + '×';
+}
+function magMove(e) {
+  if (!magOn) return;
+  const r = slideViewRect();
+  const inX = e.clientX - r.left, inY = e.clientY - r.top;
+  magEl.style.left = e.clientX + 'px';
+  magEl.style.top = e.clientY + 'px';
+  // put the magnified point at the lens centre
+  magInner.style.transform = `translate(${MAG_R - inX * magK}px, ${MAG_R - inY * magK}px) scale(${magK})`;
+  const now = Date.now();
+  if (now - lastLaserSend >= 60) {                  // reuse the laser throttle
+    lastLaserSend = now;
+    const cl = (v) => Math.max(0, Math.min(1, v));
+    post({
+      type: 'mag', on: true, k: magK,
+      x: cl(inX / r.width), y: cl(inY / r.height),
+      a: anchorAt(e.clientX, e.clientY),
+    });
+  }
+}
+function toggleMag(force) {
+  if (!magEl) buildMag();
+  magOn = (typeof force === 'boolean') ? force : !magOn;
+  document.body.classList.toggle('mag-on', magOn);
+  magEl.style.display = magOn ? 'block' : 'none';
+  if (magOn) { magRefresh(); window.addEventListener('mousemove', magMove); }
+  else window.removeEventListener('mousemove', magMove);
+  post({ type: 'mag', on: magOn, k: magK });
+}
+function magZoomStep(dir) {                          // wheel while the lens is up
+  magK = Math.max(1.5, Math.min(6, magK + dir * 0.5));
+  magRefresh();
+  post({ type: 'mag', on: true, k: magK });          // the room follows the power too
+}
+// Remote lens (audience side): same lens, placed from the anchor / fraction.
+function showRemoteMag(on, k) {
+  if (!magEl) buildMag();
+  if (typeof k === 'number') magK = k;
+  magEl.style.display = on ? 'block' : 'none';
+  if (on) magRefresh();
+}
+function moveRemoteMag(d) {
+  if (!magEl || magEl.style.display === 'none') return;
+  const pt = anchorPoint(d.a);
+  const r = slideViewRect();
+  const x = pt ? pt.x : (r.left + (typeof d.x === 'number' ? d.x : .5) * r.width);
+  const y = pt ? pt.y : (r.top + (typeof d.y === 'number' ? d.y : .5) * r.height);
+  magEl.style.left = x + 'px'; magEl.style.top = y + 'px';
+  magInner.style.transform =
+    `translate(${MAG_R - (x - r.left) * magK}px, ${MAG_R - (y - r.top) * magK}px) scale(${magK})`;
+}
+
 // --- '?' help overlay (present-mode shortcut cheat-sheet) --------------------
 // A centered modal listing every shortcut. Toggled with '?', closed with '?',
 // Esc, or a click on the backdrop. Themed via CSS vars so it reads in all 4
@@ -1164,6 +1474,7 @@ helpEl.innerHTML = `
         <dt>${kb('Home', 'End')}</dt><dd>首页 / 末页</dd>
         <dt>${kb('F')}</dt><dd>全屏 fullscreen</dd>
         <dt>${kb('L')}</dt><dd>激光笔 laser（开启时点击只指示，<b>不触发任何交互</b>）</dd>
+        <dt>${kb('Z')}</dt><dd>放大镜 magnifier（与激光笔并列的指点工具；滚轮调倍率 1.5–6×，点击同样零交互）</dd>
         <dt>${kb('D')}</dt><dd>画笔标注 draw / annotate（<kbd>Ctrl/⌘+Z</kbd> 撤销）</dd>
         <dt>${kb('P')}</dt><dd>演讲者模式 presenter</dd>
         <dt>${kb('O', 'Esc')}</dt><dd>总览网格 overview grid</dd>
@@ -1171,8 +1482,9 @@ helpEl.innerHTML = `
         <dt>${kb('/')}</dt><dd>搜索标题 search titles</dd>
         <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
         <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
-        <dt>滚轮 wheel</dt><dd>翻页 page</dd>
-        <dt>点击 click</dt><dd>四种语义——<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>按钮/链接</b>=演示与跳转 · <b>空白</b>=右半下一页/左半上一页</dd>
+        <dt>滚轮 wheel</dt><dd>翻页 page（卡片弹出时改为缩放，放大镜开启时改为调倍率）</dd>
+        <dt>点击 click</dt><dd>五种语义——<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>图片</b>=放大成卡片 · <b>按钮/链接</b>=演示与跳转 · <b>空白</b>=右半下一页/左半上一页</dd>
+        <dt>卡片内 in-card</dt><dd>滚轮缩放 · <kbd>Alt</kbd>+滚轮快挡 · 拖拽平移 · 双击 1×⇄2.5× · <kbd>0</kbd> 复位（<b>只有卡片弹出时才有缩放</b>）</dd>
         <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
         <dt>${kb('⌫')}</dt><dd>返回跳转前的页 return from data-goto jump</dd>
       </dl>
@@ -1423,6 +1735,9 @@ const AUDIENCE = /(?:^|[?&])audience(?:=|&|$)/.test(location.search) ||
 //                                            x/y = fraction of the slide box (fallback)
 //     type='spotlight'{ p }                — click-to-highlight target (path | null)
 //     type='cite'     { spec }             — evidence card: source spec to open, '' = close
+//     type='mag'      { on, k, x, y, a }   — 放大镜 lens: on/off, power, position
+//     type='imgcard'  { p }                — enlarge THIS <img> (path) | null = close
+//     type='imgzoom'  { k, tx, ty }        — the crop shown inside the open card
 // BroadcastChannel never echoes to the sender and 'storage' only fires in OTHER
 // windows, so cross-window loops can't form; the src check + applyingRemote flag
 // are belt-and-braces so applying a remote update never rebroadcasts.
@@ -1473,6 +1788,24 @@ function applyRemote(payload) {
     showRemoteLaser(!!d.on);
   } else if (type === 'lasermove') {
     moveRemoteLaser(d.x, d.y, d.a);
+  } else if (type === 'mag') {
+    // 放大镜: on/off + power, then position (anchor first, fraction as fallback)
+    showRemoteMag(!!d.on, d.k);
+    if (d.on) moveRemoteMag(d);
+  } else if (type === 'imgcard') {
+    // mirror the enlarged figure: resolve the same <img> by path, open it here
+    applyingRemote = true;
+    const s = slides[idx];
+    const el = (Array.isArray(d.p) && s) ? pathEl(s, d.p) : null;
+    if (el && el.tagName === 'IMG') openImgCard(el); else closeImgCard();
+    applyingRemote = false;
+  } else if (type === 'imgzoom') {
+    // mirror the crop the presenter is showing inside the open card
+    const host = openZoomHost();
+    if (host && host._zoom && typeof d.k === 'number') {
+      host._zoom.k = d.k; host._zoom.tx = d.tx || 0; host._zoom.ty = d.ty || 0;
+      host._applyZoom(true);                    // quiet: never echo a zoom back
+    }
   } else if (type === 'spotlight') {
     // mirror the presenter's click-to-highlight; resolved by element path so the
     // audience lights the same element even at a different window size
@@ -1795,6 +2128,8 @@ function slideViewRect() {
   return { left: 0, top: 0, width: window.innerWidth || 1, height: window.innerHeight || 1 };
 }
 window.__deckSlideViewRect = slideViewRect;   // headless verification hook
+window.__deckElPath = elPath;                 // editor.js (透视眼/批注) speaks the same address
+window.__deckPathEl = pathEl;
 
 function renderPresenter() {
   if (!presenterEl) return;
@@ -2388,6 +2723,23 @@ if (new URLSearchParams(location.search).has('audit')) setTimeout(() => {
 
   // de-duplicate: one page usually trips the same rule on many siblings
   const uniq = [...new Set(bad)];
+  // Chrome smoke: every lazily-built overlay gets INSTANTIATED once here. These
+  // build their own <style> from a template literal, so a stray backtick or a bad
+  // selector only blows up the first time a presenter presses the key — which is
+  // exactly the wrong moment to find out. Building them under ?audit=1 turns that
+  // into a console error the qa gate already watches for.
+  try {
+    if (!magEl) buildMag();
+    if (!imgCardEl) buildImgCard();
+    if (!citePopEl) buildCitePop();
+    if (!presenterEl) buildPresenter();
+    if (!paletteEl) buildPalette();
+    if (!drawEl) buildDraw();
+    ['deck-mag', 'deck-imgcard', 'deck-cite-pop', 'deck-presenter', 'deck-palette', 'deck-draw']
+      .forEach((id) => { if (!document.getElementById(id)) uniq.push(`chrome ${id} failed to build`); });
+  } catch (err) {
+    uniq.push('chrome build threw: ' + (err && err.message));
+  }
   const out = document.createElement('pre');
   out.id = 'lcdeck-audit';
   out.style.display = 'none';

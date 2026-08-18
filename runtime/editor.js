@@ -65,7 +65,9 @@ const LS_KEY = 'lcdeck-edits::' + DECK_ID;
 const RESUME_KEY = 'lcdeck-resume-edit';   // sessionStorage flag to re-enter edit after reload
 
 function emptyStore() {
-  return { version: 2, deckId: DECK_ID, deckTitle: DECK_TITLE, theme: '', order: undefined, created: {}, slides: {} };
+  // `feedback` holds 批注手指 remarks: one entry per human note, each carrying the
+  // component address (sid + child-index path) and the board card id it became.
+  return { version: 2, deckId: DECK_ID, deckTitle: DECK_TITLE, theme: '', order: undefined, created: {}, slides: {}, feedback: [] };
 }
 
 let store = emptyStore();
@@ -431,6 +433,9 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     border-radius:8px; padding:6px 10px; cursor:pointer;
   }
   #deck-toolbar button:hover { border-color:var(--accent-2,#38bdf8); color:#fff; }
+  #deck-toolbar button.tb-on {
+    background:var(--accent-2,#38bdf8); color:#0c1017; border-color:transparent;
+  }
   #deck-toolbar .tb-sep { width:1px; align-self:stretch; background:var(--line,#263145); margin:2px 3px; }
 
   /* --- filmstrip sidebar (分页面) --- */
@@ -470,6 +475,69 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     border-radius:6px; padding:4px; cursor:pointer;
   }
   .fs-card .fs-ops button:hover { border-color:var(--accent-2,#38bdf8); color:#fff; }
+
+  /* --- 透视眼 / 批注手指: pick-a-component modes --- */
+  html.pick-on, html.pick-on * { cursor: crosshair !important; }
+  #deck-pick-hi {
+    position:fixed; z-index:405; pointer-events:none; display:none;
+    border:2px solid var(--accent-2,#38bdf8); border-radius:6px;
+    box-shadow:0 0 0 9999px rgba(4,7,12,.28), 0 0 18px rgba(56,189,248,.5);
+  }
+  html.pick-note #deck-pick-hi { border-color:#f97316; box-shadow:0 0 0 9999px rgba(4,7,12,.28), 0 0 18px rgba(249,115,22,.5); }
+  #deck-pick-hi .ph-tag {
+    position:absolute; left:-2px; top:-22px; white-space:nowrap;
+    font:700 11px/1 ui-monospace,monospace; letter-spacing:.06em;
+    color:#0c1017; background:var(--accent-2,#38bdf8); padding:4px 7px; border-radius:5px;
+  }
+  html.pick-note #deck-pick-hi .ph-tag { background:#f97316; color:#160b02; }
+  #deck-pick-hint {
+    position:fixed; left:50%; bottom:18px; transform:translateX(-50%); z-index:406;
+    display:none; font:600 12px/1.4 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
+    background:rgba(18,24,38,.96); border:1px solid var(--line,#263145);
+    border-radius:10px; padding:7px 12px; box-shadow:0 10px 28px rgba(0,0,0,.5);
+  }
+  html.pick-on #deck-pick-hint { display:block; }
+  /* --- 透视眼 card + 批注 composer (share the panel look) --- */
+  #deck-xray, #deck-note {
+    position:fixed; z-index:412; display:none; flex-direction:column; gap:8px;
+    background:rgba(18,24,38,.98); border:1px solid var(--line,#263145);
+    border-radius:12px; box-shadow:0 18px 50px rgba(0,0,0,.6); padding:12px;
+    color:var(--ink,#e8edf5);
+  }
+  #deck-xray { right:16px; top:16px; width:min(560px,92vw); max-height:82vh; }
+  #deck-note { right:16px; bottom:16px; width:min(460px,92vw); }
+  #deck-xray header, #deck-note header {
+    display:flex; justify-content:space-between; align-items:baseline; gap:10px;
+    font:700 12px/1.3 ui-monospace,monospace; letter-spacing:.08em; color:var(--accent,#f0b429);
+  }
+  #deck-xray .xr-kind { color:#fff; font:700 14px/1.3 ui-sans-serif,system-ui; letter-spacing:0; }
+  #deck-xray .xr-meta, #deck-note .nt-meta {
+    font:12px/1.6 ui-monospace,monospace; color:var(--ink-dim,#9aa7bd); word-break:break-all;
+  }
+  #deck-xray pre {
+    margin:0; overflow:auto; max-height:46vh; font:12px/1.55 ui-monospace,monospace;
+    color:var(--ink,#e8edf5); background:var(--bg,#0c1017);
+    border:1px solid var(--line,#263145); border-radius:8px; padding:10px;
+  }
+  #deck-note textarea {
+    width:100%; min-height:120px; resize:vertical; font:13px/1.5 ui-sans-serif,system-ui;
+    color:var(--ink,#e8edf5); background:var(--bg,#0c1017);
+    border:1px solid var(--line,#263145); border-radius:8px; padding:10px;
+  }
+  #deck-xray .xr-row, #deck-note .nt-row { display:flex; gap:8px; align-items:center; justify-content:flex-end; }
+  #deck-xray button, #deck-note button, #deck-note select {
+    font:600 13px/1 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
+    background:var(--bg-3,#1a2233); border:1px solid var(--line,#263145);
+    border-radius:8px; padding:7px 12px; cursor:pointer;
+  }
+  #deck-note button.primary { background:#f97316; color:#160b02; border-color:transparent; }
+  #deck-note .nt-status { margin-right:auto; font:12px/1.4 ui-monospace,monospace; color:var(--ink-dim,#9aa7bd); }
+  .lc-pinned { outline:2px dashed rgba(249,115,22,.75); outline-offset:2px; }
+  .lc-pin-badge {
+    position:fixed; z-index:404; pointer-events:none;
+    font:700 11px/1 ui-monospace,monospace; color:#160b02; background:#f97316;
+    padding:3px 6px; border-radius:6px; box-shadow:0 4px 12px rgba(0,0,0,.5);
+  }
 
   /* --- block content editor panel (markdown / html raw source) --- */
   #deck-blockedit {
@@ -1292,6 +1360,7 @@ function showSlide(i) {
   renderKnobPanel();                   // this slide's dials (dashi-style console)
   refreshFilmstrip();
   updateStage();                       // re-place + re-fit the newly active slide
+  renderPins();                        // 批注手指 markers for THIS slide
 }
 
 // --- edit "stage" geometry ------------------------------------------------
@@ -1595,6 +1664,11 @@ function buildToolbar() {
 
   const sep = () => { const s = document.createElement('span'); s.className = 'tb-sep'; return s; };
 
+  // 透视眼 / 批注手指 — modal pickers, so they keep a pressed state (.tb-on)
+  const xrayBtn = mk('👁 透视', '透视眼：点组件看它的类型与代码 (Esc 退出)', () => setPickMode('xray'));
+  const noteBtn = mk('☝ 批注', '批注手指：点组件写意见给 AI，自动建 board 卡 (Esc 退出)', () => setPickMode('note'));
+  toolbar._xrayBtn = xrayBtn; toolbar._noteBtn = noteBtn;
+
   toolbar.append(
     logo,
     tag,
@@ -1603,6 +1677,9 @@ function buildToolbar() {
     mk('＋Image', 'Add an image block (or paste an image)', () => addBlock('image')),
     mk('＋HTML', 'Add a raw HTML block (AI animations/demos)', () => addBlock('html')),
     mk('＋备注', 'Add / focus this slide\'s speaker note (hidden from audience)', addNote),
+    sep(),
+    xrayBtn,
+    noteBtn,
     sep(),
     // --- arrange group (PPTist): align to slide with 1 block selected, align
     //     within the selection with 2+, distribute with 3+. Shift-click to extend.
@@ -1745,6 +1822,335 @@ function resetEdits() {
 }
 
 // ===========================================================================
+// 11.5 透视眼 (X-ray) + 批注手指 (feedback pin)
+// ---------------------------------------------------------------------------
+// Two edit-mode "pick a component" tools sharing one picker:
+//   xray  — read-only: WHAT is this thing (component kind) and what is its code
+//   note  — write: a human remark about THIS component, filed as a board issue
+// Both address a component the same way: the child-index PATH from the slide root
+// (stable across window sizes and re-renders, re-resolvable by any agent that
+// reopens the deck) plus the slide's sid / index / data-title. That address is
+// what closes the loop — the board card carries it, so the agent that picks the
+// card up knows exactly which element on which page the human pointed at.
+// ===========================================================================
+const COMPONENT_KINDS = [
+  ['[data-bid]',             '自由块 free block'],
+  ['.kcard',                 '旋钮卡 kcard'],
+  ['.knob-grid',             '旋钮网格 knob-grid'],
+  ['.cite',                  '在文引用 cite'],
+  ['.takeaway',              '页尾结论 takeaway'],
+  ['.kpi-num',               'KPI 数字'],
+  ['.kpi',                   'KPI 块'],
+  ['.badge',                 '标签 badge'],
+  ['.eq',                    '块公式 eq'],
+  ['.q',                     '研究问题 callout'],
+  ['.note',                  '补充说明 note'],
+  ['.mermaid',               'Mermaid 图'],
+  ['.katex-display, .katex', 'KaTeX 公式'],
+  ['figure',                 '图 figure'],
+  ['img',                    '图片 img'],
+  ['pre',                    '代码块 pre'],
+  ['table',                  '表格 table'],
+  ['.fragment',              'fragment 步进元素'],
+  ['li',                     '列表项 li'],
+  ['ul, ol',                 '列表'],
+  ['.col',                   '栏 col'],
+  ['.cols',                  '双栏容器 cols'],
+  ['h1, h2, h3, h4',         '标题'],
+  ['p',                      '段落 p'],
+  ['aside.notes',            '讲者备注 notes'],
+  ['section.slide',          '整页 slide'],
+];
+function componentKind(el) {
+  for (const [sel, label] of COMPONENT_KINDS) { if (el.matches(sel)) return label; }
+  return el.tagName.toLowerCase();
+}
+// climb to the nearest element that reads as a "component" to a human
+function pickTargetAt(x, y) {
+  let el = document.elementFromPoint(x, y);
+  if (el && el.nodeType !== 1) el = el.parentElement;
+  if (!el || el.closest('[data-editor-chrome]')) return null;
+  const slide = el.closest('section.slide');
+  if (!slide) return null;
+  if (el === slide) return el;
+  for (const [sel] of COMPONENT_KINDS) {
+    const hit = el.closest(sel);
+    if (hit && slide.contains(hit)) return hit;
+  }
+  return el;
+}
+function pathOf(slide, el) {
+  if (typeof window.__deckElPath === 'function') return window.__deckElPath(slide, el);
+  const p = [];
+  let n = el;
+  while (n && n !== slide) {
+    const par = n.parentElement;
+    if (!par) return null;
+    p.push(Array.prototype.indexOf.call(par.children, n));
+    n = par;
+  }
+  return (n === slide) ? p.reverse() : null;
+}
+function elByPath(slide, path) {
+  if (typeof window.__deckPathEl === 'function') return window.__deckPathEl(slide, path);
+  let n = slide;
+  for (const i of path) { if (!n || !n.children[i]) return null; n = n.children[i]; }
+  return n;
+}
+
+// --- the component address every tool speaks -------------------------------
+function componentRef(el) {
+  const slide = el.closest('section.slide');
+  const sid = slide ? sidOf(slide) : '';
+  const path = slide ? pathOf(slide, el) : null;
+  const idx = liveSlides().indexOf(slide);
+  return {
+    deck: DECK_ID,
+    slide: idx + 1,
+    slides: liveSlides().length,
+    sid,
+    title: (slide && slide.dataset.title) || '',
+    path: path || [],
+    kind: componentKind(el),
+    tag: el.tagName.toLowerCase(),
+    cls: (el.getAttribute('class') || '').trim(),
+    bid: el.dataset.bid || '',
+  };
+}
+function refLabel(ref) {
+  return `p${ref.slide}/${ref.slides} · ${ref.kind}` + (ref.path.length ? ` · path ${ref.path.join('.')}` : '');
+}
+// A clone with the editor's own scaffolding taken back off, so both the 透视眼
+// card and the board card show the AUTHORED markup instead of contenteditable /
+// data-eid / editable-text noise that only exists while editing.
+function cleanClone(el) {
+  const c = el.cloneNode(true);
+  const strip = (n) => {
+    n.removeAttribute('contenteditable');
+    n.removeAttribute('data-eid');
+    n.removeAttribute('data-pid');
+    n.classList.remove('editable-text', 'lc-pinned', 'notes-editing');
+    if (n.getAttribute('class') === '') n.removeAttribute('class');
+  };
+  strip(c);
+  c.querySelectorAll('*').forEach(strip);
+  c.querySelectorAll('[data-editor-chrome], .notes-handle').forEach((n) => n.remove());
+  return c;
+}
+// A readable indent of the element's own markup (no library: split tags onto
+// lines, indent by depth). Good enough to READ; not a formatter contract.
+function prettyHtml(html) {
+  const parts = String(html).replace(/>\s*</g, '>\n<').split('\n');
+  let depth = 0;
+  return parts.map((raw) => {
+    const line = raw.trim();
+    if (!line) return '';
+    if (/^<\//.test(line)) depth = Math.max(0, depth - 1);
+    const out = '  '.repeat(depth) + line;
+    if (/^<[^/!?]/.test(line) && !/\/>$/.test(line) && !/<\/[a-zA-Z]/.test(line)
+      && !/^<(br|hr|img|input|meta|link|source)\b/i.test(line)) depth++;
+    return out;
+  }).filter(Boolean).join('\n');
+}
+
+// --- picker: hover highlight + click dispatch ------------------------------
+let pickMode = null;                 // null | 'xray' | 'note'
+let pickHi = null, pickHint = null;
+function ensurePickChrome() {
+  if (pickHi) return;
+  pickHi = document.createElement('div');
+  pickHi.id = 'deck-pick-hi'; pickHi.dataset.editorChrome = '1';
+  pickHi.innerHTML = '<span class="ph-tag"></span>';
+  document.body.appendChild(pickHi);
+  pickHint = document.createElement('div');
+  pickHint.id = 'deck-pick-hint'; pickHint.dataset.editorChrome = '1';
+  document.body.appendChild(pickHint);
+}
+function setPickMode(mode) {
+  ensurePickChrome();
+  pickMode = (pickMode === mode) ? null : mode;
+  const root = document.documentElement;
+  root.classList.toggle('pick-on', !!pickMode);
+  root.classList.toggle('pick-xray', pickMode === 'xray');
+  root.classList.toggle('pick-note', pickMode === 'note');
+  pickHi.style.display = 'none';
+  pickHint.textContent = pickMode === 'xray'
+    ? '透视眼：点任意组件看它的类型与代码 · Esc 退出'
+    : '批注手指：点组件写一条给 AI 的意见（自动建 board 卡） · Esc 退出';
+  if (toolbar) {
+    if (toolbar._xrayBtn) toolbar._xrayBtn.classList.toggle('tb-on', pickMode === 'xray');
+    if (toolbar._noteBtn) toolbar._noteBtn.classList.toggle('tb-on', pickMode === 'note');
+  }
+}
+document.addEventListener('mousemove', (e) => {
+  if (!pickMode || !editing) return;
+  const el = pickTargetAt(e.clientX, e.clientY);
+  if (!el) { pickHi.style.display = 'none'; return; }
+  const r = el.getBoundingClientRect();
+  pickHi.style.display = 'block';
+  pickHi.style.left = r.left + 'px'; pickHi.style.top = r.top + 'px';
+  pickHi.style.width = r.width + 'px'; pickHi.style.height = r.height + 'px';
+  pickHi.querySelector('.ph-tag').textContent = componentKind(el);
+});
+document.addEventListener('click', (e) => {
+  if (!pickMode || !editing) return;
+  if (e.target.closest && e.target.closest('[data-editor-chrome]')) return;
+  const el = pickTargetAt(e.clientX, e.clientY);
+  if (!el) return;
+  e.preventDefault(); e.stopPropagation();        // picking never edits/drags
+  if (pickMode === 'xray') openXray(el); else openNote(el);
+}, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pickMode) { e.preventDefault(); e.stopPropagation(); setPickMode(pickMode); }
+}, true);
+
+// --- 透视眼 card ------------------------------------------------------------
+let xrayEl = null;
+function openXray(el) {
+  if (!xrayEl) {
+    xrayEl = document.createElement('div');
+    xrayEl.id = 'deck-xray'; xrayEl.dataset.editorChrome = '1';
+    xrayEl.innerHTML = `<header><span class="xr-kind"></span><span>透视眼 · X-RAY</span></header>
+      <div class="xr-meta"></div>
+      <pre><code></code></pre>
+      <div class="xr-row">
+        <button class="xr-copy">复制代码</button>
+        <button class="xr-ref">复制锚点</button>
+        <button class="xr-note">就这里提意见 →</button>
+        <button class="xr-close">关闭</button>
+      </div>`;
+    document.body.appendChild(xrayEl);
+    xrayEl.querySelector('.xr-close').onclick = () => { xrayEl.style.display = 'none'; };
+  }
+  const ref = componentRef(el);
+  const model = el.dataset.bid ? blockModelById(el.dataset.bid) : null;
+  xrayEl.querySelector('.xr-kind').textContent = ref.kind;
+  xrayEl.querySelector('.xr-meta').innerHTML =
+    `${refLabel(ref)}<br>&lt;${ref.tag}${ref.cls ? ' class="' + ref.cls + '"' : ''}&gt;`
+    + (ref.title ? `<br>页标题：${ref.title}` : '')
+    + (model ? `<br>块模型：type=${model.type} id=${model.id} ${Math.round(model.w || 0)}×${Math.round(model.h || 0)} @(${Math.round(model.x || 0)},${Math.round(model.y || 0)})` : '');
+  const code = model && (model.type === 'markdown' || model.type === 'html')
+    ? (model.content || '')                      // the SOURCE the human authored
+    : prettyHtml(cleanClone(el).outerHTML);
+  xrayEl.querySelector('code').textContent = code;
+  xrayEl.querySelector('.xr-copy').onclick = () => copyText(code);
+  xrayEl.querySelector('.xr-ref').onclick = () => copyText(JSON.stringify(ref));
+  xrayEl.querySelector('.xr-note').onclick = () => { xrayEl.style.display = 'none'; openNote(el); };
+  xrayEl.style.display = 'flex';
+}
+function blockModelById(bid) {
+  const s = store.slides[sidOf(liveSlides()[editIdx])];
+  const list = (s && s.blocks) || [];
+  return list.find((m) => String(m.id) === String(bid)) || null;
+}
+function copyText(t) {
+  try { navigator.clipboard.writeText(t); } catch (_) {}
+}
+
+// --- 批注手指: compose a remark, file it as a board issue -------------------
+// The remark is persisted in the edits store FIRST (so nothing is ever lost if
+// the board is unreachable / the deck runs from file://), then POSTed to
+// serve.py's /__feedback__, which appends feedback.jsonl and creates the board
+// card. The returned card id is written back onto the store entry.
+let fbPanel = null;                    // NB: noteEl() above is the speaker-notes accessor
+function openNote(el) {
+  if (!fbPanel) {
+    fbPanel = document.createElement('div');
+    fbPanel.id = 'deck-note'; fbPanel.dataset.editorChrome = '1';
+    fbPanel.innerHTML = `<header><span class="nt-kind"></span><span>批注 · FEEDBACK</span></header>
+      <div class="nt-meta"></div>
+      <textarea spellcheck="false" placeholder="给 AI 的意见：这个组件哪里不对、你想要什么效果、依据是什么…"></textarea>
+      <div class="nt-row">
+        <span class="nt-status"></span>
+        <select class="nt-prio">
+          <option value="P0">P0 必改</option>
+          <option value="P1" selected>P1 该改</option>
+          <option value="P2">P2 可选</option>
+        </select>
+        <button class="nt-cancel">取消</button>
+        <button class="nt-send primary">建卡</button>
+      </div>`;
+    document.body.appendChild(fbPanel);
+    fbPanel.querySelector('.nt-cancel').onclick = () => { fbPanel.style.display = 'none'; };
+  }
+  const ref = componentRef(el);
+  fbPanel.querySelector('.nt-kind').textContent = ref.kind;
+  fbPanel.querySelector('.nt-meta').textContent = refLabel(ref);
+  const ta = fbPanel.querySelector('textarea');
+  ta.value = '';
+  fbPanel.querySelector('.nt-status').textContent = '';
+  fbPanel.style.display = 'flex';
+  ta.focus();
+  fbPanel.querySelector('.nt-send').onclick = () => {
+    const text = ta.value.trim();
+    if (!text) { fbPanel.querySelector('.nt-status').textContent = '先写点什么'; return; }
+    fileFeedback(ref, el, text, fbPanel.querySelector('.nt-prio').value);
+  };
+}
+function feedbackList() {
+  if (!Array.isArray(store.feedback)) store.feedback = [];
+  return store.feedback;
+}
+function fileFeedback(ref, el, text, priority) {
+  const status = fbPanel.querySelector('.nt-status');
+  const entry = Object.assign({}, ref, {
+    note: text, priority,
+    snippet: (el.textContent || '').trim().slice(0, 160),
+    html: prettyHtml(cleanClone(el).outerHTML).slice(0, 1200),
+    deckTitle: DECK_TITLE,
+    ts: new Date().toISOString(),
+    card: null, pending: true,
+  });
+  feedbackList().push(entry);
+  suppressHistory = true; saveNow(); suppressHistory = false;   // never lose a human remark
+  renderPins();
+  status.textContent = '已存本地，正在建卡…';
+  fetch('__feedback__', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(entry),
+  }).then((r) => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+    .then((d) => {
+      entry.card = d && d.id ? d.id : null;
+      entry.pending = false;
+      suppressHistory = true; saveNow(); suppressHistory = false;
+      status.textContent = entry.card ? `已建卡 #${entry.card}` : '已落盘（未建卡）';
+      renderPins();
+      setTimeout(() => { if (fbPanel) fbPanel.style.display = 'none'; }, 1200);
+    })
+    .catch((err) => {
+      status.textContent = '看板不可达，已存本地：' + (err && err.message ? err.message : 'error');
+    });
+}
+
+// --- pins: which components already carry a human remark -------------------
+let pinLayer = [];
+function renderPins() {
+  pinLayer.forEach((n) => n.remove());
+  pinLayer = [];
+  document.querySelectorAll('.lc-pinned').forEach((n) => n.classList.remove('lc-pinned'));
+  if (!editing) return;
+  const slide = liveSlides()[editIdx];
+  if (!slide) return;
+  const sid = sidOf(slide);
+  feedbackList().filter((f) => f.sid === sid).forEach((f) => {
+    const el = Array.isArray(f.path) ? elByPath(slide, f.path) : null;
+    if (!el || !el.getBoundingClientRect) return;
+    el.classList.add('lc-pinned');
+    const r = el.getBoundingClientRect();
+    const b = document.createElement('div');
+    b.className = 'lc-pin-badge'; b.dataset.editorChrome = '1';
+    b.textContent = '📌' + (f.card ? ' #' + f.card : ' 待建卡') + ' ' + f.priority;
+    b.style.left = Math.max(2, r.right - 96) + 'px';
+    b.style.top = Math.max(2, r.top - 10) + 'px';
+    b.title = f.note;
+    document.body.appendChild(b);
+    pinLayer.push(b);
+  });
+}
+window.addEventListener('resize', () => { if (editing) renderPins(); });
+
+// ===========================================================================
 // 12. Mode toggle + deck.js resync
 // ===========================================================================
 function setEditing(on) {
@@ -1758,6 +2164,12 @@ function setEditing(on) {
   if (toolbar) toolbar.style.display = on ? 'flex' : 'none';
   if (toolbar && toolbar._themeSel) toolbar._themeSel.value = document.documentElement.dataset.theme || '';
   document.documentElement.classList.toggle('editing', on);
+  if (!on) {                                    // leaving edit: drop picker chrome
+    if (pickMode) setPickMode(pickMode);
+    if (xrayEl) xrayEl.style.display = 'none';
+    if (fbPanel) fbPanel.style.display = 'none';
+  }
+  renderPins();
   setEditableText(on);
   setEditableNotes(on);
   // (re)decorate all blocks and toggle interactivity
