@@ -417,6 +417,15 @@ let fragStep = 0;
 function fragEls(slide) { return slide ? Array.from(slide.querySelectorAll('.fragment')) : []; }
 
 // ---------------------------------------------------------------------------
+// SPOTLIGHT MODE — deck.toml [behavior] fragments = "spotlight"
+// (build.py writes it to <html data-fragments>). In this mode fragments never
+// step: every .fragment is visible the moment the slide appears, the step
+// timeline reports ZERO steps (URL / progress / presenter / audience sync all
+// see a one-step slide), and a CLICK on a fragment spotlights it instead of
+// turning the page (see the capture-phase click handler further down).
+const SPOTLIGHT = (document.documentElement.dataset.fragments || 'steps') === 'spotlight';
+
+// ---------------------------------------------------------------------------
 // CODE LINE-STEPS — Slidev-style ` ```ts {1|2-5|all} ` line-highlight stepping.
 // Authoring contract (our sections are HTML, not md):
 //   <pre data-line-steps="1|2-5|all"><code class="language-ts">…</code></pre>
@@ -469,7 +478,7 @@ function stepUnits(slide) {
     (a.anchor.compareDocumentPosition(b.anchor) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
   return units;
 }
-function fragTotal(slide) { return stepUnits(slide).length; }
+function fragTotal(slide) { return SPOTLIGHT ? 0 : stepUnits(slide).length; }
 // expose the combined step count for headless verification/tooling
 window.__deckStepTotal = fragTotal;
 
@@ -478,6 +487,17 @@ window.__deckStepTotal = fragTotal;
 // revealed group and dim the rest; step 0 (none of its groups revealed) => neutral
 // (all lines plain & fully visible — also the exported / not-yet-stepped state).
 function applyFrags(slide, step) {
+  if (SPOTLIGHT) {
+    // everything shown at once; fade-out variants keep their "shown first"
+    // state (adding .visible would HIDE them), code blocks stay neutral.
+    fragEls(slide).forEach((el) => {
+      el.classList.toggle('visible', !el.classList.contains('fade-out'));
+      el.classList.remove('current-fragment');
+    });
+    codeStepBlocks(slide).forEach((pre) => applyCodeStep(pre, -1));
+    setSpotlight(null);                        // slide (re)render clears any highlight
+    return;
+  }
   const units = stepUnits(slide);
   const codeActive = new Map();                 // pre -> highest revealed group index
   units.forEach((u, si) => {
@@ -727,6 +747,50 @@ document.addEventListener('click', (e) => {
 // expose for headless verification / tooling
 window.__deckJumpTo = jumpTo;
 window.__deckJumpBack = jumpBack;
+
+// ===========================================================================
+// SPOTLIGHT click interaction (only in [behavior] fragments = "spotlight")
+// ---------------------------------------------------------------------------
+// Click DISPATCH on the document splits three ways:
+//   1. click lands on interactive content (a / button / input / [data-goto] /
+//      the data-editor chrome) => untouched: page demos, links, jumps all keep
+//      their own handlers (the data-goto capture listener above already runs
+//      first and stopPropagation()s).
+//   2. click lands INSIDE a .fragment of the active slide => interaction:
+//      toggle the highlight on that fragment, and stopPropagation() so the
+//      half-click nav below never turns the page.
+//   3. click lands anywhere else => if a fragment is spotlit, the click only
+//      CLEARS the highlight (consumed); otherwise it falls through to the
+//      half-click nav, i.e. paging behaves exactly as in steps mode.
+// Keyboard / wheel / touch nav never routes through here.
+// This listener is CAPTURE-phase and registered AFTER the data-goto one, so
+// data-goto wins; being capture also means it beats any bubble listener, hence
+// the interactive-content guard in (1) protecting in-slide demos.
+let spotlitEl = null;
+function setSpotlight(el) {
+  if (spotlitEl) spotlitEl.classList.remove('spotlit');
+  slides.forEach((s) => s.classList.remove('has-spotlight'));
+  spotlitEl = el || null;
+  if (spotlitEl) {
+    spotlitEl.classList.add('spotlit');
+    const host = spotlitEl.closest('section.slide');
+    if (host) host.classList.add('has-spotlight');
+  }
+}
+if (SPOTLIGHT) document.addEventListener('click', (e) => {
+  if (document.body.dataset.edit === '1') return;
+  if (overviewOpen || helpOpen || paletteOpen || presenterOpen) return;
+  if (pauseMode || laserOn || drawOn) return;
+  if (e.target.closest('a, button, input, select, textarea, [data-goto], [data-editor-chrome], [contenteditable="true"]')) return;
+  const frag = e.target.closest('.fragment');
+  if (frag && slides[idx] && slides[idx].contains(frag)) {
+    e.preventDefault(); e.stopPropagation();          // interaction, not a page turn
+    setSpotlight(frag === spotlitEl ? null : frag);   // same element toggles off
+  } else if (spotlitEl) {
+    e.preventDefault(); e.stopPropagation();          // blank click just clears
+    setSpotlight(null);
+  }
+}, true);
 
 // --- click / tap: right half = next, left half = prev ---
 document.addEventListener('click', (e) => {
