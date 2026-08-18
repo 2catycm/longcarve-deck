@@ -1,0 +1,35 @@
+/* 登壇 Dengtan — x-export.css
+ *
+ * Export mode (`?export=1`, set by deck.js as body[data-export]).
+ *
+ * Slides are exported ONE PNG PER SLIDE, and a slide's meaning is its FINAL
+ * state — the reveal order is a live-talk device, not part of the artifact. So
+ * in export mode every fragment is fully revealed and every dimmed code line is
+ * un-dimmed, with no layout change (fragments already occupy their space while
+ * hidden, see theme.css).
+ *
+ * Deliberately NOT a `@media print` rule: print.css paginates the browser's own
+ * File→Print path, whereas this drives the headless per-slide screenshot in
+ * export_deck.mjs. Two different consumers, two different switches.
+ */
+body[data-export="1"] .fragment,
+body[data-export="1"] .fragment:not(.visible) {
+  opacity: 1 !important;
+  transform: none !important;
+  filter: none !important;
+}
+
+body[data-export="1"] .slide pre[data-line-steps] .hl-line.hl-dim {
+  opacity: 1 !important;
+  filter: none !important;
+}
+
+/* Presenter chrome has no business being in an exported page. */
+body[data-export="1"] #deck-progress,
+body[data-export="1"] #deck-counter,
+body[data-export="1"] #deck-help-hint,
+body[data-export="1"] #deck-laser,
+body[data-export="1"] #deck-knobs,
+body[data-export="1"] #deck-toolbar {
+  display: none !important;
+}

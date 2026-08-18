@@ -22,3 +22,7 @@ node_modules/
 
 # vite: 依赖打包产物，由 `npm run deps` 生成
 dist/
+
+# 导出产物：pptx / pdf / 截图，跟 index.html 一样不进仓
+*/*.pptx
+*/*.pdf

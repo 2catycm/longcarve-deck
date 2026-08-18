@@ -1859,6 +1859,17 @@ if (slides.length) { fromHash(); enhanceAll(); render(); }
 else console.warn('[deck] no slides found');
 
 // ---------------------------------------------------------------------------
+// 15b. ?export=1 — flag the page for per-slide image export
+// ---------------------------------------------------------------------------
+// Only sets a body attribute; everything visual lives in runtime/x-export.css.
+// export_deck.mjs screenshots one slide per PNG and assembles the .pptx, and an
+// exported slide must show its FINAL state (all fragments revealed) — the reveal
+// order is a live-talk device, not part of the artifact.
+if (new URLSearchParams(location.search).has('export')) {
+  document.body.dataset.export = '1';
+}
+
+// ---------------------------------------------------------------------------
 // 16. ?audit=1 — RENDERED-STATE layout gate
 // ---------------------------------------------------------------------------
 // The long-standing hole in qa_smoke.py: it reads the DOM but never asks whether
