@@ -127,6 +127,7 @@ document.body.append(progress, counter);
 function clamp(n) { return Math.max(0, Math.min(slides.length - 1, n)); }
 
 function render() {
+  closeCitePop();                  // a slide change dismisses any open evidence card
   applyTransitionSwap();           // swap .active + drive the chosen slide transition
   const total = slides.length;
   counter.innerHTML = `<b>${idx + 1}</b> / ${total}`;
@@ -747,6 +748,108 @@ document.addEventListener('click', (e) => {
 // expose for headless verification / tooling
 window.__deckJumpTo = jumpTo;
 window.__deckJumpBack = jumpBack;
+
+// ===========================================================================
+// CITE EVIDENCE — click an in-text citation, see the actual PDF page
+// ---------------------------------------------------------------------------
+// Authoring on any element (usually <span class="cite">):
+//   data-cite-src="paper.pdf#page=9[&clip=l,t,w,h]"   → build.py renders that
+//     page (clip = % of page) with pdftoppm and embeds it as a data: URI in the
+//     #deck-cite-evidence JSON map keyed "src:<spec>".
+//   data-cite-img="notes/shots/table2.png"            → embedded as "img:<spec>".
+// Runtime: tagged cites get .cite-evid (theme.css affordance: ¶ mark + dotted
+// underline); a CLICK opens a centered evidence card (source line, the page
+// image, close hints). Esc / backdrop / re-click closes. The click listener is
+// CAPTURE-phase and registered BEFORE the spotlight handler, so an evidence
+// cite never triggers spotlight or page nav; a spec with no embedded image
+// (build warned) simply behaves as an untagged cite.
+const CITE_EVIDENCE = (() => {
+  try {
+    const el = document.getElementById('deck-cite-evidence');
+    return el ? (JSON.parse(el.textContent || '{}') || {}) : {};
+  } catch (_) { return {}; }
+})();
+function citeKey(el) {
+  const src = el.getAttribute('data-cite-src');
+  if (src) return 'src:' + src;
+  const img = el.getAttribute('data-cite-img');
+  return img ? 'img:' + img : null;
+}
+let citePopEl = null, citeOpenFor = null;
+function buildCitePop() {
+  const el = document.createElement('div');
+  el.id = 'deck-cite-pop';
+  el.setAttribute('data-editor-chrome', 'skip');   // present-only aid
+  el.innerHTML = `
+    <div class="cp-card" role="dialog" aria-modal="true" aria-label="原文佐证">
+      <div class="cp-head">
+        <span class="cp-kicker">原文佐证 · Source Evidence</span>
+        <span class="cp-ref" id="cp-ref"></span>
+        <button class="cp-close" id="cp-close" title="关闭 (Esc)">✕</button>
+      </div>
+      <div class="cp-body" id="cp-body"></div>
+      <div class="cp-foot"><span id="cp-src"></span><span class="cp-hint"><kbd>Esc</kbd> / 点击空白处关闭</span></div>
+    </div>`;
+  document.body.appendChild(el);
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();                            // never leaks to nav/spotlight
+    if (e.target === el || e.target.closest('#cp-close')) closeCitePop();
+  }, true);
+  citePopEl = el;
+}
+function openCitePop(cite) {
+  const key = citeKey(cite);
+  const uri = key && CITE_EVIDENCE[key];
+  if (!uri) return false;
+  if (!citePopEl) buildCitePop();
+  const spec = cite.getAttribute('data-cite-src') || cite.getAttribute('data-cite-img') || '';
+  const m = /^([^#]+)#page=(\d+)/.exec(spec);
+  citePopEl.querySelector('#cp-ref').textContent = (cite.textContent || '').trim();
+  citePopEl.querySelector('#cp-src').textContent =
+    m ? `${m[1]} · 第 ${m[2]} 页` : spec.replace(/^.*\//, '');
+  const body = citePopEl.querySelector('#cp-body');
+  body.innerHTML = '';
+  const img = document.createElement('img');
+  img.src = uri;
+  img.alt = 'source evidence';
+  body.appendChild(img);
+  citePopEl.classList.add('open');
+  citeOpenFor = cite;
+  cite.classList.add('cite-active');
+  return true;
+}
+function closeCitePop() {
+  if (citePopEl) citePopEl.classList.remove('open');
+  if (citeOpenFor) citeOpenFor.classList.remove('cite-active');
+  citeOpenFor = null;
+}
+// boot: mark every cite that actually has embedded evidence (affordance + a11y)
+document.querySelectorAll('[data-cite-src], [data-cite-img]').forEach((el) => {
+  if (CITE_EVIDENCE[citeKey(el)]) {
+    el.classList.add('cite-evid');
+    el.setAttribute('role', 'button');
+    el.setAttribute('title', '点击查看原文佐证 · click for source evidence');
+  }
+});
+document.addEventListener('click', (e) => {
+  if (document.body.dataset.edit === '1') return;
+  if (citeOpenFor && !(e.target.closest && e.target.closest('#deck-cite-pop'))) {
+    e.preventDefault(); e.stopPropagation();        // any outside click only closes
+    closeCitePop();
+    return;
+  }
+  const cite = e.target.closest && e.target.closest('.cite-evid');
+  if (!cite) return;
+  e.preventDefault(); e.stopPropagation();          // interaction, not a page turn
+  openCitePop(cite);
+}, true);   // capture, registered BEFORE the spotlight handler => cites win
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && citeOpenFor) { e.preventDefault(); e.stopPropagation(); closeCitePop(); }
+}, true);
+// expose for headless verification / tooling
+window.__deckCiteEvidence = CITE_EVIDENCE;
+window.__deckOpenCite = openCitePop;
+window.__deckCloseCite = closeCitePop;
 
 // ===========================================================================
 // SPOTLIGHT click interaction (only in [behavior] fragments = "spotlight")

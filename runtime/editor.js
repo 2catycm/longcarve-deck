@@ -23,7 +23,7 @@
 //   {
 //     "version": 2,
 //     "deckTitle": "<stable deck id (title-slide h1)>",
-//     "theme": "" | "thu" | "minimal",      // persisted theme choice
+//     "theme": "" | "longcarve" | "thu" | "thu-dark" | "minimal",  // persisted theme choice
 //     "order":  ["<sid>", ...] | undefined,  // full slide order; undefined = natural
 //     "created": { "<sid>": "<outerHTML>" }, // HTML for NEW / DUPLICATED slides only
 //     "slides": {                            // per-slide edits, keyed by STABLE sid
@@ -408,6 +408,23 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     font:700 11px/1 ui-monospace,monospace; letter-spacing:.15em;
     color:#0c1017; background:var(--accent,#f0b429); padding:5px 8px; border-radius:8px;
   }
+  /* --- 雕龍 LongCarve logo (edit-mode identity mark) --- */
+  #deck-toolbar .tb-logo {
+    display:inline-flex; align-items:center; gap:7px; padding:2px 8px 2px 2px;
+    text-decoration:none; user-select:none; white-space:nowrap;
+  }
+  #deck-toolbar .tb-logo svg { display:block; width:26px; height:26px; flex:none; }
+  #deck-toolbar .tb-logo .tb-logo-wm {
+    display:flex; flex-direction:column; gap:2px; line-height:1;
+  }
+  #deck-toolbar .tb-logo .lc-cn {
+    font:700 13px/1 "Songti SC","STSong","Source Han Serif SC","Noto Serif CJK SC",serif;
+    letter-spacing:.14em; color:#e9cf9a;
+  }
+  #deck-toolbar .tb-logo .lc-en {
+    font:600 8px/1 ui-monospace,monospace; letter-spacing:.20em; color:#a9917a;
+  }
+  #deck-toolbar .tb-logo:hover .lc-cn { color:#f6e6c2; }
   #deck-toolbar button, #deck-toolbar select {
     font:600 13px/1 ui-sans-serif,system-ui; color:var(--ink,#e8edf5);
     background:var(--bg-3,#1a2233); border:1px solid var(--line,#263145);
@@ -1526,6 +1543,32 @@ function buildToolbar() {
   const tag = document.createElement('span');
   tag.className = 'tb-tag'; tag.textContent = 'EDIT';
 
+  // 雕龍 LongCarve mark: a cinnabar seal (印章) whose carved stroke is a
+  // stylised dragon curl. Inline SVG so it survives single-file export and
+  // needs no asset / font beyond the CJK wordmark.
+  const logo = document.createElement('span');
+  logo.className = 'tb-logo';
+  logo.title = '雕龍 LongCarve Deck — 论文演讲引擎';
+  logo.innerHTML =
+    '<svg viewBox="0 0 32 32" aria-label="雕龍 LongCarve" role="img">' +
+    '<defs><linearGradient id="lc-logo-g" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0" stop-color="#eccb7d"/><stop offset="1" stop-color="#c8482f"/>' +
+    '</linearGradient></defs>' +
+    '<rect x="2.2" y="2.2" width="27.6" height="27.6" rx="4.4" ' +
+    'fill="rgba(200,72,47,.16)" stroke="#c8482f" stroke-width="2"/>' +
+    // dragon: body curl + head hook, carved in one continuous stroke
+    '<path d="M9 22.6c4.2 1.5 8.3.6 10.7-2.2 2.2-2.6 1.6-6-1.3-6.9-2.4-.8-4.4.8-4.2 2.7' +
+    '.2 1.6 1.9 2.3 3.1 1.6" fill="none" stroke="url(#lc-logo-g)" stroke-width="2.1" ' +
+    'stroke-linecap="round" stroke-linejoin="round"/>' +
+    // horn / whisker strokes
+    '<path d="M20.4 9.4l3.1-2.6M23.4 12.1l3.4-1.1" fill="none" stroke="#d9a441" ' +
+    'stroke-width="1.7" stroke-linecap="round"/>' +
+    '<circle cx="17.2" cy="16.1" r="1.05" fill="#eccb7d"/>' +
+    '</svg>' +
+    '<span class="tb-logo-wm"><span class="lc-cn">雕龍</span>' +
+    '<span class="lc-en">LONGCARVE</span></span>';
+  logo.addEventListener('click', (e) => e.stopPropagation());
+
   const diskDot = document.createElement('span');
   diskDot.style.cssText = 'font:600 11px/1 ui-monospace,monospace; white-space:nowrap;';
   diskDot.title = '编辑持久化状态：serve.py 运行时每次修改自动写入 edits.json';
@@ -1533,7 +1576,7 @@ function buildToolbar() {
 
   const themeSel = document.createElement('select');
   themeSel.title = 'Theme (t to cycle)';
-  [['', 'Dark-Tech'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
+  [['', 'Dark-Tech'], ['longcarve', '雕龍 LongCarve'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
     const o = document.createElement('option'); o.value = v; o.textContent = l; themeSel.appendChild(o);
   });
   themeSel.value = store.theme || '';
@@ -1553,6 +1596,7 @@ function buildToolbar() {
   const sep = () => { const s = document.createElement('span'); s.className = 'tb-sep'; return s; };
 
   toolbar.append(
+    logo,
     tag,
     diskDot,
     mk('＋Markdown', 'Add a Markdown block', () => addBlock('markdown')),
@@ -1604,9 +1648,9 @@ function buildToolbar() {
 }
 
 // ===========================================================================
-// 10. Theme (persisted) — cycle '' -> 'thu' -> 'thu-dark' -> 'minimal'
+// 10. Theme (persisted) — cycle '' -> 'longcarve' -> 'thu' -> 'thu-dark' -> 'minimal'
 // ===========================================================================
-const THEMES = ['', 'thu', 'thu-dark', 'minimal'];
+const THEMES = ['', 'longcarve', 'thu', 'thu-dark', 'minimal'];
 function applyTheme(t) {
   document.documentElement.dataset.theme = t || '';
   store.theme = t || '';

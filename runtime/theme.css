@@ -534,3 +534,83 @@ html.editing .fragment { opacity: 1 !important; transform: none !important; }
 @media (prefers-reduced-motion: reduce) {
   .fragment { transition: opacity .12s linear; }
 }
+
+/* ---- cite evidence:可点击引文 + 原文佐证卡片 -------------------------- */
+/* 有内嵌证据的引文:虚线下划线 + ¶ 角标,hover 变实、微亮。全部 class-only,
+   不改变行高布局(autofit 量过的高度不动)。 */
+.cite-evid {
+  cursor: pointer;
+  border-bottom: 1px dotted var(--accent, #f0b429);
+  transition: opacity .15s, border-color .15s;
+}
+.cite-evid::after {
+  content: '¶';
+  font-size: .85em;
+  margin-left: .18em;
+  opacity: .65;
+}
+.cite-evid:hover, .cite-evid.cite-active {
+  opacity: 1;
+  border-bottom-style: solid;
+  text-shadow: 0 0 12px rgba(240, 180, 41, .45);
+}
+
+#deck-cite-pop {
+  position: fixed; inset: 0; z-index: 9998; display: none;
+  align-items: center; justify-content: center;
+  background: rgba(4, 7, 12, .66); backdrop-filter: blur(5px);
+  font-family: var(--font-body, system-ui);
+}
+#deck-cite-pop.open { display: flex; }
+html.editing #deck-cite-pop { display: none !important; }
+#deck-cite-pop .cp-card {
+  width: min(1080px, 88vw); max-height: 86vh;
+  display: flex; flex-direction: column;
+  background: var(--bg-2, #121826); color: var(--ink, #e8edf5);
+  border: 1px solid var(--line, #263145); border-top: 3px solid var(--accent, #f0b429);
+  border-radius: 14px; box-shadow: 0 30px 90px rgba(0, 0, 0, .6);
+  overflow: hidden;
+  animation: cp-pop .22s cubic-bezier(.2, .9, .3, 1.2);
+}
+@keyframes cp-pop {
+  from { transform: translateY(14px) scale(.97); opacity: 0; }
+  to   { transform: none; opacity: 1; }
+}
+#deck-cite-pop .cp-head {
+  display: flex; align-items: baseline; gap: 14px;
+  padding: 13px 18px 11px; border-bottom: 1px solid var(--line, #263145);
+  flex: 0 0 auto;
+}
+#deck-cite-pop .cp-kicker {
+  font-family: var(--font-mono, monospace); font-size: 11px;
+  letter-spacing: .16em; text-transform: uppercase;
+  color: var(--accent, #f0b429); white-space: nowrap;
+}
+#deck-cite-pop .cp-ref {
+  font-family: var(--font-mono, monospace); font-size: 14px;
+  color: var(--ink, #e8edf5); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; flex: 1 1 auto;
+}
+#deck-cite-pop .cp-close {
+  font: inherit; font-size: 15px; line-height: 1; cursor: pointer;
+  color: var(--ink-dim, #9aa7bd); background: transparent; border: 0; padding: 2px 4px;
+}
+#deck-cite-pop .cp-close:hover { color: var(--accent, #f0b429); }
+#deck-cite-pop .cp-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  background: #fff;                         /* PDF 页是白底,别让暗色卡透出来 */
+  display: flex; align-items: flex-start; justify-content: center;
+}
+#deck-cite-pop .cp-body img { display: block; width: 100%; height: auto; }
+#deck-cite-pop .cp-foot {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+  padding: 9px 18px; border-top: 1px solid var(--line, #263145); flex: 0 0 auto;
+  font-family: var(--font-mono, monospace); font-size: 12px;
+  color: var(--ink-dim, #9aa7bd);
+}
+#deck-cite-pop .cp-hint { color: var(--ink-faint, #64748b); }
+#deck-cite-pop .cp-hint kbd {
+  font-family: var(--font-mono, monospace); font-size: 11px;
+  color: var(--ink, #e8edf5); background: var(--bg-3, #1a2233);
+  border: 1px solid var(--line, #263145); border-radius: 5px; padding: 2px 5px;
+}

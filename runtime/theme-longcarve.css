@@ -1,0 +1,206 @@
+/* ============================================================
+   登壇 Dengtan — 雕龍 LongCarve Theme · "墨石朱丹"
+   The house theme of the LongCarve paper-engineering system:
+   a DARK ink-stone surface (碑石/拓片), 朱红 cinnabar as the
+   primary accent, 鎏金 gold as the secondary, plus carved
+   (engraved) rules — text sits in the stone, not on top of it.
+   Toggle: document.documentElement.dataset.theme = 'longcarve'
+   All rules scoped under [data-theme="longcarve"].
+   ============================================================ */
+
+/* ---------- palette ---------- */
+:root[data-theme="longcarve"] {
+  --bg:        #100e0d;   /* ink-stone base */
+  --bg-2:      #171413;   /* panel base (used with alpha) */
+  --bg-3:      #1f1a18;   /* raised block */
+  --ink:       #ece4d8;   /* rice-paper white */
+  --ink-dim:   #b7a893;   /* muted */
+  --ink-faint: #8a7c6a;   /* captions */
+  --line:      #362c27;   /* carved hairline */
+  --accent:    #c8482f;   /* 朱红 cinnabar — primary */
+  --accent-2:  #d9a441;   /* 鎏金 gold — secondary */
+  --accent-3:  #6fa88b;   /* 青瓷 celadon — positive */
+  --danger:    #e0533f;
+  /* signature gradient reused everywhere */
+  --lc-grad:   linear-gradient(100deg, #8c2b1c 0%, #c8482f 38%, #d9a441 82%, #eccb7d 100%);
+  --lc-glow:   rgba(200,72,47,.30);
+  --lc-gold:   rgba(217,164,65,.26);
+}
+
+/* ---------- base surface: stone rubbing + carved grid ---------- */
+[data-theme="longcarve"] html,
+[data-theme="longcarve"] body { background: var(--bg); color: var(--ink); }
+
+[data-theme="longcarve"] .slide {
+  background:
+    radial-gradient(1100px 640px at 84% -12%, rgba(200,72,47,.14), transparent 58%),
+    radial-gradient(900px 560px at 2% 6%,    rgba(217,164,65,.09), transparent 56%),
+    radial-gradient(1000px 720px at 58% 122%, rgba(140,43,28,.12), transparent 62%),
+    /* carved 界格 — the ruled grid of a stele */
+    repeating-linear-gradient(0deg, rgba(236,228,216,.030) 0 1px, transparent 1px 46px),
+    repeating-linear-gradient(90deg, rgba(236,228,216,.022) 0 1px, transparent 1px 46px),
+    var(--bg);
+}
+/* cinnabar-to-gold hairline across the very top of every slide */
+[data-theme="longcarve"] .slide::before {
+  content: "";
+  position: absolute; top: 0; left: 0; right: 0; height: 4px;
+  background: var(--lc-grad);
+  opacity: .92;
+}
+
+/* ---------- headings: gold-clipped + cinnabar chisel underline ---------- */
+[data-theme="longcarve"] .slide h2 {
+  color: transparent;
+  background: linear-gradient(92deg, #f2e6cf, #e9cf9a 46%, #d9a441 92%);
+  -webkit-background-clip: text; background-clip: text;
+  border-bottom: 1px solid var(--line);
+  text-shadow: none;
+}
+[data-theme="longcarve"] .slide h2::after {
+  height: 4px; width: 116px;
+  background: var(--lc-grad);
+  background-size: 200% 100%;
+  border-radius: 1px;                /* chisel, not pill */
+  box-shadow: 0 0 14px 1px var(--lc-glow);
+  animation: lc-shimmer 6s ease-in-out infinite;
+}
+@keyframes lc-shimmer { 0%,100%{ background-position:0% 0 } 50%{ background-position:100% 0 } }
+[data-theme="longcarve"] .slide h3 { color: var(--accent-2); }
+
+/* ---------- text & inline ---------- */
+[data-theme="longcarve"] .slide strong { color: var(--accent-2); }
+[data-theme="longcarve"] .slide em     { color: var(--accent); font-style: italic; }
+[data-theme="longcarve"] .slide li::marker { color: var(--accent); }
+[data-theme="longcarve"] .slide code,
+[data-theme="longcarve"] .m {
+  background: rgba(217,164,65,.07);
+  border: 1px solid var(--line);
+  color: #e9cf9a;
+}
+
+/* ---------- citation ---------- */
+[data-theme="longcarve"] .cite { color: var(--ink-faint); opacity: .95; }
+
+/* ---------- carved panels: inset shadow = engraved, not raised ---------- */
+[data-theme="longcarve"] .q,
+[data-theme="longcarve"] .eq,
+[data-theme="longcarve"] .kpi {
+  background: rgba(31,26,24,.66);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border: 1px solid rgba(217,164,65,.16);
+  box-shadow: inset 0 2px 6px rgba(0,0,0,.55), 0 1px 0 rgba(236,228,216,.05);
+}
+
+/* ---------- research-question callout ---------- */
+[data-theme="longcarve"] .q {
+  border-left: 4px solid transparent;
+  border-image: var(--lc-grad) 1;
+  color: var(--ink);
+}
+[data-theme="longcarve"] .q::before { color: var(--accent); }
+
+/* ---------- equation block ---------- */
+[data-theme="longcarve"] .eq { color: var(--ink); }
+
+/* ---------- KPI: gilded number ---------- */
+[data-theme="longcarve"] .kpi-num {
+  background: var(--lc-grad);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  filter: drop-shadow(0 3px 10px var(--lc-glow));
+}
+
+/* ---------- badge: 印章 seal look ---------- */
+[data-theme="longcarve"] .badge {
+  background: linear-gradient(120deg, rgba(200,72,47,.20), rgba(217,164,65,.10));
+  color: #f0d9a8;
+  border: 1px solid rgba(200,72,47,.50);
+  border-radius: 3px;
+  letter-spacing: .06em;
+}
+
+/* ---------- takeaway: cinnabar wash + chisel bar ---------- */
+[data-theme="longcarve"] .takeaway {
+  background: linear-gradient(90deg, rgba(200,72,47,.20), rgba(217,164,65,.06) 70%, transparent);
+  border-left: 5px solid transparent;
+  border-image: var(--lc-grad) 1;
+  color: #f2ddb4;
+  box-shadow: inset 0 1px 4px rgba(0,0,0,.4);
+}
+
+/* ---------- note ---------- */
+[data-theme="longcarve"] .note { color: var(--ink-dim); }
+
+/* ---------- figures: mounted on paper (裱框) ---------- */
+[data-theme="longcarve"] figure img,
+[data-theme="longcarve"] .slide img {
+  border: 1px solid rgba(217,164,65,.22);
+  background: #f6f1e6;
+  box-shadow: 0 18px 44px -20px #000, 0 0 0 5px rgba(31,26,24,.85);
+}
+[data-theme="longcarve"] figcaption { color: var(--ink-faint); }
+
+/* ---------- tables ---------- */
+[data-theme="longcarve"] table {
+  background: rgba(23,20,19,.72);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 2px 8px rgba(0,0,0,.5);
+}
+[data-theme="longcarve"] th,
+[data-theme="longcarve"] td { border-bottom: 1px solid var(--line); }
+[data-theme="longcarve"] thead th {
+  background: var(--lc-grad);
+  color: #17110e;
+  letter-spacing: .04em;
+}
+[data-theme="longcarve"] tbody tr:nth-child(even) { background: rgba(236,228,216,.030); }
+[data-theme="longcarve"] tbody tr:hover           { background: rgba(200,72,47,.14); }
+[data-theme="longcarve"] td strong                { color: var(--accent-3); }
+
+/* ---------- title slide: gilded headline + seal glow ---------- */
+[data-theme="longcarve"] .slide.title { text-align: center; }
+[data-theme="longcarve"] .slide.title h1 {
+  color: transparent;
+  background: var(--lc-grad);
+  -webkit-background-clip: text; background-clip: text;
+  filter: drop-shadow(0 6px 24px var(--lc-glow));
+}
+[data-theme="longcarve"] .slide.title h1 .accent {
+  background: linear-gradient(90deg, #eccb7d, #d9a441);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+[data-theme="longcarve"] .slide.title .subtitle { color: var(--ink-dim); }
+[data-theme="longcarve"] .slide.title .kicker   {
+  color: var(--accent-2);
+  letter-spacing: .24em;
+}
+/* rubbing halo behind the title */
+[data-theme="longcarve"] .slide.title::after {
+  content: "";
+  position: absolute; z-index: -1;
+  width: 60vw; height: 60vw; max-width: 780px; max-height: 780px;
+  left: 50%; top: 44%; transform: translate(-50%,-50%);
+  background: radial-gradient(circle, rgba(200,72,47,.22), rgba(217,164,65,.07) 46%, transparent 68%);
+  filter: blur(6px);
+  pointer-events: none;
+}
+
+/* ---------- chrome: progress bar + counter ---------- */
+[data-theme="longcarve"] #deck-progress {
+  background: var(--lc-grad);
+  box-shadow: 0 0 12px 1px var(--lc-glow);
+}
+[data-theme="longcarve"] #deck-counter {
+  color: var(--ink-dim);
+  background: rgba(23,20,19,.78);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 4px rgba(0,0,0,.5);
+}
+[data-theme="longcarve"] #deck-counter b { color: var(--accent-2); }
+
+/* respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="longcarve"] .slide h2::after { animation: none; }
+}

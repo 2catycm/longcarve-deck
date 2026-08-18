@@ -62,7 +62,7 @@ title = "标题页 h1（可带 <span class=\"accent\">…</span>）"
 kicker = "组会 · 论文讲解"
 subtitle = "副标题"
 notes = "标题页的讲者备注"
-theme = ""                    # "" | thu | thu-dark | minimal
+theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 ```
 
 > **`deck.id` 一经使用不要改。** 它是 `localStorage` / `BroadcastChannel` /
@@ -146,6 +146,7 @@ theme = ""                    # "" | thu | thu-dark | minimal
 
 | 按钮 | 作用 |
 |------|------|
+| 雕龍 logo | 工具栏最左侧的品牌标识（朱红印章 + 鎏金龍纹 inline SVG + `雕龍 / LONGCARVE` 字标），仅编辑模式可见（`data-editor-chrome=1`，导出与打印时剥离） |
 | `＋Markdown` | 新增一个 Markdown 自由块（内置迷你 md 解析：标题 / 列表 / `**粗**` / `*斜*` / `` `代码` `` / ``` 围栏 / `[链接]()` / `---`），弹出源码编辑面板实时渲染 |
 | `＋Image` | 新增图片块（弹窗填 URL / data-URL；也可直接**粘贴图片** → FileReader 转 data-URL 块） |
 | `＋HTML` | 新增原始 HTML 块（`innerHTML` 注入，用于 AI 自定义动画 / demo） |
@@ -158,7 +159,7 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | `◀` / `▶` | 上一页 / 下一页（编辑内导航） |
 | `▤` | 显示 / 隐藏左侧缩略图栏 |
 | 布局下拉 | 设置**当前页**的命名语义布局（见 §5.7） |
-| 主题下拉 | 切换主题（Dark-Tech / 清华紫 THU / 清华紫·夜 / Minimal，与 `T` 同步） |
+| 主题下拉 | 切换主题（Dark-Tech / 雕龍 LongCarve / 清华紫 THU / 清华紫·夜 / Minimal，与 `T` 同步） |
 | `导出 HTML` | 导出独立的**仅演示** `.html`（烘焙编辑、剥离编辑 chrome，见 §7） |
 | `导出 JSON` | 导出编辑补丁 JSON（`store`，见 §8） |
 | `导入 JSON` | 导入补丁 JSON（覆盖 `store` 后重载并回到编辑模式） |
@@ -174,7 +175,7 @@ theme = ""                    # "" | thu | thu-dark | minimal
 - **全部提升（不要用）**：`⇧ 全部提升` 已降级为 `?promoteall=1` 才出现的实验功能。它会「把结构搞爆」，是四个原因叠加：
   1. 提升是把克隆节点**重新挂到页级 `.edit-overlay`** 下，凡是依赖祖先链的 CSS（`.cols > .col ul`、`figure img` 的宽度上限……）立刻失配——爆的是**样式作用域**，不是位置；
   2. 模型只冻结 `w`、从不记 `h`，而块是绝对定位且无碰撞处理，重排后会压到下一块；
-  3. 位置是一次性 px 快照，**换主题**（4 套主题字体度量不同）、改文字、字体迟到加载都不会重算；
+  3. 位置是一次性 px 快照，**换主题**（5 套主题字体度量不同）、改文字、字体迟到加载都不会重算；
   4. `promoteAllOnSlide` 只提升最外层元素，于是双栏页整块 `.cols` 变成一个不透明盒子，autofit 的测量基准同时也变了。
   想要自由排版请优先用**命名布局** `layout-*`（§4.7），或用悬浮的 `⤴` 逐个提升并当场检查效果。
 
@@ -329,18 +330,21 @@ flowchart LR
 
 ## 5. 主题
 
-内置 4 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
+内置 5 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
 
 | `data-theme` | 名称 | 文件 |
 |--------------|------|------|
 | `""`（空） | Dark-Tech（默认） | `runtime/theme.css`（基础主题，始终存在） |
+| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色） | `runtime/theme-longcarve.css` |
 | `thu` | 清华紫 THU（浅色） | `runtime/theme-thu.css` |
 | `thu-dark` | 清华紫·夜 | `runtime/theme-thu-dark.css` |
 | `minimal` | Minimal（浅色） | `runtime/theme-minimal.css` |
 
-循环顺序：`'' → thu → thu-dark → minimal`（`deck.js`/`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
+循环顺序：`'' → longcarve → thu → thu-dark → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
 
-**加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `deck.js` / `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项。
+`longcarve` 是本引擎的自家主题：碑石墨底 + 朱红（`#c8482f`）主色 + 鎏金（`#d9a441`）副色，界格纹理、阴刻（inset）面板、印章式 `.badge`、裱框式配图。编辑界面工具栏最左侧的**雕龍印章 logo**（inline SVG，见 §3.1）与它同源。
+
+**加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项；深浅色还要在 `build.py` 的 hljs 亮色 scope 与 `deck.js` 的 mermaid 明暗映射里登记（浅色主题才需要）。
 
 ---
 
@@ -386,7 +390,7 @@ deck/                         # ← 引擎（本仓）
 │   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
 │   ├── editor.js             # 编辑模式运行时（WYSIWYG）
 │   ├── theme.css             # 基础主题（Dark-Tech）
-│   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
+│   ├── theme-longcarve.css / theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
 │   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
 │   └── print.css             # 打印/PDF
@@ -417,7 +421,7 @@ deck/                         # ← 引擎（本仓）
   "version": 2,
   "deckId": "<deck.toml 的 deck.id —— 稳定命名空间>",
   "deckTitle": "<标题页 h1 文本，仅供显示/老版本兼容>",
-  "theme": "" | "thu" | "thu-dark" | "minimal",
+  "theme": "" | "longcarve" | "thu" | "thu-dark" | "minimal",
   "order": ["<sid>", …] | undefined,        // 完整页序；undefined = 自然顺序
   "created": { "<sid>": "<outerHTML>" },     // 仅新建/复制的页保存 HTML
   "slides": {
