@@ -123,11 +123,17 @@ html, body {
 .cols {
   display: flex;
   gap: 3vw;
-  align-items: flex-start;   /* top-align: unequal columns must not center-overflow */
+  align-items: stretch;      /* columns fill the row so per-column centering works */
   flex: 1 1 auto;
   min-height: 0;
 }
-.col { flex: 1 1 0; min-width: 0; }
+/* Each column centers its own content vertically. Rationale (P0-2): .cols grows
+   to fill the slide (flex:1 1 auto) while .takeaway pins to the bottom via
+   margin-top:auto, so short columns used to leave a large void INSIDE the row —
+   invisible to overflow/overlap audits. Centering per column keeps the takeaway
+   bottom-bar motif and touches no page content. Overly tall columns still get
+   shrunk by deck.js autofit (it measures the descendant union box). */
+.col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
 .cols .col > *:first-child { margin-top: 0; }
 
 /* two = simple side-by-side small blocks */
