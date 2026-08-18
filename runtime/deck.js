@@ -740,6 +740,7 @@ function updateBackBtn() { backBtn.style.display = jumpStack.length ? 'block' : 
 // delegated: works for authored sections, baked edits, and editor-created blocks
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;   // editor owns clicks
+  if (laserOn || drawOn) return;                    // pointing modes never jump
   const el = e.target.closest && e.target.closest('[data-goto]');
   if (!el) return;
   e.preventDefault(); e.stopPropagation();          // never fall through to half-click nav
@@ -833,6 +834,9 @@ document.querySelectorAll('[data-cite-src], [data-cite-img]').forEach((el) => {
 });
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;
+  // laser = POINTING, not interacting: clicks must not open evidence (mirrors
+  // the spotlight + half-click-nav guards, so the laser is globally inert).
+  if (laserOn || drawOn || pauseMode) return;
   if (citeOpenFor && !(e.target.closest && e.target.closest('#deck-cite-pop'))) {
     e.preventDefault(); e.stopPropagation();        // any outside click only closes
     closeCitePop();
@@ -1048,7 +1052,7 @@ helpEl.innerHTML = `
         <dt>片段 fragment</dt><dd><code>class="fragment"</code> 逐步显示；全部显示后翻页</dd>
         <dt>${kb('Home', 'End')}</dt><dd>首页 / 末页</dd>
         <dt>${kb('F')}</dt><dd>全屏 fullscreen</dd>
-        <dt>${kb('L')}</dt><dd>激光笔 laser</dd>
+        <dt>${kb('L')}</dt><dd>激光笔 laser（开启时点击只指示，<b>不触发任何交互</b>）</dd>
         <dt>${kb('D')}</dt><dd>画笔标注 draw / annotate（<kbd>Ctrl/⌘+Z</kbd> 撤销）</dd>
         <dt>${kb('P')}</dt><dd>演讲者模式 presenter</dd>
         <dt>${kb('O', 'Esc')}</dt><dd>总览网格 overview grid</dd>
@@ -1057,7 +1061,7 @@ helpEl.innerHTML = `
         <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
         <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
         <dt>滚轮 wheel</dt><dd>翻页 page</dd>
-        <dt>点击 click</dt><dd>右半下一页 / 左半上一页</dd>
+        <dt>点击 click</dt><dd>四种语义——<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>按钮/链接</b>=演示与跳转 · <b>空白</b>=右半下一页/左半上一页</dd>
         <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
         <dt>${kb('⌫')}</dt><dd>返回跳转前的页 return from data-goto jump</dd>
       </dl>

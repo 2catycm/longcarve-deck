@@ -204,15 +204,17 @@ def vendor_js() -> tuple:
 # evidence card on click. Renders are cached in <deck>/assets/cite-cache/ keyed
 # by the spec, so unchanged citations never touch the PDF again.
 CITE_DPI = 130          # text papers read fine at 130; keeps the payload sane
+CITE_JPEG_Q = 72        # JPEG for PDF page renders: ~3-4x smaller than PNG, and
+                        # scholarly pages (text on white) survive q72 untouched
 _CITE_SPEC = re.compile(r'data-cite-(src|img)="([^"]+)"')
 
 
 def _cite_cache_key(kind: str, spec: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", f"{kind}__{spec}")[:150] + ".png"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", f"{kind}__{spec}")[:150] + ".jpg"
 
 
 def _render_pdf_page(pdf: Path, page: int, clip, out_png: Path) -> bool:
-    """pdftoppm one page to PNG; clip = (l,t,w,h) in % of the page or None."""
+    """pdftoppm one page to JPEG; clip = (l,t,w,h) in % of the page or None."""
     if not shutil.which("pdftoppm"):
         print("WARNING: pdftoppm not found — data-cite-src evidence skipped")
         return False
@@ -221,14 +223,15 @@ def _render_pdf_page(pdf: Path, page: int, clip, out_png: Path) -> bool:
         # Always render the full page, then crop in PIL when a clip is given —
         # pdftoppm -x/-y need pixel coords which would require a pdfinfo round
         # trip; PIL-crop is simpler and degrades to the full page when absent.
-        cmd = ["pdftoppm", "-png", "-r", str(CITE_DPI),
-               "-f", str(page), "-l", str(page), str(pdf), str(prefix)]
+        cmd = ["pdftoppm", "-jpeg", "-jpegopt", f"quality={CITE_JPEG_Q}",
+               "-r", str(CITE_DPI), "-f", str(page), "-l", str(page),
+               str(pdf), str(prefix)]
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=120)
         except Exception as e:
             print(f"WARNING: pdftoppm failed on {pdf.name} p{page}: {e}")
             return False
-        outs = sorted(Path(td).glob("pg*.png"))
+        outs = sorted(Path(td).glob("pg*.jpg"))
         if not outs:
             print(f"WARNING: pdftoppm produced no output for {pdf.name} p{page}")
             return False
@@ -240,7 +243,7 @@ def _render_pdf_page(pdf: Path, page: int, clip, out_png: Path) -> bool:
                 l, t, w, h = clip
                 px = (round(im.width * l / 100), round(im.height * t / 100),
                       round(im.width * (l + w) / 100), round(im.height * (t + h) / 100))
-                im.crop(px).save(img_path)
+                im.crop(px).save(img_path, quality=CITE_JPEG_Q)
             except ImportError:
                 print(f"note: PIL absent — {pdf.name} p{page} embedded uncropped")
             except Exception as e:
@@ -282,7 +285,8 @@ def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
             if not f.exists():
                 print(f"WARNING: data-cite-img {spec} not found — skipped")
                 continue
-            out[key] = ("data:image/png;base64,"
+            mime = "image/jpeg" if f.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            out[key] = (f"data:{mime};base64,"
                         + base64.b64encode(f.read_bytes()).decode("ascii"))
             print(f"cite evidence (img): {spec}")
             continue
@@ -296,14 +300,14 @@ def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
         if pdf is None:
             print(f"WARNING: {name} not in {[str(d) for d in pdf_dirs]} — skipped")
             continue
-        png = cache / _cite_cache_key(kind, spec)
-        if not png.exists() and not _render_pdf_page(pdf, page, clip, png):
+        img = cache / _cite_cache_key(kind, spec)
+        if not img.exists() and not _render_pdf_page(pdf, page, clip, img):
             continue
-        out[key] = ("data:image/png;base64,"
-                    + base64.b64encode(png.read_bytes()).decode("ascii"))
+        out[key] = ("data:image/jpeg;base64,"
+                    + base64.b64encode(img.read_bytes()).decode("ascii"))
         print(f"cite evidence (pdf): {name} p{page}"
               + (f" clip={clip}" if clip else "")
-              + f"  [{png.stat().st_size // 1024}KB]")
+              + f"  [{img.stat().st_size // 1024}KB]")
     if not out:
         return ""
     print(f"cite evidence: {len(out)}/{len(specs)} spec(s) embedded")
