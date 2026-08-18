@@ -496,7 +496,7 @@ function applyFrags(slide, step) {
       el.classList.remove('current-fragment');
     });
     codeStepBlocks(slide).forEach((pre) => applyCodeStep(pre, -1));
-    setSpotlight(null);                        // slide (re)render clears any highlight
+    setSpotlight(null, true);                  // slide (re)render clears any highlight
     return;
   }
   const units = stepUnits(slide);
@@ -817,12 +817,24 @@ function openCitePop(cite) {
   citePopEl.classList.add('open');
   citeOpenFor = cite;
   cite.classList.add('cite-active');
+  // the evidence card is something the ROOM should see, not just the presenter
+  post({ type: 'cite', spec: citeSpecOf(cite) });
   return true;
 }
+function citeSpecOf(cite) {
+  return (cite && (cite.getAttribute('data-cite-src') || cite.getAttribute('data-cite-img'))) || '';
+}
+function citeBySpec(spec) {
+  if (!spec) return null;
+  const sel = `[data-cite-src="${CSS.escape(spec)}"], [data-cite-img="${CSS.escape(spec)}"]`;
+  return (slides[idx] && slides[idx].querySelector(sel)) || document.querySelector(sel);
+}
 function closeCitePop() {
+  const wasOpen = !!citeOpenFor || !!(citePopEl && citePopEl.classList.contains('open'));
   if (citePopEl) citePopEl.classList.remove('open');
   if (citeOpenFor) citeOpenFor.classList.remove('cite-active');
   citeOpenFor = null;
+  if (wasOpen) post({ type: 'cite', spec: '' });   // don't spam a close on every nav
 }
 // boot: mark every cite that actually has embedded evidence (affordance + a11y)
 document.querySelectorAll('[data-cite-src], [data-cite-img]').forEach((el) => {
@@ -874,7 +886,11 @@ window.__deckCloseCite = closeCitePop;
 // data-goto wins; being capture also means it beats any bubble listener, hence
 // the interactive-content guard in (1) protecting in-slide demos.
 let spotlitEl = null;
-function setSpotlight(el) {
+// Spotlighting is a VIEW state, not a private gesture: the room must see the same
+// element lit. It syncs by element PATH (same markup in both windows), keyed to
+// the slide it lives on, so a late-joining audience window that navigates to the
+// slide still gets it from the next nav/spotlight message.
+function setSpotlight(el, quiet) {
   if (spotlitEl) spotlitEl.classList.remove('spotlit');
   slides.forEach((s) => s.classList.remove('has-spotlight'));
   spotlitEl = el || null;
@@ -882,6 +898,10 @@ function setSpotlight(el) {
     spotlitEl.classList.add('spotlit');
     const host = spotlitEl.closest('section.slide');
     if (host) host.classList.add('has-spotlight');
+  }
+  if (!quiet) {
+    const s = slides[idx];
+    post({ type: 'spotlight', p: (spotlitEl && s) ? elPath(s, spotlitEl) : null });
   }
 }
 if (SPOTLIGHT) document.addEventListener('click', (e) => {
@@ -941,6 +961,64 @@ window.addEventListener('wheel', (e) => {
   setTimeout(() => { wheelCooldown = false; }, 420);
 }, { passive: false });
 
+// ===========================================================================
+// CONTENT ANCHORS — hitting the same WORD in two differently shaped windows
+// ---------------------------------------------------------------------------
+// A fraction of the slide box is NOT enough to carry a gesture across windows:
+// each window lays the slide out at its own viewport size (fluid layout + the
+// autofit zoom), so the same fraction can land a line lower, and the presenter
+// console's frame has the presenter window's aspect ratio, not the projector's.
+// Every pointer message therefore also carries a SEMANTIC anchor: the child-index
+// path of the element under the cursor plus the fraction INSIDE that element's
+// box. The receiver resolves the same path in its own DOM (identical markup — it
+// is the same built file) and re-derives pixels from ITS layout, so the dot sits
+// on the same word at any window size. The slide-box fraction stays in the
+// payload as the fallback for blank areas and path misses.
+function elPath(slide, el) {
+  const p = [];
+  let n = el;
+  while (n && n !== slide) {
+    const parent = n.parentElement;
+    if (!parent) return null;
+    p.push(Array.prototype.indexOf.call(parent.children, n));
+    n = parent;
+  }
+  return (n === slide) ? p.reverse() : null;
+}
+function pathEl(slide, path) {
+  let n = slide;
+  for (let i = 0; i < path.length; i++) {
+    if (!n || !n.children || !n.children[path[i]]) return null;
+    n = n.children[path[i]];
+  }
+  return n;
+}
+function anchorAt(clientX, clientY) {
+  const s = slides[idx];
+  if (!s) return null;
+  let el = document.elementFromPoint(clientX, clientY);
+  if (el && el.nodeType !== 1) el = el.parentElement;
+  if (!el || !s.contains(el) || el === s) return null;
+  const path = elPath(s, el);
+  if (!path || !path.length) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return null;
+  return {
+    p: path,
+    fx: +((clientX - r.left) / r.width).toFixed(4),
+    fy: +((clientY - r.top) / r.height).toFixed(4),
+  };
+}
+function anchorPoint(a) {                 // -> {x, y} in THIS window, or null
+  const s = slides[idx];
+  if (!s || !a || !Array.isArray(a.p)) return null;
+  const el = pathEl(s, a.p);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return null;
+  return { x: r.left + a.fx * r.width, y: r.top + a.fy * r.height };
+}
+
 // --- laser pointer ('l' toggles) : a glowing red dot follows the cursor ---
 let laserOn = false;
 const laser = document.createElement('div');
@@ -961,7 +1039,14 @@ function moveLaser(e) {
     lastLaserSend = now;
     const r = slideViewRect();
     const cl = (v) => Math.max(0, Math.min(1, v));
-    post({ type: 'lasermove', x: cl((e.clientX - r.left) / r.width), y: cl((e.clientY - r.top) / r.height) });
+    post({
+      type: 'lasermove',
+      // fallback: fraction of the slide's on-screen box
+      x: cl((e.clientX - r.left) / r.width),
+      y: cl((e.clientY - r.top) / r.height),
+      // preferred: the element under the cursor + fraction inside it
+      a: anchorAt(e.clientX, e.clientY),
+    });
   }
 }
 function toggleLaser() {
@@ -976,7 +1061,15 @@ function toggleLaser() {
 // from normalized coords. Independent of local laserOn so an audience window that
 // never pressed 'l' still shows the presenter's pointer.
 function showRemoteLaser(on) { laser.style.display = on ? 'block' : 'none'; }
-function moveRemoteLaser(x, y) {
+function moveRemoteLaser(x, y, a) {
+  // Anchor first (same element, same word), slide-box fraction as the fallback.
+  const pt = anchorPoint(a);
+  if (pt) {
+    laser.style.display = 'block';
+    laser.style.left = pt.x + 'px';
+    laser.style.top = pt.y + 'px';
+    return;
+  }
   if (typeof x !== 'number' || typeof y !== 'number') return;
   const r = slideViewRect();          // map into THIS window's slide rect
   laser.style.display = 'block';
@@ -1325,7 +1418,11 @@ const AUDIENCE = /(?:^|[?&])audience(?:=|&|$)/.test(location.search) ||
 //     type='nav'      { idx }              — active slide index (legacy: missing type ⇒ nav)
 //     type='theme'    { theme }            — document.documentElement.dataset.theme value
 //     type='laser'    { on }               — laser pointer on/off
-//     type='lasermove'{ x, y }             — pointer position, NORMALIZED 0..1 of viewport
+//     type='lasermove'{ x, y, a }          — pointer position: `a` = {p:childIndexPath,
+//                                            fx, fy} content anchor (preferred),
+//                                            x/y = fraction of the slide box (fallback)
+//     type='spotlight'{ p }                — click-to-highlight target (path | null)
+//     type='cite'     { spec }             — evidence card: source spec to open, '' = close
 // BroadcastChannel never echoes to the sender and 'storage' only fires in OTHER
 // windows, so cross-window loops can't form; the src check + applyingRemote flag
 // are belt-and-braces so applying a remote update never rebroadcasts.
@@ -1375,7 +1472,20 @@ function applyRemote(payload) {
   } else if (type === 'laser') {
     showRemoteLaser(!!d.on);
   } else if (type === 'lasermove') {
-    moveRemoteLaser(d.x, d.y);
+    moveRemoteLaser(d.x, d.y, d.a);
+  } else if (type === 'spotlight') {
+    // mirror the presenter's click-to-highlight; resolved by element path so the
+    // audience lights the same element even at a different window size
+    applyingRemote = true;
+    const target = Array.isArray(d.p) && slides[idx] ? pathEl(slides[idx], d.p) : null;
+    setSpotlight(target, true);
+    applyingRemote = false;
+  } else if (type === 'cite') {
+    // mirror the evidence card (open with the same source spec, or close)
+    applyingRemote = true;
+    const cite = d.spec ? citeBySpec(d.spec) : null;
+    if (cite) openCitePop(cite); else closeCitePop();
+    applyingRemote = false;
   } else if (type === 'pause') {
     // mirror the presenter's blank-screen state; setPause's post() is suppressed
     // by applyingRemote so this never echoes back.
@@ -1403,6 +1513,7 @@ function applyRemote(payload) {
   }
 }
 if (bc) bc.onmessage = (e) => applyRemote(e.data);
+window.__deckApplyRemote = applyRemote;   // headless verification hook (peer-window sim)
 window.addEventListener('storage', (e) => {
   if (e.key === SYNC_KEY && e.newValue) applyRemote(e.newValue);
 });
