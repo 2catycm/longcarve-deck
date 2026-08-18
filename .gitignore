@@ -19,3 +19,6 @@ edits.json
 
 # npm: 依赖由 package.json + package-lock.json 固定，产物不进仓
 node_modules/
+
+# vite: 依赖打包产物，由 `npm run deps` 生成
+dist/

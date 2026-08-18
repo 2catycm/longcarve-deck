@@ -23,6 +23,7 @@ ENGINE = Path(__file__).resolve().parent
 RUNTIME = ENGINE / "runtime"
 VENDOR = ENGINE / "vendor"
 NODE = ENGINE / "node_modules"
+DIST = ENGINE / "dist"          # Vite output: dist/deps.js (see vite.config.js)
 
 # Where each third-party asset comes from. npm是首选（版本写在 package.json,
 # 跟着上游生态走）；vendor/ 只是离线归档的兜底,让一台没有 node_modules 的机器
@@ -32,7 +33,9 @@ NODE = ENGINE / "node_modules"
 #   katex        UMD + 独立 fonts/  → npm 可直接内联 ✅
 #   highlight.js npm 包里只有 CJS/ESM(lib/index.js)，浏览器 IIFE 版只在 CDN 上 ❌
 #   mermaid 11   dist/mermaid.min.js 是 esbuild ESM/IIFE，不再挂全局 `mermaid` ❌
-# 后两个要换成 npm，必须先有真正的打包器（见 §Vite 迁移）；在那之前继续用 vendor/。
+# 后两个的解法就是 Vite：`npm run deps` 把三个库一起打成 dist/deps.js（一个 IIFE，
+# 在里面挂 window.katex/hljs/mermaid），本文件优先内联它。dist/deps.js 不存在时
+# 退回三个 vendor/ blob，保证一台只有 python 的机器仍然构建得出同一份 HTML。
 ASSETS = {
     "katex.css":   (NODE / "katex/dist/katex.min.css", VENDOR / "katex/katex.min.css"),
     "katex.js":    (NODE / "katex/dist/katex.min.js",  VENDOR / "katex/katex.min.js"),
@@ -41,6 +44,7 @@ ASSETS = {
     "hljs.light":  (NODE / "highlight.js/styles/github.min.css",      VENDOR / "hljs/github.min.css"),
     "hljs.js":     (None, VENDOR / "hljs/highlight.min.js"),
     "mermaid.js":  (None, VENDOR / "mermaid/mermaid.min.js"),
+    "deps.js":     (DIST / "deps.js", None),
 }
 _asset_src = {}          # name -> "npm" | "vendor", for the build banner
 
@@ -56,6 +60,9 @@ def asset(name: str) -> Path:
     if npm is not None and npm.exists():
         _asset_src[name] = "npm"
         return npm
+    if ven is None:
+        _asset_src[name] = "missing"
+        return npm            # caller checks .exists() / empty read
     _asset_src[name] = "vendor"
     return ven
 
@@ -153,17 +160,33 @@ def inline_hljs_css() -> str:
     return "\n".join(out)
 
 
-def vendor_js() -> tuple:
-    """KaTeX + highlight.js + mermaid as classic (non-module) scripts, so the
-    globals exist before the deck.js ES module runs its render pass."""
+def vendor_js() -> str:
+    """The third-party JS block, emitted as classic (non-module) script tags so
+    the globals exist before the deck.js ES module runs its render pass.
+
+    Preferred shape: ONE Vite bundle (dist/deps.js) that imports katex /
+    highlight.js / mermaid from npm and assigns the three globals itself.
+    Fallback shape: the three vendor/ blobs, for a python-only machine.
+    """
+    bundle = read(asset("deps.js"))
+    if bundle:
+        # Label it honestly: it came from Vite bundling npm packages, which is a
+        # third provenance, not the same as "a file copied out of node_modules".
+        _asset_src["deps.js"] = "vite(npm)"
+        return f'<script id="deck-deps">\n{bundle}\n</script>'
+
     katex = read(asset("katex.js"))
     hljs = read(asset("hljs.js"))
     mermaid = read(asset("mermaid.js"))
     for name, blob in (("katex.min.js", katex), ("highlight.min.js", hljs),
                        ("mermaid.min.js", mermaid)):
         if not blob:
-            print(f"WARNING: {name} missing (neither node_modules nor vendor/)")
-    return katex, hljs, mermaid
+            print(f"WARNING: {name} missing (no dist/deps.js, no node_modules, no vendor/)")
+    return "\n".join([
+        f'<script id="deck-vendor-katex">\n{katex}\n</script>',
+        f'<script id="deck-vendor-hljs">\n{hljs}\n</script>',
+        f'<script id="deck-vendor-mermaid">\n{mermaid}\n</script>',
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +239,7 @@ def build(deck_dir: Path) -> int:
             print(f"WARNING: {ef} is not valid JSON, not baked: {e}")
 
     katex_css, hljs_css = inline_katex_css(), inline_hljs_css()
-    katex_js, hljs_js, mermaid_js = vendor_js()
+    deps_block = vendor_js()
     doc_title = cfg.get("doc_title") or re.sub(r"<[^>]+>", "", cfg["title"]).strip()
     theme_attr = f' data-theme="{cfg["theme"]}"' if cfg.get("theme") else ""
     baked_tag = (f'<script type="application/json" id="deck-baked-edits">{baked}</script>'
@@ -250,15 +273,7 @@ def build(deck_dir: Path) -> int:
 <body>
 {chr(10).join(body)}
 {baked_tag}
-<script id="deck-vendor-katex">
-{katex_js}
-</script>
-<script id="deck-vendor-hljs">
-{hljs_js}
-</script>
-<script id="deck-vendor-mermaid">
-{mermaid_js}
-</script>
+{deps_block}
 <script type="module" id="deck-editor">
 {editor}
 </script>
@@ -279,7 +294,10 @@ def build(deck_dir: Path) -> int:
     print(f"\nBuilt {out}  ({len(html):,} bytes, {n_slides} slides from "
           f"{len(body) - 1} section file(s) + title, deck.id={deck_id})")
     npm_used = sorted(k for k, v in _asset_src.items() if v == "npm")
+    vite_used = sorted(k for k, v in _asset_src.items() if v == "vite(npm)")
     ven_used = sorted(k for k, v in _asset_src.items() if v == "vendor")
+    if vite_used:
+        print(f"third-party from vite bundle: {', '.join(vite_used)}")
     print(f"third-party from npm: {', '.join(npm_used) or '(none)'}")
     print(f"third-party from vendor/: {', '.join(ven_used) or '(none)'}")
     return 0

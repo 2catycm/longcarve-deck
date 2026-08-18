@@ -6,8 +6,9 @@
   "description": "登壇 Dengtan · LongCarve Deck — single-file HTML deck engine for paper talks",
   "license": "AGPL-3.0-or-later",
   "scripts": {
+    "deps": "vite build",
     "build": "python3 build.py --deck",
-    "qa": "python3 qa_smoke.py --deck example"
+    "qa": "npm run deps && python3 qa_smoke.py --deck example"
   },
   "dependencies": {
     "highlight.js": "11.11.1",
@@ -15,7 +16,6 @@
     "mermaid": "11.12.0"
   },
   "devDependencies": {
-    "vite": "7.3.6",
-    "vite-plugin-singlefile": "2.3.3"
+    "vite": "7.3.6"
   }
 }
