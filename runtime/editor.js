@@ -1749,6 +1749,9 @@ function resetEdits() {
 // ===========================================================================
 function setEditing(on) {
   editing = on;
+  // The presenter console scales the live slide into its frame; the editor must
+  // never inherit that transform (hit-testing / drag math assume 1:1 pixels).
+  if (on && typeof window.__lcDeckExitPresenter === 'function') window.__lcDeckExitPresenter();
   document.body.dataset.edit = on ? '1' : '';   // deck.js reads this to suspend nav
   if (on && !toolbar) buildToolbar();
   if (on && !filmstrip) buildFilmstrip();

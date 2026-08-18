@@ -886,7 +886,10 @@ function setSpotlight(el) {
 }
 if (SPOTLIGHT) document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;
-  if (overviewOpen || helpOpen || paletteOpen || presenterOpen) return;
+  // NOT gated on presenterOpen: the console's current panel hosts the live slide,
+  // so spotlighting a fragment must work while presenting. Clicks on the console
+  // itself are excluded by the [data-editor-chrome] guard below.
+  if (overviewOpen || helpOpen || paletteOpen) return;
   if (pauseMode || laserOn || drawOn) return;
   if (e.target.closest('a, button, input, select, textarea, [data-goto], [data-editor-chrome], [contenteditable="true"]')) return;
   const frag = e.target.closest('.fragment');
@@ -900,6 +903,9 @@ if (SPOTLIGHT) document.addEventListener('click', (e) => {
 }, true);
 
 // --- click / tap: right half = next, left half = prev ---
+// The halves are measured on the SLIDE's on-screen rect, so while the presenter
+// console is up the split follows the live frame instead of the whole window, and
+// a click on the console's own chrome (buttons, notes, next preview) never pages.
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return; // no tap-nav while editing/dragging
   if (overviewOpen || e.target.closest('#deck-overview')) return;  // overview owns its own clicks
@@ -908,7 +914,14 @@ document.addEventListener('click', (e) => {
   if (laserOn) return;                            // clicks are for pointing, not nav
   if (drawOn) return;                             // drawing tools own pointer input
   if (e.target.closest('a')) return;
-  (e.clientX < window.innerWidth * 0.32) ? prev() : next();
+  if (e.target.closest('[data-editor-chrome]')) return;   // console / palette / toolbars
+  const r = slideViewRect();
+  if (presenterOpen) {
+    // outside the live frame there is no page to turn — that area is console
+    if (e.clientX < r.left || e.clientX > r.left + r.width
+      || e.clientY < r.top || e.clientY > r.top + r.height) return;
+  }
+  (e.clientX < r.left + r.width * 0.32) ? prev() : next();
 });
 
 // --- scroll-wheel / trackpad paging (debounced, present-mode only) ---
@@ -935,8 +948,10 @@ laser.id = 'deck-laser';
 laser.style.display = 'none';
 document.body.appendChild(laser);
 // Pointer moves are broadcast so the red dot lands on the AUDIENCE screen (the one
-// the room sees). Coords are normalized (fraction of viewport) so they map across
-// differently sized windows; the stream is throttled to ~60ms to avoid flooding.
+// the room sees). Coords are normalized against the SLIDE's on-screen rect — not
+// the viewport — so pointing inside the presenter console's (shrunken) live frame
+// maps to the same content on the projector, and a differently-shaped audience
+// window sees the dot on the same word.
 let lastLaserSend = 0;
 function moveLaser(e) {
   laser.style.left = e.clientX + 'px';
@@ -944,7 +959,9 @@ function moveLaser(e) {
   const now = Date.now();
   if (now - lastLaserSend >= 60) {
     lastLaserSend = now;
-    post({ type: 'lasermove', x: e.clientX / window.innerWidth, y: e.clientY / window.innerHeight });
+    const r = slideViewRect();
+    const cl = (v) => Math.max(0, Math.min(1, v));
+    post({ type: 'lasermove', x: cl((e.clientX - r.left) / r.width), y: cl((e.clientY - r.top) / r.height) });
   }
 }
 function toggleLaser() {
@@ -961,9 +978,10 @@ function toggleLaser() {
 function showRemoteLaser(on) { laser.style.display = on ? 'block' : 'none'; }
 function moveRemoteLaser(x, y) {
   if (typeof x !== 'number' || typeof y !== 'number') return;
+  const r = slideViewRect();          // map into THIS window's slide rect
   laser.style.display = 'block';
-  laser.style.left = (x * window.innerWidth) + 'px';
-  laser.style.top = (y * window.innerHeight) + 'px';
+  laser.style.left = (r.left + x * r.width) + 'px';
+  laser.style.top = (r.top + y * r.height) + 'px';
 }
 
 // --- '?' help overlay (present-mode shortcut cheat-sheet) --------------------
@@ -1458,7 +1476,7 @@ function buildPresenter() {
   style.setAttribute('data-editor-chrome', '1');
   style.textContent = `
 #deck-presenter {
-  position: fixed; inset: 0; z-index: 9997; display: none;
+  position: fixed; inset: 0; z-index: 9990; display: none;
   grid-template-columns: 1.55fr 1fr; grid-template-rows: minmax(0, 1fr) auto;
   gap: 18px; padding: 20px; box-sizing: border-box;
   background: var(--bg-1, #0b0f16); color: var(--ink, #e8edf5);
@@ -1466,6 +1484,39 @@ function buildPresenter() {
 }
 #deck-presenter.open { display: grid; }
 html.editing #deck-presenter { display: none !important; }
+/* ---- LIVE current panel -------------------------------------------------
+   The "current" panel is a FRAME, not a preview: the real .slide keeps its
+   full-viewport layout box (so autofit / line breaks / knobs measure exactly
+   what the audience window measures) and is only scaled+translated into the
+   frame with a transform. Same DOM, same renderer, same fragment state =>
+   nothing to drift. The transform is applied to EVERY slide so an outgoing
+   slide cross-fades inside the frame instead of flashing at full size. */
+html.presenting section.slide {
+  /* !important + a fade-only transition: the slide/zoom transition rules
+     ([data-transition-mode=…] .slide.deck-entering) are more specific and would
+     otherwise fly the page across the screen at FULL size inside the console.
+     The audience window has no .presenting class, so it still gets the real
+     transition — the console just cross-fades in place. */
+  transform: translate(var(--pp-x, 0px), var(--pp-y, 0px)) scale(var(--pp-s, 1)) !important;
+  transition: opacity .28s ease !important;
+  transform-origin: top left;
+  z-index: 9991;
+  box-shadow: 0 0 0 1px var(--line, #263145), 0 20px 60px rgba(0,0,0,.6);
+}
+html.presenting #deck-draw {
+  transform: translate(var(--pp-x, 0px), var(--pp-y, 0px)) scale(var(--pp-s, 1));
+  transform-origin: top left;
+  z-index: 9992;
+}
+html.presenting #deck-presenter .pp-current .pv-box { background: transparent; }
+/* Leaving the console must SNAP back to fullscreen: without this the base
+   'transform .35s' transition animates a zoom-out, and a nav that lands mid-
+   animation leaves the slide parked at an arbitrary scale. */
+html.pp-settling section.slide,
+html.pp-settling #deck-draw { transition: none !important; }
+/* belt-and-braces: editing must never inherit the console's scaled-down stage */
+html.editing.presenting section.slide,
+html.editing.presenting #deck-draw { transform: none !important; }
 #deck-presenter .pp-panel {
   background: var(--bg-2, #121826); border: 1px solid var(--line, #263145);
   border-radius: 14px; padding: 12px 14px; min-height: 0; overflow: hidden;
@@ -1521,7 +1572,7 @@ html.editing #deck-presenter { display: none !important; }
   el.setAttribute('data-editor-chrome', '1');   // stripped on export
   el.innerHTML = `
     <div class="pp-panel pp-current">
-      <div class="pp-label"><span>当前 · Current</span><span class="pp-count" id="pp-count"></span></div>
+      <div class="pp-label"><span>当前 · Current（实时 live）</span><span class="pp-count" id="pp-count"></span></div>
       <div class="pv-box" id="pp-current-pv"></div>
     </div>
     <div class="pp-right">
@@ -1592,10 +1643,53 @@ function tickClock() {
   c.textContent = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
 }
 
+// ---- place the LIVE slide inside the console's "current" frame -------------
+// Slides keep their full-viewport layout box; we only compute a contain-fit
+// transform (same math as makePreview, but applied to the real element instead
+// of a clone) and publish it as CSS vars. Called on open, on nav, and on resize.
+function updatePresenterStage() {
+  const root = document.documentElement;
+  if (!presenterOpen || !presenterEl) {
+    if (root.classList.contains('presenting')) {
+      // snap (no transition) back to the fullscreen stage, then restore transitions
+      root.classList.add('pp-settling');
+      setTimeout(() => root.classList.remove('pp-settling'), 120);
+    }
+    root.classList.remove('presenting');
+    root.style.removeProperty('--pp-x');
+    root.style.removeProperty('--pp-y');
+    root.style.removeProperty('--pp-s');
+    return;
+  }
+  const box = presenterEl.querySelector('#pp-current-pv');
+  if (!box) return;
+  const r = box.getBoundingClientRect();
+  const vw = window.innerWidth || 1280, vh = window.innerHeight || 720;
+  if (r.width < 2 || r.height < 2) return;          // grid not laid out yet
+  const s = Math.min(r.width / vw, r.height / vh);
+  root.style.setProperty('--pp-s', s.toFixed(5));
+  root.style.setProperty('--pp-x', (r.left + (r.width - vw * s) / 2).toFixed(2) + 'px');
+  root.style.setProperty('--pp-y', (r.top + (r.height - vh * s) / 2).toFixed(2) + 'px');
+  root.classList.add('presenting');
+}
+
+// The on-screen rect of the slide the audience is looking at. Equals the viewport
+// in a normal window, and the console frame while presenting — every pointer
+// mapping (laser, drawing, half-click nav) normalizes against THIS, so a gesture
+// made inside the shrunken frame lands on the same content on the projector.
+function slideViewRect() {
+  const s = slides[idx];
+  const r = s && s.getBoundingClientRect();
+  if (r && r.width > 2 && r.height > 2) return r;
+  return { left: 0, top: 0, width: window.innerWidth || 1, height: window.innerHeight || 1 };
+}
+window.__deckSlideViewRect = slideViewRect;   // headless verification hook
+
 function renderPresenter() {
   if (!presenterEl) return;
-  makePreview(presenterEl.querySelector('#pp-current-pv'), slides[idx]);
+  // NO clone of the current slide: the real one is transformed into the frame.
   makePreview(presenterEl.querySelector('#pp-next-pv'), slides[idx + 1] || null, '— 结束 —');
+  updatePresenterStage();
   const notes = presenterEl.querySelector('#pp-notes');
   const html = persistedNotes(slides[idx]);
   notes.innerHTML = html || '';
@@ -1606,8 +1700,8 @@ function renderPresenter() {
   if (cnt) cnt.innerHTML = `<b>${idx + 1}</b> / ${slides.length}`
     + (total ? ` <span style="color:var(--accent-2)">· 动画 ${fragStep}/${total}</span>` : '');
   // Next-panel hint: when more fragments remain on THIS slide, the next '→' reveals
-  // an animation rather than turning the page. current-pv already reflects revealed
-  // fragments (the clone inherits their .visible classes), so no extra work there.
+  // an animation rather than turning the page. The current frame needs no work —
+  // it IS the live slide, fragments and all.
   const nextLbl = presenterEl.querySelector('#pp-next-label');
   if (nextLbl) nextLbl.textContent = (fragStep < total) ? '▸ 下一步 · 动画' : '下一页 · Next';
 }
@@ -1628,16 +1722,22 @@ function togglePresenter(force) {
   if (presenterEl) presenterEl.classList.toggle('open', presenterOpen);
   if (presenterOpen) {
     renderPresenter();
+    // the grid needs one frame before #pp-current-pv has a real rect
+    requestAnimationFrame(updatePresenterStage);
     tickClock(); tickElapsed();
     clockTimer = setInterval(tickClock, 1000);
     elapsedTimer = setInterval(tickElapsed, 250);
   } else {
+    updatePresenterStage();          // drops html.presenting + the transform vars
     clearInterval(clockTimer); clearInterval(elapsedTimer);
     clockTimer = elapsedTimer = null;
   }
 }
 
 // Esc closes the console (present-mode only; arrows still navigate while open).
+// editor.js calls __lcDeckExitPresenter() before entering edit mode so the
+// editor never inherits the console's scaled stage.
+window.__lcDeckExitPresenter = () => togglePresenter(false);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && presenterOpen && document.body.dataset.edit !== '1') {
     e.preventDefault(); e.stopPropagation(); togglePresenter(false);
@@ -1948,10 +2048,15 @@ function setTool(t) {
 function setColor(c) { drawColor = c; syncToolbar(); }
 
 // ---- coordinate mapping: client px -> normalized viewBox (0..1000) ----
+// Normalized against the SLIDE's on-screen rect (== the viewport in a normal
+// window, == the console's live frame while presenting), so strokes drawn in the
+// presenter console land on the same content in the audience window.
 function toVB(e) {
+  const r = slideViewRect();
+  const cl = (v) => Math.max(0, Math.min(1000, v));
   return {
-    x: +( (e.clientX / (window.innerWidth || 1)) * 1000 ).toFixed(2),
-    y: +( (e.clientY / (window.innerHeight || 1)) * 1000 ).toFixed(2),
+    x: +cl(((e.clientX - r.left) / (r.width || 1)) * 1000).toFixed(2),
+    y: +cl(((e.clientY - r.top) / (r.height || 1)) * 1000).toFixed(2),
   };
 }
 
