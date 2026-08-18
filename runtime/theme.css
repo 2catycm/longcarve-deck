@@ -296,34 +296,78 @@ tbody tr:hover { background: rgba(56,189,248,.06); }
 td strong { color: var(--accent-3); }
 
 /* ---------- title slide ---------- */
-.slide.title { text-align: center; align-items: center; }
+.slide.title {
+  text-align: center;
+  align-items: center;
+  /* faint blueprint grid layered under the shared radial washes */
+  background:
+    radial-gradient(1200px 700px at 78% -10%, rgba(56,189,248,.10), transparent 60%),
+    radial-gradient(1000px 600px at 8% 115%, rgba(240,180,41,.08), transparent 60%),
+    linear-gradient(rgba(154,167,189,.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(154,167,189,.045) 1px, transparent 1px),
+    var(--bg);
+  background-size: auto, auto, 56px 56px, 56px 56px, auto;
+}
+.slide.title .kicker {
+  font-family: var(--font-mono);
+  font-size: .58em;
+  letter-spacing: .38em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 2em;
+}
 .slide.title h1 {
   font-family: var(--font-serif);
-  font-size: 64px;
+  font-size: 78px;
   font-weight: 800;
-  line-height: 1.1;
+  line-height: 1.14;
   letter-spacing: -.02em;
   color: #fff;
-  max-width: 20ch;
+  max-width: 16ch;
+  text-wrap: balance;
 }
 .slide.title h1 .accent {
   background: linear-gradient(90deg, var(--accent), var(--accent-2));
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.slide.title .subtitle {
-  margin-top: 1.2em;
-  font-size: .95em;
-  color: var(--ink-dim);
-  font-family: var(--font-mono);
-  letter-spacing: .02em;
+/* thin gradient rule anchoring the headline block */
+.slide.title h1::after {
+  content: "";
+  display: block;
+  width: 96px; height: 4px;
+  margin: .55em auto 0;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
 }
-.slide.title .kicker {
+.slide.title .subtitle {
+  margin-top: 1.5em;
+  font-size: 1.05em;
+  color: var(--ink);
+  opacity: .92;
+  font-family: var(--font-body);
+  max-width: 40ch;
+  line-height: 1.55;
+}
+.slide.title .author {
+  margin-top: 2.4em;
   font-family: var(--font-mono);
-  font-size: .62em;
-  letter-spacing: .35em;
-  text-transform: uppercase;
-  color: var(--accent);
-  margin-bottom: 1.4em;
+  font-size: .58em;
+  letter-spacing: .06em;
+  color: var(--ink-dim);
+}
+/* decorative diff texture — echoes the "edit programs" theme, stays quiet */
+.slide.title .title-deco {
+  position: absolute;
+  left: 6vw; bottom: 6vh;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 1.7;
+  white-space: pre;
+  text-align: left;
+  color: var(--ink-faint);
+  opacity: .55;
+  pointer-events: none;
+  user-select: none;
 }
 
 /* ---------- chrome: progress bar + counter ---------- */
@@ -472,6 +516,19 @@ html.editing .notes {
 .fragment.highlight-current-red { opacity: 1; }
 .fragment.highlight-red.visible               { color: var(--danger); }
 .fragment.highlight-current-red.current-fragment { color: var(--danger); }
+/* ---- spotlight mode ([behavior] fragments = "spotlight" in deck.toml) ----
+   Every fragment is visible on slide entry (no stepping); clicking one
+   spotlights it (accent outline + faint wash) while its siblings dim.
+   deck.js toggles .spotlit on the element and .has-spotlight on the slide. */
+html[data-fragments="spotlight"] .fragment { opacity: 1; transform: none; cursor: pointer; }
+html[data-fragments="spotlight"] .slide.has-spotlight .fragment:not(.spotlit) { opacity: .45; }
+html[data-fragments="spotlight"] .fragment.spotlit {
+  opacity: 1;
+  outline: 2px solid var(--accent, #f0b429);
+  outline-offset: 4px;
+  border-radius: 6px;
+  background: rgba(240, 180, 41, .10);
+}
 /* while EDITING, every fragment is fully shown so authors can see/arrange content */
 html.editing .fragment { opacity: 1 !important; transform: none !important; }
 @media (prefers-reduced-motion: reduce) {

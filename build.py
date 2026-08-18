@@ -73,6 +73,7 @@ id = "my-talk"            # storage namespace (localStorage / BroadcastChannel);
 title = "My Talk Title"   # title-slide <h1>; inline HTML allowed
 kicker = ""               # small line above the title
 subtitle = ""             # line under the title
+author = ""               # optional smaller line under subtitle (speaker · affiliation · email)
 notes = ""                # opening speaker notes (audience never sees these)
 theme = ""                # "" | thu | thu-dark | minimal
 doc_title = ""            # browser tab title; defaults to a tag-stripped `title`
@@ -84,7 +85,8 @@ def load_config(deck_dir: Path) -> dict:
     if not f.exists():
         print(f"ERROR: {f} missing. Minimal template:\n\n{DECK_TOML_TEMPLATE}")
         raise SystemExit(2)
-    cfg = tomllib.loads(f.read_text(encoding="utf-8")).get("deck", {})
+    doc = tomllib.loads(f.read_text(encoding="utf-8"))
+    cfg = doc.get("deck", {})
     for key in ("id", "title"):
         if not str(cfg.get(key, "")).strip():
             print(f"ERROR: {f} is missing required key deck.{key}")
@@ -94,16 +96,34 @@ def load_config(deck_dir: Path) -> dict:
         raise SystemExit(2)
     if cfg.get("theme") and cfg["theme"] not in ("thu", "thu-dark", "minimal"):
         print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of thu/thu-dark/minimal")
+    # [behavior] fragments = "steps" (default, incremental reveal) | "spotlight"
+    # (all fragments visible on slide entry; click one to highlight it).
+    frag_mode = str(doc.get("behavior", {}).get("fragments", "steps") or "steps")
+    if frag_mode not in ("steps", "spotlight"):
+        print(f"WARNING: unknown behavior.fragments {frag_mode!r}; expect steps/spotlight — using steps")
+        frag_mode = "steps"
+    cfg["_fragments"] = frag_mode
     return cfg
 
 
+TITLE_DECO = (
+    '  <div class="title-deco" aria-hidden="true">'
+    "@@ -1,3 +1,3 @@\n"
+    "-  noisy boilerplate\n"
+    "+  refined text\n"
+    "+  completed context</div>"
+)
+
+
 def title_slide(cfg: dict) -> str:
-    out = ['<section class="slide title active" data-title="Title">']
+    out = ['<section class="slide title active" data-title="Title">', TITLE_DECO]
     if cfg.get("kicker"):
         out.append(f'  <div class="kicker">{cfg["kicker"]}</div>')
     out.append(f'  <h1>{cfg["title"]}</h1>')
     if cfg.get("subtitle"):
         out.append(f'  <div class="subtitle">{cfg["subtitle"]}</div>')
+    if cfg.get("author"):
+        out.append(f'  <div class="author">{cfg["author"]}</div>')
     if cfg.get("notes"):
         out.append(f'  <aside class="notes">{cfg["notes"]}</aside>')
     out.append("</section>")
@@ -219,11 +239,14 @@ def build(deck_dir: Path) -> int:
     katex_js, hljs_js, mermaid_js = vendor_js()
     doc_title = cfg.get("doc_title") or re.sub(r"<[^>]+>", "", cfg["title"]).strip()
     theme_attr = f' data-theme="{cfg["theme"]}"' if cfg.get("theme") else ""
+    # non-default fragment behavior only: keeps legacy builds byte-identical
+    frag_attr = (f' data-fragments="{cfg["_fragments"]}"'
+                 if cfg.get("_fragments", "steps") != "steps" else "")
     baked_tag = (f'<script type="application/json" id="deck-baked-edits">{baked}</script>'
                  if baked else "")
 
     html = f"""<!DOCTYPE html>
-<html lang="zh"{theme_attr} data-deck-id="{deck_id}">
+<html lang="zh"{theme_attr}{frag_attr} data-deck-id="{deck_id}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
