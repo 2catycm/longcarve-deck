@@ -408,8 +408,8 @@ td strong { color: var(--accent-3); }
   .cols { flex-direction: column; gap: 1.5em; }
 }
 
-/* ---- laser pointer (toggled with 'l') ---- */
-body.laser-on { cursor: none; }
+/* ---- 指点工具: 激光笔 laser ('l', 红点, 点击即交互) / 指月 zhiyue ('i', 玉色, 点击惰性) ---- */
+body.laser-on, body.zhiyue-on { cursor: none; }
 #deck-laser {
   position: fixed;
   width: 18px; height: 18px;
@@ -419,6 +419,12 @@ body.laser-on { cursor: none; }
   box-shadow: 0 0 14px 6px rgba(255,45,45,0.7), 0 0 3px 1px #fff inset;
   pointer-events: none;
   z-index: 99999;
+}
+/* 指月: 玉白偏青的柔光环 —— 一眼能看出手里是哪支笔(这支不点开任何东西) */
+#deck-laser.inert {
+  width: 22px; height: 22px; margin-left: -11px; margin-top: -11px;
+  background: radial-gradient(circle, rgba(232,246,240,.95) 0%, rgba(150,214,196,.55) 45%, rgba(120,200,180,0) 72%);
+  box-shadow: 0 0 12px 4px rgba(150,214,196,.55);
 }
 
 /* ---- inline math (use inside flowing text; .eq stays a block equation box) ---- */

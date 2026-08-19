@@ -4,6 +4,25 @@
 
 const slides = Array.from(document.querySelectorAll('section.slide'));
 
+// ---- 惰性指点门闸 inert-pointer gate ---------------------------------------
+// Registered FIRST (capture listeners on the same node fire in registration
+// order), so while an INERT pointing tool is up — 指月 'i' / 放大镜 'z' — a
+// pointer event inside a slide dies here: before the deck's own handlers, and
+// before any demo's button/slider listener. That is what makes 指月 a pen you
+// can sweep across a live demo with zero risk. The chrome ([data-editor-chrome]:
+// presenter console, palette, toolbars) is exempt — you still need to drive the
+// console while pointing. The LASER is deliberately NOT gated here: it is the
+// working pen and its clicks are supposed to do things.
+['pointerdown', 'mousedown', 'click', 'dblclick'].forEach((t) => {
+  document.addEventListener(t, (e) => {
+    if (document.body.dataset.edit === '1') return;
+    if (!(inertOn || magOn || drawOn)) return;
+    if (e.target.closest && e.target.closest('[data-editor-chrome]')) return;
+    if (drawOn) return;                 // the drawing tools own the pointer themselves
+    e.preventDefault(); e.stopPropagation();
+  }, true);
+});
+
 // ---- deck identity ----------------------------------------------------------
 // DECK_ID is the storage namespace (localStorage / BroadcastChannel / audience
 // window name), written by build.py from deck.toml's deck.id. It must stay
@@ -658,8 +677,11 @@ document.addEventListener('keydown', (e) => {
       break;
     case 'l': case 'L':
       e.preventDefault(); toggleLaser(); break;
+    case 'i': case 'I':
+      // 指月 — the laser's quiet twin: points, but every click is swallowed.
+      e.preventDefault(); toggleInert(); break;
     case 'z': case 'Z':
-      // 放大镜 — the laser's twin: a POINTING tool, clicks stay inert while up.
+      // 放大镜 — a POINTING tool too, clicks stay inert while it is up.
       e.preventDefault(); toggleMag(); break;
     case 'd': case 'D':
       // Drawing tools — present-mode only (help/overview/palette handled above).
@@ -759,7 +781,7 @@ function updateBackBtn() { backBtn.style.display = jumpStack.length ? 'block' : 
 // delegated: works for authored sections, baked edits, and editor-created blocks
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;   // editor owns clicks
-  if (laserOn || drawOn || magOn) return;            // pointing modes never jump
+  if (inertOn || drawOn || magOn) return;            // 指月/放大镜/画笔: clicks inert
   const el = e.target.closest && e.target.closest('[data-goto]');
   if (!el) return;
   e.preventDefault(); e.stopPropagation();          // never fall through to half-click nav
@@ -866,9 +888,9 @@ document.querySelectorAll('[data-cite-src], [data-cite-img]').forEach((el) => {
 });
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;
-  // laser = POINTING, not interacting: clicks must not open evidence (mirrors
-  // the spotlight + half-click-nav guards, so the laser is globally inert).
-  if (laserOn || drawOn || magOn || pauseMode) return;
+  // 指月 / 放大镜 / 画笔: every click is swallowed. The LASER is the working pen,
+  // so it opens evidence like any other content interaction.
+  if (inertOn || drawOn || magOn || pauseMode) return;
   if (citeOpenFor && !(e.target.closest && e.target.closest('#deck-cite-pop'))) {
     e.preventDefault(); e.stopPropagation();        // any outside click only closes
     closeCitePop();
@@ -876,6 +898,7 @@ document.addEventListener('click', (e) => {
   }
   const cite = e.target.closest && e.target.closest('.cite-evid');
   if (!cite) return;
+  if (!laserOn) return;                             // bare mouse only pages (§2.2)
   e.preventDefault(); e.stopPropagation();          // interaction, not a page turn
   openCitePop(cite);
 }, true);   // capture, registered BEFORE the spotlight handler => cites win
@@ -1057,11 +1080,12 @@ function closeImgCard() {
   post({ type: 'imgcard', p: null });
 }
 // present-mode click: a figure opens the card. Registered CAPTURE and before the
-// spotlight/half-click listeners, and inert in every pointing mode, so the laser
-// stays a pointer and the drawing tools keep the pointer.
+// spotlight/half-click listeners. Requires the LASER (the working pen) — 指月 /
+// 放大镜 / 画笔 swallow clicks, and a bare mouse click only pages.
 document.addEventListener('click', (e) => {
   if (document.body.dataset.edit === '1') return;
-  if (laserOn || drawOn || pauseMode || magOn) return;
+  if (inertOn || drawOn || pauseMode || magOn) return;
+  if (!laserOn) return;                            // 内容交互归激光笔
   if (anyCardOpen()) return;                       // a card owns its own clicks
   if (e.target.closest('[data-editor-chrome], a, button, [data-goto], .cite-evid')) return;
   const img = e.target.closest('section.slide img');
@@ -1113,7 +1137,8 @@ if (SPOTLIGHT) document.addEventListener('click', (e) => {
   // so spotlighting a fragment must work while presenting. Clicks on the console
   // itself are excluded by the [data-editor-chrome] guard below.
   if (overviewOpen || helpOpen || paletteOpen) return;
-  if (pauseMode || laserOn || drawOn || magOn) return;
+  if (pauseMode || inertOn || drawOn || magOn) return;   // those pens swallow clicks
+  if (!laserOn) return;                             // 聚焦是激光笔的活;裸鼠标只翻页
   if (e.target.closest('a, button, input, select, textarea, [data-goto], [data-editor-chrome], [contenteditable="true"]')) return;
   const frag = e.target.closest('.fragment');
   if (frag && slides[idx] && slides[idx].contains(frag)) {
@@ -1134,7 +1159,7 @@ document.addEventListener('click', (e) => {
   if (overviewOpen || e.target.closest('#deck-overview')) return;  // overview owns its own clicks
   if (pauseMode) { setPause(null); return; }      // blanked: a click resumes, no nav
   if (helpOpen) return;                           // help open: clicks manage the modal
-  if (laserOn || magOn) return;                   // clicks are for pointing, not nav
+  if (laserOn || inertOn || magOn) return;        // 指点工具在手: 左键不翻页, 右键翻页
   if (drawOn) return;                             // drawing tools own pointer input
   if (e.target.closest('a')) return;
   if (e.target.closest('[data-editor-chrome]')) return;   // console / palette / toolbars
@@ -1145,6 +1170,19 @@ document.addEventListener('click', (e) => {
       || e.clientY < r.top || e.clientY > r.top + r.height) return;
   }
   (e.clientX < r.left + r.width * 0.32) ? prev() : next();
+});
+
+// --- right-click paging while a pointing tool is up -------------------------
+// With a pen in hand the LEFT button is spent on pointing/interacting, so paging
+// moves to the RIGHT button: 右键 = 下一页, Shift+右键 = 上一页. Only while a
+// pointing tool is active — otherwise the browser context menu stays available.
+document.addEventListener('contextmenu', (e) => {
+  if (document.body.dataset.edit === '1') return;
+  if (!pointingOn()) return;
+  if (e.target.closest('[data-editor-chrome]')) return;
+  e.preventDefault();
+  if (anyCardOpen()) { closeImgCard(); closeCitePop(); return; }   // first right-click closes the card
+  e.shiftKey ? prev() : next();
 });
 
 // --- scroll-wheel / trackpad paging (debounced, present-mode only) ---
@@ -1224,8 +1262,23 @@ function anchorPoint(a) {                 // -> {x, y} in THIS window, or null
   return { x: r.left + a.fx * r.width, y: r.top + a.fy * r.height };
 }
 
-// --- laser pointer ('l' toggles) : a glowing red dot follows the cursor ---
+// --- 指点工具 pointing tools ------------------------------------------------
+// TWO pens, deliberately opposite:
+//   激光笔 laser ('l')  — the WORKING pen: the red dot is what the room sees, and a
+//                        click DOES what a click means (聚焦 / 引文 / 图片 / 按钮).
+//                        Paging moves to the RIGHT button while it is up.
+//   指月 zhiyue ('i')   — 指月之指: pure pointing, every click is swallowed. For the
+//                        moments you want to sweep over a slide (or hand the mouse
+//                        to someone) with zero risk of triggering anything.
+// The plain mouse is the third state and the quietest one: it does NOT interact —
+// clicks only page (real controls — a / button / input / [data-goto] — still work,
+// because a demo button that pages the deck instead of running would be absurd).
+// Rationale (author, 2026-08-18): the audience cannot see the presenter's cursor,
+// so "where I am pointing" has to be the laser; therefore the laser is exactly
+// where interaction belongs, not where it is forbidden.
 let laserOn = false;
+let inertOn = false;                 // 指月: pointing with clicks inert
+function pointingOn() { return laserOn || inertOn || magOn; }
 const laser = document.createElement('div');
 laser.id = 'deck-laser';
 laser.style.display = 'none';
@@ -1254,18 +1307,35 @@ function moveLaser(e) {
     });
   }
 }
-function toggleLaser() {
-  laserOn = !laserOn;
+function paintPointer() {
+  const on = laserOn || inertOn;
+  laser.classList.toggle('inert', inertOn && !laserOn);
+  laser.style.display = on ? 'block' : 'none';
   document.body.classList.toggle('laser-on', laserOn);
-  laser.style.display = laserOn ? 'block' : 'none';
-  if (laserOn) window.addEventListener('mousemove', moveLaser);
+  document.body.classList.toggle('zhiyue-on', inertOn);
+  if (on) window.addEventListener('mousemove', moveLaser);
   else window.removeEventListener('mousemove', moveLaser);
-  post({ type: 'laser', on: laserOn });   // mirror on/off to the audience window
 }
-// Remote laser (driven by a peer window): reuse the same #deck-laser dot, positioned
+function toggleLaser(force) {
+  laserOn = (typeof force === 'boolean') ? force : !laserOn;
+  if (laserOn) { inertOn = false; if (magOn) toggleMag(false); }   // one pen at a time
+  paintPointer();
+  post({ type: 'laser', on: laserOn || inertOn, kind: laserOn ? 'laser' : 'inert' });
+}
+function toggleInert(force) {                        // 指月
+  inertOn = (typeof force === 'boolean') ? force : !inertOn;
+  if (inertOn) { laserOn = false; if (magOn) toggleMag(false); }
+  paintPointer();
+  post({ type: 'laser', on: laserOn || inertOn, kind: laserOn ? 'laser' : 'inert' });
+}
+// Remote pointer (driven by a peer window): reuse the same #deck-laser dot, positioned
 // from normalized coords. Independent of local laserOn so an audience window that
-// never pressed 'l' still shows the presenter's pointer.
-function showRemoteLaser(on) { laser.style.display = on ? 'block' : 'none'; }
+// never pressed 'l' still shows the presenter's pointer. `kind` only picks the colour —
+// the audience never interacts anyway, so inert/live is a presenter-side distinction.
+function showRemoteLaser(on, kind) {
+  laser.classList.toggle('inert', kind === 'inert');
+  laser.style.display = on ? 'block' : 'none';
+}
 function moveRemoteLaser(x, y, a) {
   // Anchor first (same element, same word), slide-box fraction as the fallback.
   const pt = anchorPoint(a);
@@ -1364,6 +1434,10 @@ function magMove(e) {
 function toggleMag(force) {
   if (!magEl) buildMag();
   magOn = (typeof force === 'boolean') ? force : !magOn;
+  if (magOn && (laserOn || inertOn)) {              // one pointing tool at a time
+    laserOn = false; inertOn = false; paintPointer();
+    post({ type: 'laser', on: false, kind: 'laser' });
+  }
   document.body.classList.toggle('mag-on', magOn);
   magEl.style.display = magOn ? 'block' : 'none';
   if (magOn) { magRefresh(); window.addEventListener('mousemove', magMove); }
@@ -1458,7 +1532,8 @@ html.editing #deck-help { display: none !important; }
 #deck-help-hint kbd {
   font-family: var(--font-mono, monospace); color: var(--accent, #f0b429); font-weight: 700;
 }
-html.editing #deck-help-hint, body.laser-on #deck-help-hint { display: none; }
+html.editing #deck-help-hint, body.laser-on #deck-help-hint,
+body.zhiyue-on #deck-help-hint { display: none; }
 `;
 document.head.appendChild(helpStyle);
 
@@ -1479,8 +1554,9 @@ helpEl.innerHTML = `
         <dt>片段 fragment</dt><dd><code>class="fragment"</code> 逐步显示；全部显示后翻页</dd>
         <dt>${kb('Home', 'End')}</dt><dd>首页 / 末页</dd>
         <dt>${kb('F')}</dt><dd>全屏 fullscreen</dd>
-        <dt>${kb('L')}</dt><dd>激光笔 laser（开启时点击只指示，<b>不触发任何交互</b>）</dd>
-        <dt>${kb('Z')}</dt><dd>放大镜 magnifier（与激光笔并列的指点工具；滚轮调倍率 1.5–6×，点击同样零交互）</dd>
+        <dt>${kb('L')}</dt><dd>激光笔 laser（<b>工作笔</b>：红点同步给观众，左键点<b>正常交互</b>——聚焦 / 引文 / 图片 / 演示按钮；<b>右键翻页</b>，Shift+右键上一页）</dd>
+        <dt>${kb('I')}</dt><dd>指月 zhiyue（<b>只指不点</b>：玉色光点，所有点击被吞掉，适合大范围扫视或把鼠标交给别人；右键仍翻页）</dd>
+        <dt>${kb('Z')}</dt><dd>放大镜 magnifier（第三支指点工具；滚轮调倍率 1.5–6×，点击同样零交互）</dd>
         <dt>${kb('D')}</dt><dd>画笔标注 draw / annotate（<kbd>Ctrl/⌘+Z</kbd> 撤销）</dd>
         <dt>${kb('P')}</dt><dd>演讲者模式 presenter</dd>
         <dt>${kb('O', 'Esc')}</dt><dd>总览网格 overview grid</dd>
@@ -1489,7 +1565,8 @@ helpEl.innerHTML = `
         <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
         <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
         <dt>滚轮 wheel</dt><dd>翻页 page（卡片弹出时改为缩放，放大镜开启时改为调倍率）</dd>
-        <dt>点击 click</dt><dd>五种语义——<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>图片</b>=放大成卡片 · <b>按钮/链接</b>=演示与跳转 · <b>空白</b>=右半下一页/左半上一页</dd>
+        <dt>点击 click</dt><dd><b>裸鼠标只翻页</b>（右半下一页 / 左半上一页；按钮与链接仍然可点）。内容交互要拿起<b>激光笔 <kbd>L</kbd></b>：<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>图片</b>=放大成卡片</dd>
+        <dt>右键 right-click</dt><dd>拿着指点工具时 = 下一页（Shift+右键 = 上一页；卡片开着时先关卡片）</dd>
         <dt>卡片内 in-card</dt><dd>滚轮缩放 · <kbd>Alt</kbd>+滚轮快挡 · 拖拽平移 · 双击 1×⇄2.5× · <kbd>0</kbd> 复位（<b>只有卡片弹出时才有缩放</b>）</dd>
         <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
         <dt>${kb('⌫')}</dt><dd>返回跳转前的页 return from data-goto jump</dd>
@@ -1735,7 +1812,8 @@ const AUDIENCE = /(?:^|[?&])audience(?:=|&|$)/.test(location.search) ||
 //     t           Date.now() timestamp (also forces a distinct localStorage value)
 //     type='nav'      { idx }              — active slide index (legacy: missing type ⇒ nav)
 //     type='theme'    { theme }            — document.documentElement.dataset.theme value
-//     type='laser'    { on }               — laser pointer on/off
+//     type='laser'    { on, kind }        — pointer on/off; kind='laser'(红,工作笔)
+//                                          | 'inert'(指月, 玉色, 点击惰性)
 //     type='lasermove'{ x, y, a }          — pointer position: `a` = {p:childIndexPath,
 //                                            fx, fy} content anchor (preferred),
 //                                            x/y = fraction of the slide box (fallback)
@@ -1791,7 +1869,7 @@ function applyRemote(payload) {
     else document.documentElement.dataset.theme = theme;
     applyingRemote = false;
   } else if (type === 'laser') {
-    showRemoteLaser(!!d.on);
+    showRemoteLaser(!!d.on, d.kind);
   } else if (type === 'lasermove') {
     moveRemoteLaser(d.x, d.y, d.a);
   } else if (type === 'mag') {
