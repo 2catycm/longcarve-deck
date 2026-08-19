@@ -584,9 +584,15 @@ function navSuspended(e) {
 
 // --- keyboard ---
 document.addEventListener('keydown', (e) => {
-  // '?' (Shift+/) toggles the shortcut help — PRESENT mode only. Handle before the
-  // navSuspended guard so it also works with focus nowhere; but never in edit mode.
-  if (e.key === '?' && document.body.dataset.edit !== '1') {
+  // 'h' (or '?') toggles the shortcut help — PRESENT mode only. 'h' is the primary
+  // binding because '?' needs Shift on most layouts and is awkward mid-talk. Handled
+  // before the navSuspended guard so it also works with focus nowhere; never in edit
+  // mode. Bare key only — Ctrl/Cmd/Alt+h stay with the browser/OS.
+  if ((e.key === '?' || e.key === 'h' || e.key === 'H')
+      && !e.ctrlKey && !e.metaKey && !e.altKey
+      && !/^(INPUT|TEXTAREA|SELECT)$/.test((e.target && e.target.tagName) || '')
+      && !(e.target && e.target.isContentEditable)
+      && document.body.dataset.edit !== '1') {
     e.preventDefault(); toggleHelp(); return;
   }
   if (helpOpen) {                              // while help is open, Esc closes it
@@ -1494,7 +1500,7 @@ helpEl.innerHTML = `
       <dl>
         <dt>${kb('E')}</dt><dd>编辑模式 edit</dd>
         <dt>${kb('T')}</dt><dd>切换主题 theme</dd>
-        <dt>${kb('?')}</dt><dd>本帮助 this help</dd>
+        <dt>${kb('H', '?')}</dt><dd>本帮助 this help</dd>
       </dl>
       <h4 style="margin-top:16px">编辑 Edit</h4>
       <dl>
@@ -1508,7 +1514,7 @@ helpEl.innerHTML = `
     主题 Themes：Dark-Tech · 清华紫 THU · 清华紫·夜 · Minimal　|
     编辑工具栏：＋Markdown ＋Image ＋HTML ＋备注 · 分页增删/复制/拖拽排序 · 导出/导入 JSON · 导出 HTML
   </div>
-  <div class="hh-foot">按 <kbd>?</kbd> 或 <kbd>Esc</kbd> 关闭 · 点击空白处关闭</div>
+  <div class="hh-foot">按 <kbd>H</kbd> 或 <kbd>Esc</kbd> 关闭 · 点击空白处关闭</div>
 </div>`;
 document.body.appendChild(helpEl);
 helpEl.addEventListener('click', (e) => {
@@ -1518,7 +1524,7 @@ helpEl.addEventListener('click', (e) => {
 const helpHint = document.createElement('div');
 helpHint.id = 'deck-help-hint';
 helpHint.setAttribute('data-editor-chrome', 'skip');
-helpHint.innerHTML = `<kbd>?</kbd> 快捷键`;
+helpHint.innerHTML = `<kbd>H</kbd> 快捷键`;
 helpHint.addEventListener('click', (e) => { e.stopPropagation(); toggleHelp(true); });
 document.body.appendChild(helpHint);
 

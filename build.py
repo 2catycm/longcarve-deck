@@ -324,7 +324,12 @@ def build(deck_dir: Path) -> int:
     css = read(RUNTIME / "theme.css")
     js = read(RUNTIME / "deck.js")
     editor = read(RUNTIME / "editor.js")
-    for name, blob in (("theme.css", css), ("deck.js", js), ("editor.js", editor)):
+    # LCDemo must be a CLASSIC script inlined BEFORE the sections: slide-local
+    # <script> blocks run at parse time, long before the deferred runtime modules,
+    # so a demo's LCDemo(...) call has to find the component already defined.
+    demo = read(RUNTIME / "demo.js")
+    for name, blob in (("theme.css", css), ("deck.js", js), ("editor.js", editor),
+                       ("demo.js", demo)):
         if not blob:
             print(f"WARNING: runtime/{name} missing")
 
@@ -402,6 +407,9 @@ def build(deck_dir: Path) -> int:
 </style>
 </head>
 <body>
+<script id="deck-demo-state">
+{demo}
+</script>
 {chr(10).join(body)}
 {baked_tag}
 {cite_tag}

@@ -80,7 +80,8 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 
 ## 2. 演示模式（Present）
 
-打开即为演示模式。右下角有 `? 快捷键` 提示，按 `?` 打开完整帮助浮层。
+打开即为演示模式。右下角有 `H 快捷键` 提示，按 `H` 打开完整帮助浮层（`?` 也可以，
+但它要 Shift，台上不好按，所以 `H` 是主绑定）。
 
 ### 2.1 快捷键（与源码逐条核对）
 
@@ -100,12 +101,12 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 | `W` | 白屏（pause）；黑↔白可互切 |
 | `G` | 跳转到第 N 页（弹出输入框，数字 + `Enter`） |
 | `/` | 搜索标题（按 `data-title` / 可见文本过滤，`↑`/`↓` 选，`Enter` 跳转） |
-| `?` | 快捷键帮助浮层（`?` / `Esc` / 点击空白关闭） |
+| `H` / `?` | 快捷键帮助浮层（`H` / `Esc` / 点击空白关闭；焦点在输入框内时不触发） |
 | `E` | 进入 / 退出编辑模式（全局） |
 | `T` | 循环切换主题（全局） |
 | `#N`（URL hash） | 深链跳转到第 N 页 |
 
-> 帮助浮层里把 `B` `.` `W` 归为“黑屏/白屏”，把 `E`/`T`/`?` 归为“全局”。以上表格来自 `deck.js` 的 `keydown` 分支与帮助 DOM。
+> 帮助浮层里把 `B` `.` `W` 归为“黑屏/白屏”，把 `E`/`T`/`H` 归为“全局”。以上表格来自 `deck.js` 的 `keydown` 分支与帮助 DOM。
 
 ### 2.2 鼠标 / 触摸
 
@@ -179,6 +180,20 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 对不齐的鼠标指针只会让听众分心，而"要指哪"这件事讲者本来就该显式开激光。
 
 每个窗口忽略自己发出的消息（`src` 校验 + `applyingRemote` 双保险），不会形成回环。
+
+### 2.5 页内交互演示的同步（LCDemo）
+
+引擎只能同步它知道的状态：页码、fragment 步、主题、指点工具、卡片。一个手写的
+页内演示如果把"现在第几步"存在闭包变量里，那个变量对引擎不可见，讲者点了按钮，
+投影窗口一动不动 —— 这不是同步逻辑坏了，是**状态不在任何可同步的容器里**。
+
+所以页内演示统一用 `runtime/demo.js` 的 `LCDemo` 组件：状态是一个 JSON 对象，
+`render(root, state)` 是纯函数，事件处理器只调 `api.set()`。组件负责重绘 + 广播 +
+应用远端状态（不回环），并让**中途打开的窗口追上当前状态**（`demoask` 询问 →
+已偏离初值的窗口应答）。它走自己的频道 `lcdeck-demo::<deck.id>`，与上面那条并行。
+
+完整规范（三条铁律、派生量不进 state、装饰性动画的例外、反模式清单）见
+**[`DEMO_STATE.md`](DEMO_STATE.md)** —— **做页内动画之前必须读它**。
 
 ---
 
@@ -469,9 +484,11 @@ deck/                         # ← 引擎（本仓）
 │                             #   POST /__feedback__ → feedback.jsonl + board 建卡(批注手指)
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
+├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
 ├── runtime/
 │   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
 │   ├── editor.js             # 编辑模式运行时（WYSIWYG）
+│   ├── demo.js               # 页内演示的状态组件 LCDemo（内联在 sections 之前）
 │   ├── theme.css             # 基础主题（Dark-Tech）
 │   ├── theme-longcarve.css / theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
