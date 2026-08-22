@@ -35,9 +35,10 @@ python3 build.py --deck ../../talks/0818-xxx
 # 方式一：直接打开（离线，file:// 可用）
 xdg-open example/index.html
 
-# 方式二：本地服务（推荐——双窗口同步 + 编辑落盘需要同源 http）
-python3 serve.py example                # → http://localhost:8420/index.html
+# 方式二：本地服务（推荐——双窗口同步 + 编辑落盘 + 批注建卡需要同源 http）
+python3 serve.py example                # → http://<本机 IP>:8420/index.html（默认绑 0.0.0.0）
 python3 serve.py example --port 8000
+python3 serve.py example --host 127.0.0.1     # 只想本机可见时显式收窄
 ```
 
 `--deck` 缺省是引擎旁的 `example/`（自检页）。`qa_smoke.py` 跑**三遍**渲染：一遍验
@@ -62,7 +63,7 @@ title = "标题页 h1（可带 <span class=\"accent\">…</span>）"
 kicker = "组会 · 论文讲解"
 subtitle = "副标题"
 notes = "标题页的讲者备注"
-theme = ""                    # "" | thu | thu-dark | minimal
+theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 ```
 
 > **`deck.id` 一经使用不要改。** 它是 `localStorage` / `BroadcastChannel` /
@@ -79,7 +80,8 @@ theme = ""                    # "" | thu | thu-dark | minimal
 
 ## 2. 演示模式（Present）
 
-打开即为演示模式。右下角有 `? 快捷键` 提示，按 `?` 打开完整帮助浮层。
+打开即为演示模式。右下角有 `H 快捷键` 提示，按 `H` 打开完整帮助浮层（`?` 也可以，
+但它要 Shift，台上不好按，所以 `H` 是主绑定）。
 
 ### 2.1 快捷键（与源码逐条核对）
 
@@ -90,7 +92,9 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | `Home` | 首页 |
 | `End` | 末页（进入时全量显示该页 fragment） |
 | `F` | 全屏 / 退出全屏 |
-| `L` | 激光笔（红点跟随光标，位置同步到观众窗口） |
+| `L` | 激光笔（工作笔：红点跟随光标并同步到观众窗口；左键**正常交互**——聚焦 / 引文 / 图片 / 演示按钮；**右键翻页**，`Shift`+右键上一页） |
+| `I` | 指月（只指不点：玉色光点，所有点击在捕获阶段被吞掉，连演示按钮都点不动；右键仍翻页。适合大范围扫视，或把鼠标交给别人） |
+| `Z` | 放大镜（第三支指点工具：圆形镜片放大当前页局部，滚轮调 1.5–6× 倍率，位置与倍率同步到观众窗口；点击同样零交互） |
 | `D` | 画笔标注工具（笔 / 荧光 / 箭头 / 矩形 / 椭圆 / 橡皮；`Ctrl/⌘+Z` 撤销） |
 | `P` | 演讲者模式（观众窗口内不可用） |
 | `O` / `Esc` | 总览网格 overview（演讲者模式开启时 `O` 不触发；`Esc` 优先关演讲者台） |
@@ -98,31 +102,70 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | `W` | 白屏（pause）；黑↔白可互切 |
 | `G` | 跳转到第 N 页（弹出输入框，数字 + `Enter`） |
 | `/` | 搜索标题（按 `data-title` / 可见文本过滤，`↑`/`↓` 选，`Enter` 跳转） |
-| `?` | 快捷键帮助浮层（`?` / `Esc` / 点击空白关闭） |
+| `H` / `?` | 快捷键帮助浮层（`H` / `Esc` / 点击空白关闭；焦点在输入框内时不触发） |
 | `E` | 进入 / 退出编辑模式（全局） |
 | `T` | 循环切换主题（全局） |
 | `#N`（URL hash） | 深链跳转到第 N 页 |
 
-> 帮助浮层里把 `B` `.` `W` 归为“黑屏/白屏”，把 `E`/`T`/`?` 归为“全局”。以上表格来自 `deck.js` 的 `keydown` 分支与帮助 DOM。
+> 帮助浮层里把 `B` `.` `W` 归为“黑屏/白屏”，把 `E`/`T`/`H` 归为“全局”。以上表格来自 `deck.js` 的 `keydown` 分支与帮助 DOM。
 
-### 2.2 鼠标 / 触摸
+### 2.2 鼠标 / 触摸 —— 三种"手"，职责不重叠
 
-- **点击**：屏幕右侧（>32% 宽度处）下一页，左侧（<32%）上一页；点击链接不翻页。
+台下看不见讲者的鼠标指针，所以「我在指哪」这件事只能由激光笔承担；既然如此，
+**交互就该长在激光笔上**，而不是被它禁掉。三种手的分工：
+
+| 手里拿的 | 左键点击 | 翻页 |
+|---|---|---|
+| **裸鼠标**（没开任何笔） | **不做内容交互**（不聚焦、不弹引文、不弹图片卡）；真控件——`a` / `button` / `input` / `[data-goto]`——照常可点 | 左键：右侧（>32% 宽）下一页，左侧上一页 |
+| **激光笔 `L`**（工作笔，红点同步给观众） | **正常交互**：要点=聚焦高亮 · 引文¶=弹原文佐证卡 · 图片=放大成卡片 · 演示按钮/滑块=真的推进演示 | **右键**下一页，`Shift`+右键上一页 |
+| **指月 `I`** / **放大镜 `Z`**（惰性指点） | **全部吞掉**（`pointerdown`/`mousedown`/`click`/`dblclick` 在捕获阶段就被拦下，连演示按钮也点不动） | 同上，**右键**翻页 |
+
+> 为什么"裸鼠标只翻页"：讲演时鼠标常常只是随手放着，误点一下把要点点亮或弹出卡片
+> 是纯噪声。真控件不在此列——一个按下去会翻页而不是运行的演示按钮是荒谬的。
+
 - **滚轮 / 触控板**：滚动翻页（有 30px 阈值 + 420ms 冷却；在 `.scrollable` / `[data-scroll]` 且真的可滚动的元素里滚动不翻页）。
 - **触摸滑动**：水平滑动 ≥40px 且比竖直位移更明显时翻页（左滑下一页、右滑上一页）；竖直拖动保留给滚动。
+- 三支笔互斥：拿起任一支，另外两支自动放下。
+
+### 2.2.1 图片卡与卡内缩放（只在卡片弹出时生效）
+
+点幻灯片里的图片（**要拿着激光笔 `L`**）→ 弹出**图片卡**（`#deck-imgcard`）；引文佐证卡
+（`#deck-cite-pop`）用的是同一套缩放行为：
+
+- **滚轮**：以光标为锚点缩放（×1.12/格，1–8×）
+- **`Alt` + 滚轮**：快挡（×1.35/格）——这就是「局部临时放大」的手势
+- **拖拽**平移 · **双击** 1×⇄2.5×（落在双击点）· **`0`** 复位 · **`Esc` / 点空白**关闭
+- 卡片打开时，方向键 / 空格 / 滚轮**不再翻页**（卡片接管键盘与滚轮），
+  关掉卡片后立刻恢复。**没有卡片时滚轮永远是翻页**，幻灯片本身不会被缩放。
+- 缩放与平移通过 `imgcard` / `imgzoom` 同步到观众窗口：讲者放大到哪一块，
+  投影上就是同一块。
+
+放大镜（`Z`）是另一条路子：它不弹卡、不接管点击语义，只是一枚跟随光标的圆形镜片，
+适合「讲着讲着想让大家看清这一小块」；卡片适合「这张图我要讲一会儿」。
 
 ### 2.3 演讲者模式（`P`）
 
 一个覆盖全屏的控制台，包含：
 
-- **当前页**大预览 + 页码（含 `· 动画 x/N` fragment 进度）。
+- **当前页**——**不是预览，是真身**：那一页保持整视口的布局盒（autofit / 折行 / knobs
+  的测量结果与本窗口全屏演示时逐像素一致，与观众窗口走同一套渲染路径，不再是快照），
+  只用 `transform: translate() scale()` 缩进控制台的取景框（按视口宽高比等比缩放，
+  上下留黑边）。于是 KaTeX / Mermaid / `＋HTML` 里的交互 demo / fragment 状态
+  在讲者这边都是**活的**，激光笔、鼠标悬停、点击（cite 弹卡、spotlight 聚焦、
+  半屏翻页）也照常可用。页码含 `· 动画 x/N` fragment 进度。
 - **下一页**预览；当本页还有 fragment 未走完时，标签变为 `▸ 下一步 · 动画`。
 - **讲者备注**（读取该页 `<aside class="notes">` 或编辑器持久化的备注）。
 - **计时器**（开始/暂停/继续 + 重置）与**实时时钟**。
 - `← 上一页` / `下一页 →` 按钮、`✕ 关闭 (p)`。
 - **`🔗 打开观众窗口`**：新开一个 `?audience=1` 窗口——干净的演示视图、不显示控制台。
 
-预览用 DOM 快照缩放（无 iframe，`file://` 安全）。
+只有**下一页**与总览网格用 DOM 快照缩放（无 iframe，`file://` 安全）。
+
+指点类手势的坐标一律按**当前页的屏上 rect** 归一化（普通窗口下就是整视口，演讲者
+模式下是取景框）：所以在缩小的取景框里指点 / 画笔，观众窗口落在同一处内容上；
+半屏翻页的 32% 分界线也跟着取景框走，点控制台自身的按钮与备注区不会翻页。
+`html.presenting` 是这套变换的开关，进入编辑模式会自动退出演讲者台
+（`__lcDeckExitPresenter()`），编辑器永远拿到 1:1 的像素。
 
 ### 2.4 观众窗口同步
 
@@ -130,11 +173,39 @@ theme = ""                    # "" | thu | thu-dark | minimal
 
 - `nav`：当前页 index **+ fragment 步数**（逐步动画也同步）。
 - `theme`：主题切换。
-- `laser` / `lasermove`：激光笔开关 + 归一化坐标（跨窗口尺寸对齐）。
+- `laser` / `lasermove`：指点笔开关（`kind`：`laser` 红点 / `inert` 指月玉色）+ 位置。位置**双通道**：`a = {p, fx, fy}` 是
+  **内容锚点**（光标下元素的子节点索引路径 + 元素内部的相对坐标），`x/y` 是当前页
+  rect 的相对坐标作兜底。收端优先按锚点在**自己的布局**里反算像素——两窗口宽高比
+  不同（讲者 16:10 / 投影 16:9）时，页面是流式布局 + autofit 缩放，同一个 rect 相对
+  坐标会落到另一行，锚点则始终落在同一个词上。空白处无元素可锚时退回 `x/y`。
+- `spotlight`：点击高亮聚焦的目标（元素路径，`null` = 清除）——讲者点的那一下，
+  观众端点亮同一个元素，`has-spotlight` 压暗同步。
+- `cite`：引文佐证卡（`spec` = 该 cite 的 `data-cite-src` / `data-cite-img` 值，
+  `''` = 关闭）——讲者点开原文佐证，观众看到同一张。
 - `pause`：黑屏 / 白屏状态。
-- `draw` / `drawlive` / `drawall`：画笔标注（提交后的整页笔迹 / 进行中的实时笔迹 / 清除全部），按 slide key 定位。
+- `mag`：放大镜开关 + 倍率 + 位置（位置同样走内容锚点，兜底 rect 相对坐标）。
+- `imgcard` / `imgzoom`：图片卡（按元素路径指明是哪张图，`null` = 关闭）与卡内缩放/平移。
+- `draw` / `drawlive` / `drawall`：画笔标注（提交后的整页笔迹 / 进行中的实时笔迹 / 清除全部），按 slide key 定位；笔迹坐标同样按当前页 rect 归一化到 0..1000 viewBox。
+
+**为什么不同步鼠标本身**：只有指点笔（`L` / `I`）会在观众端画点，普通鼠标移动不广播。
+对不齐的鼠标指针只会让听众分心，而"要指哪"这件事讲者本来就该显式拿起笔 —— 这也正是
+把内容交互放在激光笔上、而让裸鼠标只翻页的理由（§2.2）。
 
 每个窗口忽略自己发出的消息（`src` 校验 + `applyingRemote` 双保险），不会形成回环。
+
+### 2.5 页内交互演示的同步（LCDemo）
+
+引擎只能同步它知道的状态：页码、fragment 步、主题、指点工具、卡片。一个手写的
+页内演示如果把"现在第几步"存在闭包变量里，那个变量对引擎不可见，讲者点了按钮，
+投影窗口一动不动 —— 这不是同步逻辑坏了，是**状态不在任何可同步的容器里**。
+
+所以页内演示统一用 `runtime/demo.js` 的 `LCDemo` 组件：状态是一个 JSON 对象，
+`render(root, state)` 是纯函数，事件处理器只调 `api.set()`。组件负责重绘 + 广播 +
+应用远端状态（不回环），并让**中途打开的窗口追上当前状态**（`demoask` 询问 →
+已偏离初值的窗口应答）。它走自己的频道 `lcdeck-demo::<deck.id>`，与上面那条并行。
+
+完整规范（三条铁律、派生量不进 state、装饰性动画的例外、反模式清单）见
+**[`DEMO_STATE.md`](DEMO_STATE.md)** —— **做页内动画之前必须读它**。
 
 ---
 
@@ -146,6 +217,9 @@ theme = ""                    # "" | thu | thu-dark | minimal
 
 | 按钮 | 作用 |
 |------|------|
+| 雕龍 logo | 工具栏最左侧的品牌标识（朱红印章 + 鎏金龍纹 inline SVG + `雕龍 / LONGCARVE` 字标），仅编辑模式可见（`data-editor-chrome=1`，导出与打印时剥离） |
+| `👁 透视` | **透视眼**：进入拾取态，悬停高亮组件并显示它的类型，点击弹卡看该组件的**类型 / 锚点 / 代码**（自由块显示作者写的 Markdown/HTML 源码，其余显示去掉编辑脚手架后的 HTML），可复制代码或锚点，`Esc` 退出。见 §3.9 |
+| `☝ 批注` | **批注手指**：点组件写一条给 AI 的意见，落盘 + 自动建 board 卡，卡里带该组件的锚点。见 §3.9 |
 | `＋Markdown` | 新增一个 Markdown 自由块（内置迷你 md 解析：标题 / 列表 / `**粗**` / `*斜*` / `` `代码` `` / ``` 围栏 / `[链接]()` / `---`），弹出源码编辑面板实时渲染 |
 | `＋Image` | 新增图片块（弹窗填 URL / data-URL；也可直接**粘贴图片** → FileReader 转 data-URL 块） |
 | `＋HTML` | 新增原始 HTML 块（`innerHTML` 注入，用于 AI 自定义动画 / demo） |
@@ -158,7 +232,7 @@ theme = ""                    # "" | thu | thu-dark | minimal
 | `◀` / `▶` | 上一页 / 下一页（编辑内导航） |
 | `▤` | 显示 / 隐藏左侧缩略图栏 |
 | 布局下拉 | 设置**当前页**的命名语义布局（见 §5.7） |
-| 主题下拉 | 切换主题（Dark-Tech / 清华紫 THU / 清华紫·夜 / Minimal，与 `T` 同步） |
+| 主题下拉 | 切换主题（Dark-Tech / 雕龍 LongCarve / 清华紫 THU / 清华紫·夜 / Minimal，与 `T` 同步） |
 | `导出 HTML` | 导出独立的**仅演示** `.html`（烘焙编辑、剥离编辑 chrome，见 §7） |
 | `导出 JSON` | 导出编辑补丁 JSON（`store`，见 §8） |
 | `导入 JSON` | 导入补丁 JSON（覆盖 `store` 后重载并回到编辑模式） |
@@ -174,7 +248,7 @@ theme = ""                    # "" | thu | thu-dark | minimal
 - **全部提升（不要用）**：`⇧ 全部提升` 已降级为 `?promoteall=1` 才出现的实验功能。它会「把结构搞爆」，是四个原因叠加：
   1. 提升是把克隆节点**重新挂到页级 `.edit-overlay`** 下，凡是依赖祖先链的 CSS（`.cols > .col ul`、`figure img` 的宽度上限……）立刻失配——爆的是**样式作用域**，不是位置；
   2. 模型只冻结 `w`、从不记 `h`，而块是绝对定位且无碰撞处理，重排后会压到下一块；
-  3. 位置是一次性 px 快照，**换主题**（4 套主题字体度量不同）、改文字、字体迟到加载都不会重算；
+  3. 位置是一次性 px 快照，**换主题**（5 套主题字体度量不同）、改文字、字体迟到加载都不会重算；
   4. `promoteAllOnSlide` 只提升最外层元素，于是双栏页整块 `.cols` 变成一个不透明盒子，autofit 的测量基准同时也变了。
   想要自由排版请优先用**命名布局** `layout-*`（§4.7），或用悬浮的 `⤴` 逐个提升并当场检查效果。
 
@@ -244,6 +318,42 @@ theme = ""                    # "" | thu | thu-dark | minimal
 - `data-knob-focus="<knob>"` 的容器把第 N 个子节点加 `.knob-focused` 点亮、其余压暗（`nth-child()` 吃不了 CSS 变量，所以这一步在 JS 里做）。
 - 编辑模式下右下角出现「控制台 · 本页」，每个旋钮一个控件；值写进 `store.slides[sid].knobs`，随 `edits.json` 一起走。
 - `runtime/x-knobs.css` 提供开箱可用的 `.knob-grid` / `.kcard` / 5 组风格内配色 / 3 档密度，**它必须随产物内联**（旋钮值变成版式靠它）。配色刻意是个封闭小集合：自由取色是 deck 不再像同一份 deck 的开始。
+
+### 3.9 透视眼 + 批注手指（人 → AI 的闭环）
+
+两个「点一下组件」的工具，共用同一个拾取器与**同一套组件地址**：
+
+```
+{ deck, slide: N, slides: M, sid, title, path: [2,0,1], kind, tag, cls, bid }
+```
+
+`path` 是从该页 `section.slide` 根节点起的 **childIndex 链**——不随窗口尺寸、
+主题、重渲染而变，任何 agent 重新打开这份 deck 都能用
+`window.__deckPathEl(slide, path)` 一步下钻回同一个元素。这就是闭环的支点。
+
+- **`👁 透视`（透视眼 / 代码视角）**：悬停时高亮组件并在角标写它的**类型**
+  （`页尾结论 takeaway` / `双栏容器 cols` / `在文引用 cite` / `自由块 free block`…），
+  点击弹卡显示类型 + 锚点 + 代码。自由块给的是**作者写的 Markdown / HTML 源码**
+  （不是渲染后的 DOM）；其余元素给去掉 `contenteditable` / `data-eid` /
+  `editable-text` 等编辑脚手架后的 HTML。可复制代码、复制锚点 JSON，或直接
+  「就这里提意见 →」转到批注。
+- **`☝ 批注`（批注手指）**：点组件写一条给 AI 的意见 + 选优先级（P0/P1/P2），
+  提交后：
+  1. **先**写进 `store.feedback`（随 `edits.json` 落盘）——人的意见永不因为服务不通而丢；
+  2. `POST /__feedback__` 给 `serve.py`：追加 `feedback.jsonl`（耐久记录），
+     再调 board API 建卡（`title: 讲稿批注: pN <组件> — <意见前 40 字>`，
+     `origin: human_direct`，正文含上面的锚点、当时的文本片段与 HTML）；
+  3. 卡号写回该条 feedback，页面上该组件带 `📌 #NN P1` 徽标（下次进编辑模式还在）。
+  看板不可达或 `file://` 打开时，状态栏显示「看板不可达，已存本地」，
+  条目留 `pending: true`，随导出的 JSON 一起带走。
+
+于是 AI 领卡时看到的不是「第 3 页那个框有点怪」，而是可执行的坐标 + 当时的代码。
+建卡走的是 board 的 REST API，所以卡片天然进 `revision_plan/cards/`，
+和其它任务卡同一套优先级与流程。
+
+环境变量（`serve.py` 读）：`LC_BOARD_API`（默认 `http://127.0.0.1:8787`）、
+`LC_BOARD_GROUP`（默认 `90_inbox`）。`serve.py` 默认绑 `0.0.0.0`
+（讲演常常要用另一台机器/手机打开），端口默认 `8420`。
 
 ---
 
@@ -364,18 +474,21 @@ flowchart LR
 
 ## 5. 主题
 
-内置 4 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
+内置 5 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
 
 | `data-theme` | 名称 | 文件 |
 |--------------|------|------|
 | `""`（空） | Dark-Tech（默认） | `runtime/theme.css`（基础主题，始终存在） |
+| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色） | `runtime/theme-longcarve.css` |
 | `thu` | 清华紫 THU（浅色） | `runtime/theme-thu.css` |
 | `thu-dark` | 清华紫·夜 | `runtime/theme-thu-dark.css` |
 | `minimal` | Minimal（浅色） | `runtime/theme-minimal.css` |
 
-循环顺序：`'' → thu → thu-dark → minimal`（`deck.js`/`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
+循环顺序：`'' → longcarve → thu → thu-dark → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
 
-**加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `deck.js` / `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项。
+`longcarve` 是本引擎的自家主题：碑石墨底 + 朱红（`#c8482f`）主色 + 鎏金（`#d9a441`）副色，界格纹理、阴刻（inset）面板、印章式 `.badge`、裱框式配图。编辑界面工具栏最左侧的**雕龍印章 logo**（inline SVG，见 §3.1）与它同源。
+
+**加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项；深浅色还要在 `build.py` 的 hljs 亮色 scope 与 `deck.js` 的 mermaid 明暗映射里登记（浅色主题才需要）。
 
 ---
 
@@ -414,14 +527,17 @@ flowchart LR
 ```
 deck/                         # ← 引擎（本仓）
 ├── build.py                  # 构建器：deck.toml + sections → 单文件 index.html
-├── serve.py                  # 本地服务(默认 :8420)；PUT /__save_edits__ → edits.json
+├── serve.py                  # 本地服务(默认 0.0.0.0:8420)；PUT /__save_edits__ → edits.json
+│                             #   POST /__feedback__ → feedback.jsonl + board 建卡(批注手指)
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
+├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
 ├── runtime/
 │   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
 │   ├── editor.js             # 编辑模式运行时（WYSIWYG）
+│   ├── demo.js               # 页内演示的状态组件 LCDemo（内联在 sections 之前）
 │   ├── theme.css             # 基础主题（Dark-Tech）
-│   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
+│   ├── theme-longcarve.css / theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
 │   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
 │   └── print.css             # 打印/PDF
@@ -452,7 +568,7 @@ deck/                         # ← 引擎（本仓）
   "version": 2,
   "deckId": "<deck.toml 的 deck.id —— 稳定命名空间>",
   "deckTitle": "<标题页 h1 文本，仅供显示/老版本兼容>",
-  "theme": "" | "thu" | "thu-dark" | "minimal",
+  "theme": "" | "longcarve" | "thu" | "thu-dark" | "minimal",
   "order": ["<sid>", …] | undefined,        // 完整页序；undefined = 自然顺序
   "created": { "<sid>": "<outerHTML>" },     // 仅新建/复制的页保存 HTML
   "slides": {

@@ -16,7 +16,10 @@ import argparse
 import base64
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 
 ENGINE = Path(__file__).resolve().parent
@@ -80,8 +83,9 @@ id = "my-talk"            # storage namespace (localStorage / BroadcastChannel);
 title = "My Talk Title"   # title-slide <h1>; inline HTML allowed
 kicker = ""               # small line above the title
 subtitle = ""             # line under the title
+author = ""               # optional smaller line under subtitle (speaker · affiliation · email)
 notes = ""                # opening speaker notes (audience never sees these)
-theme = ""                # "" | thu | thu-dark | minimal
+theme = ""                # "" | thu | thu-dark | minimal | longcarve
 doc_title = ""            # browser tab title; defaults to a tag-stripped `title`
 """
 
@@ -91,7 +95,8 @@ def load_config(deck_dir: Path) -> dict:
     if not f.exists():
         print(f"ERROR: {f} missing. Minimal template:\n\n{DECK_TOML_TEMPLATE}")
         raise SystemExit(2)
-    cfg = tomllib.loads(f.read_text(encoding="utf-8")).get("deck", {})
+    doc = tomllib.loads(f.read_text(encoding="utf-8"))
+    cfg = doc.get("deck", {})
     for key in ("id", "title"):
         if not str(cfg.get(key, "")).strip():
             print(f"ERROR: {f} is missing required key deck.{key}")
@@ -99,18 +104,38 @@ def load_config(deck_dir: Path) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", cfg["id"]):
         print(f"ERROR: deck.id must match [A-Za-z0-9._-]+ (got {cfg['id']!r})")
         raise SystemExit(2)
-    if cfg.get("theme") and cfg["theme"] not in ("thu", "thu-dark", "minimal"):
-        print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of thu/thu-dark/minimal")
+    if cfg.get("theme") and cfg["theme"] not in ("thu", "thu-dark", "minimal", "longcarve"):
+        print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of thu/thu-dark/minimal/longcarve")
+    # [behavior] fragments = "steps" (default, incremental reveal) | "spotlight"
+    # (all fragments visible on slide entry; click one to highlight it).
+    frag_mode = str(doc.get("behavior", {}).get("fragments", "steps") or "steps")
+    if frag_mode not in ("steps", "spotlight"):
+        print(f"WARNING: unknown behavior.fragments {frag_mode!r}; expect steps/spotlight — using steps")
+        frag_mode = "steps"
+    cfg["_fragments"] = frag_mode
+    # [cite] pdf_dir = "…" — where data-cite-src PDFs are looked up (after assets/).
+    cfg["_cite_pdf_dir"] = str(doc.get("cite", {}).get("pdf_dir", "") or "")
     return cfg
 
 
+TITLE_DECO = (
+    '  <div class="title-deco" aria-hidden="true">'
+    "@@ -1,3 +1,3 @@\n"
+    "-  noisy boilerplate\n"
+    "+  refined text\n"
+    "+  completed context</div>"
+)
+
+
 def title_slide(cfg: dict) -> str:
-    out = ['<section class="slide title active" data-title="Title">']
+    out = ['<section class="slide title active" data-title="Title">', TITLE_DECO]
     if cfg.get("kicker"):
         out.append(f'  <div class="kicker">{cfg["kicker"]}</div>')
     out.append(f'  <h1>{cfg["title"]}</h1>')
     if cfg.get("subtitle"):
         out.append(f'  <div class="subtitle">{cfg["subtitle"]}</div>')
+    if cfg.get("author"):
+        out.append(f'  <div class="author">{cfg["author"]}</div>')
     if cfg.get("notes"):
         out.append(f'  <aside class="notes">{cfg["notes"]}</aside>')
     out.append("</section>")
@@ -190,6 +215,129 @@ def vendor_js() -> str:
 
 
 # ---------------------------------------------------------------------------
+# CITE EVIDENCE — in-text citations backed by the actual PDF page
+# ---------------------------------------------------------------------------
+# Authoring, on any element (typically <span class="cite">):
+#   data-cite-src="zhaoUltraX2026.pdf#page=9"                whole page
+#   data-cite-src="zhaoUltraX2026.pdf#page=9&clip=5,62,90,24" region (% of page:
+#                                                             left,top,width,height)
+#   data-cite-img="notes/shots/table2.png"                    pre-made screenshot
+# At build time each unique spec is rendered with pdftoppm (or the image file is
+# read) and embedded as a data: URI in a JSON map; runtime/deck.js pops an
+# evidence card on click. Renders are cached in <deck>/assets/cite-cache/ keyed
+# by the spec, so unchanged citations never touch the PDF again.
+CITE_DPI = 130          # text papers read fine at 130; keeps the payload sane
+CITE_JPEG_Q = 72        # JPEG for PDF page renders: ~3-4x smaller than PNG, and
+                        # scholarly pages (text on white) survive q72 untouched
+_CITE_SPEC = re.compile(r'data-cite-(src|img)="([^"]+)"')
+
+
+def _cite_cache_key(kind: str, spec: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", f"{kind}__{spec}")[:150] + ".jpg"
+
+
+def _render_pdf_page(pdf: Path, page: int, clip, out_png: Path) -> bool:
+    """pdftoppm one page to JPEG; clip = (l,t,w,h) in % of the page or None."""
+    if not shutil.which("pdftoppm"):
+        print("WARNING: pdftoppm not found — data-cite-src evidence skipped")
+        return False
+    with tempfile.TemporaryDirectory() as td:
+        prefix = Path(td) / "pg"
+        # Always render the full page, then crop in PIL when a clip is given —
+        # pdftoppm -x/-y need pixel coords which would require a pdfinfo round
+        # trip; PIL-crop is simpler and degrades to the full page when absent.
+        cmd = ["pdftoppm", "-jpeg", "-jpegopt", f"quality={CITE_JPEG_Q}",
+               "-r", str(CITE_DPI), "-f", str(page), "-l", str(page),
+               str(pdf), str(prefix)]
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=120)
+        except Exception as e:
+            print(f"WARNING: pdftoppm failed on {pdf.name} p{page}: {e}")
+            return False
+        outs = sorted(Path(td).glob("pg*.jpg"))
+        if not outs:
+            print(f"WARNING: pdftoppm produced no output for {pdf.name} p{page}")
+            return False
+        img_path = outs[0]
+        if clip:
+            try:
+                from PIL import Image  # optional; graceful fallback to full page
+                im = Image.open(img_path)
+                l, t, w, h = clip
+                px = (round(im.width * l / 100), round(im.height * t / 100),
+                      round(im.width * (l + w) / 100), round(im.height * (t + h) / 100))
+                im.crop(px).save(img_path, quality=CITE_JPEG_Q)
+            except ImportError:
+                print(f"note: PIL absent — {pdf.name} p{page} embedded uncropped")
+            except Exception as e:
+                print(f"WARNING: clip failed on {pdf.name} p{page}: {e} — full page used")
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(img_path, out_png)
+    return True
+
+
+def _parse_cite_src(spec: str):
+    """'file.pdf#page=9&clip=5,62,90,24' -> (file, page, clip|None) or None."""
+    m = re.match(r"^([^#]+\.pdf)#page=(\d+)(?:&clip=([\d.]+,[\d.]+,[\d.]+,[\d.]+))?$",
+                 spec.strip())
+    if not m:
+        return None
+    clip = tuple(float(x) for x in m.group(3).split(",")) if m.group(3) else None
+    return m.group(1), int(m.group(2)), clip
+
+
+def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
+    """Scan the assembled body for cite specs; return a JSON map spec->dataURI.
+
+    Empty string when the deck uses no cite evidence (keeps legacy builds
+    byte-identical). Missing PDFs/images warn and are skipped — a broken spec
+    must never fail the whole build the night before a talk.
+    """
+    specs = set(_CITE_SPEC.findall(body_html))
+    if not specs:
+        return ""
+    pdf_dirs = [deck_dir / "assets"]
+    if cfg.get("_cite_pdf_dir"):
+        pdf_dirs.append((deck_dir / cfg["_cite_pdf_dir"]).resolve())
+    cache = deck_dir / "assets" / "cite-cache"
+    out = {}
+    for kind, spec in sorted(specs):
+        key = f"{kind}:{spec}"
+        if kind == "img":
+            f = deck_dir / spec
+            if not f.exists():
+                print(f"WARNING: data-cite-img {spec} not found — skipped")
+                continue
+            mime = "image/jpeg" if f.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            out[key] = (f"data:{mime};base64,"
+                        + base64.b64encode(f.read_bytes()).decode("ascii"))
+            print(f"cite evidence (img): {spec}")
+            continue
+        parsed = _parse_cite_src(spec)
+        if not parsed:
+            print(f"WARNING: malformed data-cite-src {spec!r} "
+                  "(want file.pdf#page=N[&clip=l,t,w,h]) — skipped")
+            continue
+        name, page, clip = parsed
+        pdf = next((d / name for d in pdf_dirs if (d / name).exists()), None)
+        if pdf is None:
+            print(f"WARNING: {name} not in {[str(d) for d in pdf_dirs]} — skipped")
+            continue
+        img = cache / _cite_cache_key(kind, spec)
+        if not img.exists() and not _render_pdf_page(pdf, page, clip, img):
+            continue
+        out[key] = ("data:image/jpeg;base64,"
+                    + base64.b64encode(img.read_bytes()).decode("ascii"))
+        print(f"cite evidence (pdf): {name} p{page}"
+              + (f" clip={clip}" if clip else "")
+              + f"  [{img.stat().st_size // 1024}KB]")
+    if not out:
+        return ""
+    print(f"cite evidence: {len(out)}/{len(specs)} spec(s) embedded")
+    return json.dumps(out, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
 # build
 # ---------------------------------------------------------------------------
 def build(deck_dir: Path) -> int:
@@ -199,7 +347,12 @@ def build(deck_dir: Path) -> int:
     css = read(RUNTIME / "theme.css")
     js = read(RUNTIME / "deck.js")
     editor = read(RUNTIME / "editor.js")
-    for name, blob in (("theme.css", css), ("deck.js", js), ("editor.js", editor)):
+    # LCDemo must be a CLASSIC script inlined BEFORE the sections: slide-local
+    # <script> blocks run at parse time, long before the deferred runtime modules,
+    # so a demo's LCDemo(...) call has to find the component already defined.
+    demo = read(RUNTIME / "demo.js")
+    for name, blob in (("theme.css", css), ("deck.js", js), ("editor.js", editor),
+                       ("demo.js", demo)):
         if not blob:
             print(f"WARNING: runtime/{name} missing")
 
@@ -242,11 +395,17 @@ def build(deck_dir: Path) -> int:
     deps_block = vendor_js()
     doc_title = cfg.get("doc_title") or re.sub(r"<[^>]+>", "", cfg["title"]).strip()
     theme_attr = f' data-theme="{cfg["theme"]}"' if cfg.get("theme") else ""
+    # non-default fragment behavior only: keeps legacy builds byte-identical
+    frag_attr = (f' data-fragments="{cfg["_fragments"]}"'
+                 if cfg.get("_fragments", "steps") != "steps" else "")
     baked_tag = (f'<script type="application/json" id="deck-baked-edits">{baked}</script>'
                  if baked else "")
+    cite_json = cite_evidence_map(deck_dir, cfg, "\n".join(body))
+    cite_tag = (f'<script type="application/json" id="deck-cite-evidence">{cite_json}</script>'
+                if cite_json else "")
 
     html = f"""<!DOCTYPE html>
-<html lang="zh"{theme_attr} data-deck-id="{deck_id}">
+<html lang="zh"{theme_attr}{frag_attr} data-deck-id="{deck_id}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -271,8 +430,12 @@ def build(deck_dir: Path) -> int:
 </style>
 </head>
 <body>
+<script id="deck-demo-state">
+{demo}
+</script>
 {chr(10).join(body)}
 {baked_tag}
+{cite_tag}
 {deps_block}
 <script type="module" id="deck-editor">
 {editor}

@@ -78,6 +78,9 @@ talks/<date>-<topic>/
 - **针对方法的特别演示**：用 inline `<svg>` 或少量脚本做 pipeline 逐段点亮、参数
   slider 实时重算、before/after 对比滑块、算法 step-through、diff 高亮。
   **贴论文原图截图是下限，不是目标。**
+- **写脚本演示 = 必须用 `LCDemo`**：状态放进一个 JSON 对象、`render` 写成纯函数、
+  事件只调 `api.set()`。闭包里的 `var step = 0` 引擎看不见，讲者点了投影不动 ——
+  这是硬要求，不是建议。规范与可抄的样例见 **`DEMO_STATE.md`**。
 
 ## 每页控制台 knobs —— 让页面可调，而不是只能重生成
 
