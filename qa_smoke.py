@@ -110,12 +110,17 @@ def read_verdict(dom: str, el_id: str):
     return found[-1] if found else None
 
 
-def render(chrome: Path, index: Path, query: str = "", window: str = "") -> tuple:
+def render(chrome: Path, index: Path, query: str = "", window: str = "",
+           budget: int = 9000) -> tuple:
     # A fixed --window-size matters for the layout audit: headless defaults to
     # 800x600, which is smaller than any real projector and would report
     # clipping that nobody will ever see.
+    # The budget must outlast whatever the page waits for. The audit pass waits
+    # for fonts and then polls until layout settles (deck.js: 8s ceiling), so a
+    # flat 9s was too tight for a heavy deck — chrome dumped the DOM before the
+    # verdict existed and the gate reported "audit reported" instead of a result.
     cmd = [str(chrome), "--no-sandbox", "--disable-gpu",
-           "--virtual-time-budget=9000", "--dump-dom"]
+           "--virtual-time-budget=%d" % budget, "--dump-dom"]
     if window:
         cmd.append("--window-size=" + window)
     cmd.append(index.as_uri() + query)
@@ -182,7 +187,8 @@ def main() -> int:
     # layout of every slide (clipped content / boxes escaping the stage /
     # sub-11px type) and prints the verdict into #lcdeck-audit. This is the one
     # check that looks at what the audience will actually see.
-    au_dom, au_err = render(chrome, index, "?audit=1", window=a.viewport)
+    au_dom, au_err = render(chrome, index, "?audit=1", window=a.viewport,
+                            budget=25000)
     body = read_verdict(au_dom, "lcdeck-audit")
     if body is None:
         result.append((f"layout audit reported @{a.viewport}", False))
