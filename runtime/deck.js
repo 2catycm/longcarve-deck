@@ -2794,7 +2794,13 @@ function auditWhenSettled(run) {
   };
   const fonts = document.fonts && document.fonts.ready
     ? document.fonts.ready : Promise.resolve();
-  fonts.then(() => requestAnimationFrame(() => setTimeout(tick, STEP)));
+  // Never block on fonts.ready indefinitely. With megabytes of inlined base64
+  // woff2 it can stay pending past the harness's virtual-time budget, and then
+  // the verdict element is never written at all — the gate reports "no verdict"
+  // instead of a result, which reads like a failure but says nothing. Racing it
+  // against a timer makes the gate deterministic: we always emit a verdict.
+  const settle = Promise.race([fonts, new Promise((r) => setTimeout(r, 3000))]);
+  settle.then(() => requestAnimationFrame(() => setTimeout(tick, STEP)));
 }
 if (new URLSearchParams(location.search).has('audit')) auditWhenSettled(() => {
   const TOL = 2;            // px; sub-pixel rounding is not a bug
