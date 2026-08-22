@@ -247,6 +247,41 @@ theme = ""                    # "" | thu | thu-dark | minimal
 
 ---
 
+### 3.9 dashi 版式库（构建期 SSR 吸收）
+
+上游 dashi-ppt-skill 有 12 套主题 × 1020 个成品版式（封面、大数字、目录、产业链、桑基图、排行榜…）。
+这是真资产，值得拿；难点在于它们是 **React 组件**，而本引擎运行时是 vanilla + DOM 即真源。
+
+做法：`tools/dashi-absorb.mjs` 在**构建期**用 `react-dom/server` 把选定版式渲染成静态 HTML，
+连同上游 `THEME_CSS` 一起写进 `runtime/x-dashi.css`（`x-*.css` 自动内联，无需改 build.py）。
+**产物里没有 React**，react/react-dom 只是 `devDependencies`。
+
+为什么不把 React 打进 `dist/deps.js` 让版式在运行时渲染：
+
+1. theme01 一套运行时就 560KB，12 套全带会让每份讲稿多出数 MB，而 React 只在首屏有用。
+2. 编辑器是 DOM 即真源（按 `e` 直接 contenteditable）。React 一旦接管这些节点，
+   重渲染会覆盖用户的手改——这一条不可调和。
+
+```bash
+node tools/dashi-absorb.mjs --list                       # 列出 84 个版式及其可调控件
+node tools/dashi-absorb.mjs --layout theme01_page001 \
+     --layout theme01_page010 \
+     --out example/sections/02-dashi.html --css runtime/x-dashi.css
+```
+
+- 生成的 `<section class="slide dashi-slide">` 里是一块固定 1920×1080 的 `.dashi-stage`，
+  等比缩进 `.dashi-frame`。缩放比例由 `deck.js` §17 用 ResizeObserver 写进 `--dashi-scale`，
+  取 `min(w/1920, h/1080)`——**不能纯 CSS 算**，`scale()` 要无单位数而 `calc(100cqw/1920)` 得到的是长度。
+- **knob 映射与其代价（诚实说明）**：上游 `controls[]` 是 React props，静态 HTML 没法「改 prop 重渲染」。
+  所以把同一版式在该控件各取值下的渲染结果**全部内联**，用 CSS 按 `data-k-*` 只显示命中那份，
+  于是 §3.8 的控制台可以直接拖它。代价是该页体积随取值个数线性增长，因此**每个版式只挑一个主控件**
+  做成可调（优先「数量」类，其次主题色），其余用 `defaultProps` 定死。这是有意的取舍：
+  宁可一个真能拖的旋钮，不要五个长得像旋钮的装饰。
+- 上游取值可能是 `#5b8def` 这类十六进制，会和 `data-knobs` 的 `|,=` 分隔符打架，对外统一编号为 `v0/v1/…`。
+- 取用范围、上游 commit、AGPL 传染后果记在 `vendor/dashi/PROVENANCE.md`。**引入它使本仓整体为 AGPL-3.0。**
+
+---
+
 ## 4. 内容作者指南（写 `sections/*.html`）
 
 每个 section 文件是若干 `<section class="slide">` 片段。**不要**写 `<html>/<head>/<body>/<style>/<script>`——只写幻灯片片段，`build.py` 负责其余。约定见 `deck/SPEC.md`。
@@ -447,12 +482,18 @@ deck/                         # ← 引擎（本仓）
 
 ## 8. 与 reveal.js / Slidev / PPTist / dashi 的关系
 
-本框架已原生实现 reveal.js 的多数核心（fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF），并从 Slidev 选择性借鉴了命名布局、代码行步进、画笔批注等好点子——但坚持**零依赖、单文件、离线**路线，不引入 Node / Vue / 引擎。其独家护城河是**单文件即托管即离线**与**浏览器内 WYSIWYG 拖拽编辑器**（Slidev 明确没有 GUI 编辑器）。
+本框架已原生实现 reveal.js 的多数核心（fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF），并从 Slidev 选择性借鉴了命名布局、代码行步进、画笔批注等好点子。**单文件即托管即离线**与**浏览器内 WYSIWYG 拖拽编辑器**（Slidev 明确没有 GUI 编辑器）是它的独家之处。
 
-2026-08 又定向吸收了两处别人做得更专业的地方：
+关于依赖的立场在 2026-08 变过一次：早先坚持「零依赖、不引入 Node」，后来判断这是把手段当目的了——npm 生态里成熟的东西（KaTeX、highlight.js、mermaid、pptxgenjs）自己重写一遍只会更差且会落后。现在的规矩是**有效依赖**：构建期可以用 Node / Vite / React，但**产物必须仍是单文件、`file://` 可开、离线可用**。Vite 只负责把第三方依赖打成 `dist/deps.js`，HTML 组装仍归 `build.py`（见 §2）。
+
+2026-08 定向吸收了两处别人做得更专业的地方：
 
 - **[PPTist](https://github.com/pipipi-pikachu/PPTist)（Vue3 在线 PPT 编辑器）** — 它的强项是**编辑体验**。吸收了：磁性对齐 + 参考线、屏幕位移按舞台缩放换算、拖动/缩放数字读数、多选 + 对齐 + 等距分布、层级、锁定、方向键微调（§3.7）。**没有**吸收它的画布式元素模型（形状/线条/表格/图表/富文本工具栏/PPTX 导入导出）：那要一个 Vue 运行时和一套自己的元素 schema，和我们「DOM 即真源 + 单文件」的路线正面冲突。
-- **[dashi-ppt-skill](https://github.com/chuspeeism/dashi-ppt-skill)（AI agent 出网页 PPT）** — 它的强项是**生成之后怎么改**。吸收了：每页自带控制台（滑杆/下拉调模块数量、列数、风格内配色、密度、页面重点，§3.8）。**没有**吸收它的 12 套主题 × 1020 个版式库与 PPTX 导出：版式库是内容资产不是引擎能力，该长在各场讲稿里；PPTX 导出在它那边是专有组件，且和我们「一份 HTML 交付到底」的定位无关。
+- **[dashi-ppt-skill](https://github.com/chuspeeism/dashi-ppt-skill)（AI agent 出网页 PPT，AGPL-3.0）** — 它的强项是**生成之后怎么改**，以及**版式库的厚度**。吸收了两件事：
+  - 每页自带控制台（滑杆/下拉调模块数量、列数、风格内配色、密度、页面重点，§3.8）。
+  - **12 主题 × 1020 版式库**（§3.9）。当前落地 theme01 的 84 个版式，由 `tools/dashi-absorb.mjs` 在构建期用 `react-dom/server` 渲染成静态 HTML/CSS，运行时不含 React。来源与裁剪口径见 `vendor/dashi/PROVENANCE.md`。
+
+  > 更正一处旧判断：本节此前写「版式库是内容资产不是引擎能力，不该吸收」，以及「PPTX 导出在它那边是专有组件」。两条都是错的。版式库是**可复用资产**，把它变成引擎能吃的形状正是引擎的活；而上游的 `scripts/export-pptx.mjs` 用的是开源 pptxgenjs，并非专有组件（那是把 Kimi 的 WASM 写出器错记到了 dashi 头上）。PPTX 导出现已自行实现，见 §2 的 `export_deck.mjs`（一页一图，理由同处）。
 
 ## 由来与许可
 
@@ -460,9 +501,16 @@ deck/                         # ← 引擎（本仓）
 它曾被用来搭概念图的一个中间版本,但最终进论文的图走的是 HTML + html2pdf 那条路,
 所以本仓现在的定位是**讲演**,不是论文制图。
 
-`vendor/` 下内联了第三方运行时,各自许可归其作者:
+本仓整体按 **AGPL-3.0** 发布（根 `LICENSE`）。这不是随手选的：`vendor/dashi/` 来自
+AGPL-3.0 的 dashi-ppt-skill，copyleft 会传染到整个作品。只要那份版式库还在，就无法
+退回更宽松的许可；换许可的前提是完整移除它（清单见 `vendor/dashi/PROVENANCE.md`）。
+
+第三方运行时各自许可归其作者：
 
 - [KaTeX](https://github.com/KaTeX/KaTeX) (MIT) 含 woff2 字体
 - [highlight.js](https://github.com/highlightjs/highlight.js) (BSD-3-Clause)
+- [mermaid](https://github.com/mermaid-js/mermaid) (MIT)
+- [pptxgenjs](https://github.com/gitbrent/PptxGenJS) (MIT)，仅 `.pptx` 导出时用
+- [dashi-ppt-skill](https://github.com/chuspeeism/dashi-ppt-skill) (**AGPL-3.0**)，见上
 
 `runtime/theme-thu*.css` 是按某高校视觉规范配的主题,换场合请自行替换配色。

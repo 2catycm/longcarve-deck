@@ -1940,3 +1940,30 @@ if (new URLSearchParams(location.search).has('audit')) setTimeout(() => {
     : `AUDIT OK (${slides.length} slides at ${window.innerWidth}x${window.innerHeight})`;
   document.body.appendChild(out);
 }, 1200);   // after KaTeX / mermaid / hljs reflow; they change heights
+
+// ===========================================================================
+// 17. dashi 版式舞台的等比缩放
+//
+// 吸收进来的 dashi 版式（tools/dashi-absorb.mjs 构建期渲染，见 x-dashi.css）是
+// 一块固定 1920x1080 的绝对定位舞台，必须缩进 .dashi-frame 里。这一步只能由 JS
+// 做，理由有两层：
+//   (a) scale() 需要无单位数，而 CSS 里 calc(100cqw / 1920) 得到的仍是长度，
+//       不是比例 —— 那样写是无效值，缩放完全不生效，舞台会把页面撑爆。
+//   (b) 比例要取 min(w/1920, h/1080)：frame 的宽由页面给定、高是标题之后的剩余
+//       空间，只按宽算会在竖直方向溢出（?audit=1 会以 escapes the stage 报出来）。
+//       CSS 没有 min() 跨两个「实测尺寸」的写法。
+//
+// 用 ResizeObserver 而不是 resize 事件：投影切分辨率、进出编辑模式、以及
+// ?export=1 改窗口大小都会改变 frame 尺寸，但不一定伴随 window resize。
+if (typeof ResizeObserver === 'function') {
+  const frames = document.querySelectorAll('.dashi-frame');
+  if (frames.length) {
+    const fit = (frame) => {
+      const w = frame.clientWidth, h = frame.clientHeight;
+      if (w && h) frame.style.setProperty('--dashi-scale', String(Math.min(w / 1920, h / 1080)));
+    };
+    const ro = new ResizeObserver((entries) => entries.forEach((e) => fit(e.target)));
+    frames.forEach((f) => { fit(f); ro.observe(f); });
+  }
+}
+
