@@ -187,11 +187,22 @@ def main() -> int:
     # layout of every slide (clipped content / boxes escaping the stage /
     # sub-11px type) and prints the verdict into #lcdeck-audit. This is the one
     # check that looks at what the audience will actually see.
-    au_dom, au_err = render(chrome, index, "?audit=1", window=a.viewport,
-                            budget=25000)
-    body = read_verdict(au_dom, "lcdeck-audit")
+    # The audit only judges once layout has settled, and chrome dumps the DOM the
+    # moment its virtual-time budget runs out — on a 15MB deck those two race, so
+    # a missing / still-PENDING verdict is a harness timeout, NOT a layout defect.
+    # Retry with a growing budget instead of reporting a failure we cannot back up.
+    au_dom = au_err = ""
+    body = None
+    for budget in (25000, 45000, 90000):
+        au_dom, au_err = render(chrome, index, "?audit=1", window=a.viewport,
+                                budget=budget)
+        body = read_verdict(au_dom, "lcdeck-audit")
+        if body is not None and not body.strip().startswith("AUDIT PENDING"):
+            break
+        body = None
     if body is None:
-        result.append((f"layout audit reported @{a.viewport}", False))
+        result.append((f"layout audit inconclusive (no verdict in 90s) @{a.viewport}",
+                       False))
     else:
         ok = body.lstrip().startswith("AUDIT OK")
         result.append((f"layout audit @{a.viewport}", ok))

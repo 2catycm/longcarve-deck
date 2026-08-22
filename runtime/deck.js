@@ -2800,7 +2800,19 @@ function auditWhenSettled(run) {
   // instead of a result, which reads like a failure but says nothing. Racing it
   // against a timer makes the gate deterministic: we always emit a verdict.
   const settle = Promise.race([fonts, new Promise((r) => setTimeout(r, 3000))]);
-  settle.then(() => requestAnimationFrame(() => setTimeout(tick, STEP)));
+  // Do NOT hang the chain on requestAnimationFrame: headless-shell composites no
+  // frames, so the rAF callback never runs and the verdict is never written —
+  // that was the "audit reported / PENDING" flake, not a layout problem.
+  settle.then(() => setTimeout(tick, STEP));
+}
+if (new URLSearchParams(location.search).has('audit')) {
+  // 先落一个 PENDING 占位:harness 若在裁决写出前就 dump 了 DOM, 读到的是
+  // PENDING(可重试), 而不是「什么都没有」(看起来像 JS 挂了)。
+  const pending = document.createElement('pre');
+  pending.id = 'lcdeck-audit';
+  pending.style.display = 'none';
+  pending.textContent = 'AUDIT PENDING';
+  document.body.appendChild(pending);
 }
 if (new URLSearchParams(location.search).has('audit')) auditWhenSettled(() => {
   const TOL = 2;            // px; sub-pixel rounding is not a bug
@@ -2864,7 +2876,7 @@ if (new URLSearchParams(location.search).has('audit')) auditWhenSettled(() => {
   } catch (err) {
     uniq.push('chrome build threw: ' + (err && err.message));
   }
-  const out = document.createElement('pre');
+  const out = document.getElementById('lcdeck-audit') || document.createElement('pre');
   out.id = 'lcdeck-audit';
   out.style.display = 'none';
   out.textContent = uniq.length
