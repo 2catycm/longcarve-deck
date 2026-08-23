@@ -1,0 +1,86 @@
+<!-- 演示页样例:LCDemo 契约的最小可抄版本(步进 + 滑块 + 纯函数派生量) -->
+<section class="slide" id="demo-contract" data-title="演示 · LCDemo 契约">
+  <h2>页内演示的最小骨架:状态只在 <code>state</code> 里,画面由 <code>render</code> 全量重画</h2>
+
+  <style>
+    #demo-contract .dc-wrap { display: grid; grid-template-columns: 56fr 44fr; gap: 1.2em; margin-top: .6em; }
+    #demo-contract .dc-row { display: flex; align-items: center; gap: .6em; font-family: var(--font-mono);
+      font-size: .62em; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px;
+      padding: .35em .6em; margin-bottom: .4em; transition: opacity .3s, border-color .3s, background .3s; }
+    #demo-contract .dc-row .s { margin-left: auto; color: var(--ink-faint); }
+    #demo-contract .dc-row.scored .s { color: var(--accent-2); }
+    #demo-contract .dc-row.dropped { opacity: .3; border-color: var(--line); }
+    #demo-contract .dc-row.kept { border-color: var(--accent); }
+    #demo-contract .dc-side { display: flex; flex-direction: column; gap: .6em; font-size: .62em; }
+    #demo-contract .dc-panel { background: var(--bg-2); border: 1px solid var(--line);
+      border-radius: 10px; padding: .5em .75em; }
+    #demo-contract .dc-panel b { color: var(--accent); }
+    #demo-contract .dc-ctl { display: flex; align-items: center; gap: .8em; margin-top: .5em; }
+    #demo-contract .dc-btn { font: 600 .62em var(--font-body); color: var(--bg); background: var(--accent);
+      border: 0; border-radius: 8px; padding: .55em 1.2em; cursor: pointer; }
+    #demo-contract .dc-lbl { font-size: .58em; color: var(--ink-dim); }
+  </style>
+
+  <div class="dc-wrap">
+    <div data-dc="rows"></div>
+    <div class="dc-side">
+      <div class="dc-panel">
+        阈值 <b data-dc="thrval"></b>
+        <input type="range" min="0" max="100" step="5" data-dc="thr" style="width:100%">
+      </div>
+      <div class="dc-panel">留下 <b data-dc="kept"></b> / 6 条 —— 这个数字是 state 的纯函数,不进 state</div>
+      <div class="dc-panel" data-dc="note"></div>
+    </div>
+  </div>
+
+  <div class="dc-ctl">
+    <button class="dc-btn" data-dc="btn">下一步</button>
+    <span class="dc-lbl" data-dc="lbl"></span>
+  </div>
+
+  <p class="takeaway">👉 复杂机制别画静态图:能让听众看着它动一遍的,做成演示页。契约见 <code>DEMO_STATE.md</code>。</p>
+
+  <aside class="notes">
+    这一页是 best-practices/DEMOS.md 的可运行参照。三条铁律都体现了:状态只有 {step, thr};
+    render 幂等全量重画(用 toggle 而不是 add);事件处理器第一行 stopPropagation, 只调 api.set。
+  </aside>
+
+  <script>
+  LCDemo('demo-contract', {
+    state: { step: 0, thr: 50 },
+    render: function (root, s, api) {
+      var $ = function (k) { return root.querySelector('[data-dc="' + k + '"]'); };
+      var DOCS = [['导航栏 4 行 + Cookie 提示', 12], ['正文第一段', 88], ['广告位', 5],
+                  ['正文第二段', 76], ['页脚版权', 18], ['结论段', 92]];
+      var step = Math.max(0, Math.min(2, s.step | 0));
+      var thr = Math.max(0, Math.min(100, s.thr | 0));
+      // 派生量:每次现算, 不存进 state —— 存了就有两份真相
+      var kept = DOCS.filter(function (d) { return d[1] >= thr; }).length;
+
+      $('rows').innerHTML = DOCS.map(function (d) {
+        var cls = 'dc-row';
+        if (step >= 1) cls += ' scored';
+        if (step >= 2) cls += d[1] >= thr ? ' kept' : ' dropped';
+        return '<div class="' + cls + '"><span>' + d[0] + '</span>'
+             + '<span class="s">' + (step >= 1 ? d[1] : '?') + '</span></div>';
+      }).join('');
+      $('thrval').textContent = thr;
+      $('thr').value = thr;                       // 受控组件:值来自 state
+      $('kept').textContent = step >= 2 ? kept : '—';
+      $('note').textContent = ['原始文本:还没打分', '逐段打分', '按阈值取舍 —— 拖滑块看边界怎么动'][step];
+      $('lbl').textContent = '第 ' + step + '/2 步';
+      $('btn').textContent = step >= 2 ? '重置' : '下一步';
+    },
+    wire: function (root, api) {
+      root.querySelector('[data-dc="btn"]').addEventListener('click', function (e) {
+        e.stopPropagation();
+        if (api.state.step >= 2) api.reset(); else api.set({ step: api.state.step + 1 });
+      });
+      root.querySelector('[data-dc="thr"]').addEventListener('input', function (e) {
+        e.stopPropagation();
+        api.set({ thr: parseInt(e.target.value, 10) });
+      });
+    }
+  });
+  </script>
+</section>
