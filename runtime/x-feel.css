@@ -1,0 +1,62 @@
+/* ============================================================
+   x-feel.css — 翻页与指点的手感层 (2.0)
+   两件事:
+   1. 快进(rush): 连打 → / 长按 / 连点时, 片段与换页的过渡一律不放,
+      让"我知道后面是什么, 快走"这件事立刻发生, 而不是排队等动画;
+   2. 激光笔滑行: 红点走 CSS 过渡而不是硬跳, 抬手时轻微收缩,
+      指着一行字讲话时不再抖。
+   两者都只改观感, 不改任何状态机 —— 所以 ?audit=1 / ?selftest=1 不受影响。
+   ============================================================ */
+
+/* ---------- 1. 快进 ---------- */
+/* body[data-rush="1"] 由 deck.js 在连续前进/后退时打开, 停手 ~0.5s 后自己关。
+   !important 是必要的: 主题与 x-transitions.css 各自给 .fragment / .slide
+   写了 transition, 这里要一次性压掉全部, 而不是逐个主题去追。 */
+body[data-rush="1"] .fragment,
+body[data-rush="1"] .slide,
+body[data-rush="1"] .slide * {
+  transition: none !important;
+  animation: none !important;
+}
+/* 快进时页面切换也不做位移/淡入 —— 直接落位 */
+body[data-rush="1"] .slide.active,
+body[data-rush="1"] .slide.leaving {
+  transform: none !important;
+  opacity: 1;
+}
+body[data-rush="1"] .slide:not(.active) { opacity: 0; }
+
+/* 快进中给一个极轻的进度提示: 右下角一道短横, 让讲者知道"在连跳"而不是卡住。
+   0.5s 后 data-rush 关掉, 它随之消失。 */
+body[data-rush="1"]::after {
+  content: "";
+  position: fixed; right: 18px; bottom: 14px;
+  width: 34px; height: 2px;
+  background: var(--accent, #c8482f);
+  opacity: .55;
+  z-index: 99998;
+  pointer-events: none;
+}
+
+/* ---------- 2. 激光笔滑行 ---------- */
+/* 60ms 线性过渡 = 手抖被吃掉, 但跟手感还在(超过 ~100ms 就开始"拖")。
+   用 transition 而不是 JS 插值: 零帧循环、headless 下也不会有副作用。 */
+#deck-laser {
+  transition: left .06s linear, top .06s linear,
+              width .12s ease, height .12s ease, opacity .12s ease;
+}
+/* 按下左键(激光笔在手时 = 聚焦/批注)红点收一下, 给一个"点到了"的反馈 */
+body.laser-on:active #deck-laser {
+  width: 14px; height: 14px; margin-left: -7px; margin-top: -7px;
+}
+/* 指月(惰性笔)本来就该更飘 —— 过渡给长一点 */
+#deck-laser.inert { transition: left .1s linear, top .1s linear; }
+
+/* 讲者在页面上移动裸鼠标时, 光标不该挡住内容: 激光笔在手就藏掉系统光标 */
+body.laser-on { cursor: none; }
+
+/* 无障碍 / 录屏: 系统级"减少动态"时, 全程按快进的观感走 */
+@media (prefers-reduced-motion: reduce) {
+  .fragment, .slide, .slide * { transition: none !important; animation: none !important; }
+  #deck-laser { transition: none; }
+}

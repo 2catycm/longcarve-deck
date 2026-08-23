@@ -23,7 +23,7 @@
 //   {
 //     "version": 2,
 //     "deckTitle": "<stable deck id (title-slide h1)>",
-//     "theme": "" | "longcarve" | "thu" | "thu-dark" | "minimal",  // persisted theme choice
+//     "theme": "" | "longcarve" | "longcarve2" | "thu" | "thu-dark" | "minimal",  // persisted theme
 //     "order":  ["<sid>", ...] | undefined,  // full slide order; undefined = natural
 //     "created": { "<sid>": "<outerHTML>" }, // HTML for NEW / DUPLICATED slides only
 //     "slides": {                            // per-slide edits, keyed by STABLE sid
@@ -1645,7 +1645,7 @@ function buildToolbar() {
 
   const themeSel = document.createElement('select');
   themeSel.title = 'Theme (t to cycle)';
-  [['', 'Dark-Tech'], ['longcarve', '雕龍 LongCarve'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
+  [['', 'Dark-Tech'], ['longcarve', '雕龍 LongCarve'], ['longcarve2', '雕龍 2.0 金石留白'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
     const o = document.createElement('option'); o.value = v; o.textContent = l; themeSel.appendChild(o);
   });
   themeSel.value = store.theme || '';
@@ -1725,9 +1725,9 @@ function buildToolbar() {
 }
 
 // ===========================================================================
-// 10. Theme (persisted) — cycle '' -> 'longcarve' -> 'thu' -> 'thu-dark' -> 'minimal'
+// 10. Theme (persisted) — cycle '' -> longcarve -> longcarve2 -> thu -> thu-dark -> minimal
 // ===========================================================================
-const THEMES = ['', 'longcarve', 'thu', 'thu-dark', 'minimal'];
+const THEMES = ['', 'longcarve', 'longcarve2', 'thu', 'thu-dark', 'minimal'];
 function applyTheme(t) {
   document.documentElement.dataset.theme = t || '';
   store.theme = t || '';

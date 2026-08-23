@@ -89,6 +89,8 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 |----|------|
 | `→` / `Space` / `PageDown` | 下一步（先逐个显示 fragment / 代码步进，全部显示后翻下一页） |
 | `←` / `PageUp` | 上一步（先回退 fragment，无可回退时回上一页并全量显示） |
+| `Shift+→` / `Shift+←` | **整页跳**：跳过本页剩余 fragment 直奔下 / 上一页（`Shift`+点击、`Shift`+滚轮同理）。离开前把本页补全，`←` 退回来看到的是"讲完的样子" |
+| 连打 / 长按 `→`、连点、连滚 | **快进 rush**：340ms 内的连续操作一律不放过渡动画，直接落位；右下角一道短横表示"在连跳"，停手约 0.5s 恢复正常观感（`runtime/x-feel.css`） |
 | `Home` | 首页 |
 | `End` | 末页（进入时全量显示该页 fragment） |
 | `F` | 全屏 / 退出全屏 |
@@ -479,12 +481,17 @@ flowchart LR
 | `data-theme` | 名称 | 文件 |
 |--------------|------|------|
 | `""`（空） | Dark-Tech（默认） | `runtime/theme.css`（基础主题，始终存在） |
-| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色） | `runtime/theme-longcarve.css` |
+| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色）**← 家族默认** | `runtime/theme-longcarve.css` |
+| `longcarve2` | 雕龍 2.0 金石留白（宣纸亮底，日间版） | `runtime/theme-longcarve2.css` |
 | `thu` | 清华紫 THU（浅色） | `runtime/theme-thu.css` |
 | `thu-dark` | 清华紫·夜 | `runtime/theme-thu-dark.css` |
 | `minimal` | Minimal（浅色） | `runtime/theme-minimal.css` |
 
-循环顺序：`'' → longcarve → thu → thu-dark → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
+循环顺序：`'' → longcarve → longcarve2 → thu → thu-dark → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
+
+**默认值语义**（`build.py: load_config`）：`deck.toml` 里**没有** `theme` 这一行 → 用家族默认 `longcarve`；写成 `theme = ""` → 明确选择 Dark-Tech 基础主题。两者不等价：老讲稿写的是显式 `""`，不会被默认值悄悄改掉长相。
+
+`longcarve2`（雕龍 2.0 · 金石留白）是同一气质的**日间版**：宣纸米白底 + 墨黑正文，朱砂（`#b8321f`）只落在印章、界线与收口，石青（`#2f5f6e`）作次色；阴影一律 inset（字压进纸里而不是浮在上面），标题左侧悬挂朱砂印方块、下方界线故意向左越出版心，封面右下一枚旋转 3.5° 的空心大印。适用场合是**亮房间的大教室、偏亮的投影仪、以及打印讲义**——深色底在这些场景会糊成一片。字体只用系统必然有的思源宋 / 宋体族，单文件离线是硬约束，不允许任何 webfont 外链。
 
 `longcarve` 是本引擎的自家主题：碑石墨底 + 朱红（`#c8482f`）主色 + 鎏金（`#d9a441`）副色，界格纹理、阴刻（inset）面板、印章式 `.badge`、裱框式配图。编辑界面工具栏最左侧的**雕龍印章 logo**（inline SVG，见 §3.1）与它同源。
 
@@ -532,13 +539,20 @@ deck/                         # ← 引擎（本仓）
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
+├── best-practices/           # ← 制作风格总纲（做新讲稿前先读这里）
+│   ├── README.md             #   默认值(主题=雕龍/聚焦式)、一页一论点、装不下就拆页
+│   ├── PATTERNS.md           #   页型模板：Q 页 / 图页 / 演示页 / 对照页 + 可复制片段
+│   └── NAVIGATION.md         #   两种讲法(聚焦式 / 动画式)的取舍与键位设计取舍
 ├── runtime/
 │   ├── deck.js               # 演示运行时（导航/fragment/演讲者/同步/画笔/…）
 │   ├── editor.js             # 编辑模式运行时（WYSIWYG）
 │   ├── demo.js               # 页内演示的状态组件 LCDemo（内联在 sections 之前）
 │   ├── theme.css             # 基础主题（Dark-Tech）
-│   ├── theme-longcarve.css / theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 备用主题
+│   ├── theme-longcarve.css   # 家族默认（雕龍 · 墨石朱丹，深色）
+│   ├── theme-longcarve2.css  # 雕龍 2.0 · 金石留白（宣纸亮底，日间版）
+│   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 其余备用主题
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
+│   ├── x-feel.css        # 翻页快进 + 激光笔滑行的手感层（见 §2.1 与 best-practices/NAVIGATION.md）
 │   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
 │   └── print.css             # 打印/PDF
 ├── vendor/                   # katex / hljs / mermaid（构建期内联源）

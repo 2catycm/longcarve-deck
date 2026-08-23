@@ -568,18 +568,51 @@ function go(n, dir) {
     render();
   }
 }
+// --- 翻页手感 (2.0) --------------------------------------------------------
+// 老行为只有一条路: → 一步一步显示片段, 全显完才翻页。对喜欢动画的讲者这很难受
+// —— 想快走只能连点, 而每一点都要等一次过渡播完, 于是"我已经知道后面是什么了"
+// 和"页面还在慢慢显示"打架。2.0 加两条出路, 都不改状态机:
+//   · 快进 rush: 连打 / 长按 / 连点(RUSH_MS 内的连续操作)时不放过渡, 直接落位;
+//   · 整页跳: Shift+→ / Shift+← / Shift+点击 跳过剩余片段直奔上下一页。
+// 为什么用"最近一次操作的间隔"而不是按键计数: 长按的 keydown repeat、鼠标连点、
+// 遥控器连发三种输入的共同特征就是间隔短, 一个阈值全覆盖。
+const RUSH_MS = 340;
+let lastNavAt = 0, rushT = 0;
+function markRush(force) {
+  const now = Date.now();
+  const rushing = force || (now - lastNavAt < RUSH_MS);
+  lastNavAt = now;
+  if (rushing) {
+    document.body.dataset.rush = '1';
+    clearTimeout(rushT);
+    // 停手后才落回正常观感; 多留一点余量, 避免刚好卡在阈值上闪一下
+    rushT = setTimeout(() => { delete document.body.dataset.rush; }, RUSH_MS + 180);
+  }
+  return rushing;
+}
 // forward: reveal the next fragment on this slide; only when all are shown advance.
-function next() {
+function next(fast) {
+  markRush(fast);
   const slide = slides[idx];
   if (fragStep < fragTotal(slide)) { fragStep++; applyFrags(slide, fragStep); afterStep(); return; }
   go(idx + 1, 'forward');
 }
 // back: hide the last-shown fragment; if none shown, go to prev slide FULLY revealed.
-function prev() {
+function prev(fast) {
+  markRush(fast);
   const slide = slides[idx];
   if (fragStep > 0) { fragStep--; applyFrags(slide, fragStep); afterStep(); return; }
   go(idx - 1, 'backward');
 }
+// 整页跳: 不管这页还剩几个片段, 直接换页。离开前把本页补全, 这样按 ← 退回来
+// 看到的是"讲完的样子"(go(dir=backward) 的约定), 而不是半截。
+function nextSlide() {
+  markRush(true);
+  const slide = slides[idx];
+  if (fragStep < fragTotal(slide)) { fragStep = fragTotal(slide); applyFrags(slide, fragStep); }
+  go(idx + 1, 'forward');
+}
+function prevSlide() { markRush(true); go(idx - 1, 'backward'); }
 // a same-slide fragment step leaves idx untouched: just re-sync + refresh the console.
 function afterStep() { syncOut(); if (presenterOpen) renderPresenter(); if (magOn) magRefresh(); }
 
@@ -661,9 +694,14 @@ document.addEventListener('keydown', (e) => {
   }
   switch (e.key) {
     case 'ArrowRight': case ' ': case 'PageDown':
-      e.preventDefault(); next(); break;
+      e.preventDefault();
+      // Shift = 整页跳; 长按时浏览器的 keydown repeat 直接进快进
+      if (e.shiftKey) nextSlide(); else next(e.repeat);
+      break;
     case 'ArrowLeft': case 'PageUp':
-      e.preventDefault(); prev(); break;
+      e.preventDefault();
+      if (e.shiftKey) prevSlide(); else prev(e.repeat);
+      break;
     case 'Backspace':
       // return from a data-goto jump (no-op when the stack is empty)
       if (jumpStack.length) { e.preventDefault(); jumpBack(); }
@@ -1169,8 +1207,11 @@ document.addEventListener('click', (e) => {
     if (e.clientX < r.left || e.clientX > r.left + r.width
       || e.clientY < r.top || e.clientY > r.top + r.height) return;
   }
+  // Shift+点击 = 整页跳(鼠标党的 Shift+→): 不想一条一条点出来就按住 Shift 连点
+  if (e.shiftKey) { (e.clientX < r.left + r.width * 0.32) ? prevSlide() : nextSlide(); return; }
   (e.clientX < r.left + r.width * 0.32) ? prev() : next();
 });
+
 
 // --- right-click paging while a pointing tool is up -------------------------
 // With a pen in hand the LEFT button is spent on pointing/interacting, so paging
@@ -1182,7 +1223,7 @@ document.addEventListener('contextmenu', (e) => {
   if (e.target.closest('[data-editor-chrome]')) return;
   e.preventDefault();
   if (anyCardOpen()) { closeImgCard(); closeCitePop(); return; }   // first right-click closes the card
-  e.shiftKey ? prev() : next();
+  e.shiftKey ? prevSlide() : next();
 });
 
 // --- scroll-wheel / trackpad paging (debounced, present-mode only) ---
@@ -1198,10 +1239,14 @@ window.addEventListener('wheel', (e) => {
   if (wheelCooldown) return;
   wheelAccum += e.deltaY;
   if (Math.abs(wheelAccum) < 30) return;           // require a deliberate scroll
-  (wheelAccum > 0) ? next() : prev();
+  // 连滚(上一次翻页在 RUSH_MS 内)= 讲者在快走: 冷却砍到 1/3, 过渡也不放,
+  // 于是"滚三格穿三页"是三下清脆的落位, 而不是排队等三次动画。
+  const rushing = Date.now() - lastNavAt < RUSH_MS;
+  if (e.shiftKey) { (wheelAccum > 0) ? nextSlide() : prevSlide(); }
+  else { (wheelAccum > 0) ? next(rushing) : prev(rushing); }
   wheelAccum = 0;
   wheelCooldown = true;
-  setTimeout(() => { wheelCooldown = false; }, 420);
+  setTimeout(() => { wheelCooldown = false; }, rushing ? 140 : 420);
 }, { passive: false });
 
 // ===========================================================================
@@ -1552,6 +1597,8 @@ helpEl.innerHTML = `
         <dt>${kb('→', 'Space', 'PgDn')}</dt><dd>下一步 / 下一页 next step / slide</dd>
         <dt>${kb('←', 'PgUp')}</dt><dd>上一步 / 上一页 prev step / slide</dd>
         <dt>片段 fragment</dt><dd><code>class="fragment"</code> 逐步显示；全部显示后翻页</dd>
+        <dt>${kb('Shift+→', 'Shift+←')}</dt><dd><b>整页跳</b> whole slide — 跳过本页剩余片段直奔下 / 上一页（Shift+点击、Shift+滚轮同理）</dd>
+        <dt>快进 rush</dt><dd>连打 / 长按 <kbd>→</kbd> 或连点、连滚时<b>不放过渡动画</b>，直接落位；停手约 0.5s 后恢复正常观感</dd>
         <dt>${kb('Home', 'End')}</dt><dd>首页 / 末页</dd>
         <dt>${kb('F')}</dt><dd>全屏 fullscreen</dd>
         <dt>${kb('L')}</dt><dd>激光笔 laser（<b>工作笔</b>：红点同步给观众，左键点<b>正常交互</b>——聚焦 / 引文 / 图片 / 演示按钮；<b>右键翻页</b>，Shift+右键上一页）</dd>
@@ -1564,7 +1611,7 @@ helpEl.innerHTML = `
         <dt>${kb('/')}</dt><dd>搜索标题 search titles</dd>
         <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
         <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
-        <dt>滚轮 wheel</dt><dd>翻页 page（卡片弹出时改为缩放，放大镜开启时改为调倍率）</dd>
+        <dt>滚轮 wheel</dt><dd>翻页 page（连滚=快进，冷却自动缩短；Shift+滚轮=整页跳；卡片弹出时改为缩放，放大镜开启时改为调倍率）</dd>
         <dt>点击 click</dt><dd><b>裸鼠标只翻页</b>（右半下一页 / 左半上一页；按钮与链接仍然可点）。内容交互要拿起<b>激光笔 <kbd>L</kbd></b>：<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>图片</b>=放大成卡片</dd>
         <dt>右键 right-click</dt><dd>拿着指点工具时 = 下一页（Shift+右键 = 上一页；卡片开着时先关卡片）</dd>
         <dt>卡片内 in-card</dt><dd>滚轮缩放 · <kbd>Alt</kbd>+滚轮快挡 · 拖拽平移 · 双击 1×⇄2.5× · <kbd>0</kbd> 复位（<b>只有卡片弹出时才有缩放</b>）</dd>

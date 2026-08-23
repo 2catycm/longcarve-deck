@@ -85,7 +85,8 @@ kicker = ""               # small line above the title
 subtitle = ""             # line under the title
 author = ""               # optional smaller line under subtitle (speaker · affiliation · email)
 notes = ""                # opening speaker notes (audience never sees these)
-theme = ""                # "" | thu | thu-dark | minimal | longcarve
+theme = "longcarve"       # 家族默认 雕龍; 其他: longcarve2 | thu | thu-dark | minimal
+                          # 整行删掉 = 也是 longcarve; 写 "" = Dark-Tech 基础主题
 doc_title = ""            # browser tab title; defaults to a tag-stripped `title`
 """
 
@@ -104,8 +105,17 @@ def load_config(deck_dir: Path) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", cfg["id"]):
         print(f"ERROR: deck.id must match [A-Za-z0-9._-]+ (got {cfg['id']!r})")
         raise SystemExit(2)
-    if cfg.get("theme") and cfg["theme"] not in ("thu", "thu-dark", "minimal", "longcarve"):
-        print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of thu/thu-dark/minimal/longcarve")
+    themes = ("thu", "thu-dark", "minimal", "longcarve", "longcarve2")
+    if cfg.get("theme") and cfg["theme"] not in themes:
+        print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of " + "/".join(themes))
+    # House default: 雕龍 longcarve (best-practices/README.md §0). A deck that never
+    # mentions a theme should look like the house style, not like the bare base
+    # stylesheet. But `theme = ""` written OUT LOUD is a choice — Dark-Tech — and
+    # existing decks made it, so absence and explicit-empty must not be conflated.
+    if "theme" not in cfg:
+        cfg["theme"] = "longcarve"
+        print("deck.theme absent — using house default 雕龍 longcarve"
+              " (write theme = \"\" for Dark-Tech)")
     # [behavior] fragments = "steps" (default, incremental reveal) | "spotlight"
     # (all fragments visible on slide entry; click one to highlight it).
     frag_mode = str(doc.get("behavior", {}).get("fragments", "steps") or "steps")
