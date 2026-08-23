@@ -1,0 +1,10 @@
+[deck]
+id = "dengtan-selfdemo"
+title = "登壇 <span class=\"accent\">Dengtan</span>"
+kicker = "LongCarve Deck · 用它自己讲它自己"
+subtitle = "零依赖、单文件、离线可用的 HTML 演讲框架 —— 你现在看到的这一页，就是它的产物"
+notes = "这份 deck 是引擎的自我介绍，由 CI 每次 push 构建后发到 GitHub Pages。它同时是一次真实的 e2e：能看到这句话，说明构建链路是通的。"
+# theme 整行不写 = 家族默认 雕龍 longcarve
+
+[behavior]
+fragments = "spotlight"

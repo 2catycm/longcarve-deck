@@ -1,0 +1,60 @@
+<!-- 论点页:先证明产物形态,再谈能力。这一页的所有数字都能被读者当场验证。 -->
+<section class="slide" data-title="你在读的是一个文件">
+  <h2>你现在打开的不是一个网站，是一个文件</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li>右键「另存为」，拿到的 <code>index.html</code> 断网双击照样能讲
+          <span class="cite">[README.md §设计原则]</span></li>
+        <li>主题、KaTeX、highlight.js、mermaid、字体（base64）全部在构建期内联进这一个文件
+          <span class="cite">[build.py §6.1 构建流程]</span></li>
+        <li>运行时是两个 vanilla ES module：<code>deck.js</code> + <code>editor.js</code>，没有框架
+          <span class="cite">[runtime/deck.js, runtime/editor.js]</span></li>
+        <li>所以它能进邮件附件、进论文补充材料、进十年后还打得开的归档
+          <span class="cite">[README.md §设计原则]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <div class="two">
+        <div class="kpi"><div class="kpi-num">1</div>个文件</div>
+        <div class="kpi"><div class="kpi-num">0</div>次网络请求</div>
+        <div class="kpi"><div class="kpi-num">0</div>个运行时依赖</div>
+        <div class="kpi"><div class="kpi-num">e</div>按一下进编辑器</div>
+      </div>
+      <p class="note">这四个数字是它与 reveal.js / Slidev / 各类 AI PPT 站点的全部分歧所在，
+        后面几页逐个交代代价。</p>
+    </div>
+  </div>
+  <p class="takeaway">👉 单文件不是洁癖，是**可归档**：一份讲稿的寿命应该比它的构建工具链更长。</p>
+  <aside class="notes">开场 30 秒。如果观众是从 GitHub Pages 点进来的，提醒他们这份页面本身就是 CI 产物。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="构建链路">
+  <h2>一条命令：目录进，单文件出</h2>
+  <div class="cols">
+    <div class="col">
+      <pre data-line-steps="1|2|3|all"><code class="language-bash"># 讲稿是一个目录,不是一个 webapp
+python3 build.py --deck selfdemo
+# 产物: selfdemo/index.html (单文件, 离线)
+python3 qa_smoke.py --deck selfdemo</code></pre>
+      <ul>
+        <li>引擎在仓根，讲稿在 <code>&lt;deck&gt;/</code>：<code>deck.toml</code>（必填 <code>id</code>/<code>title</code>）+ <code>sections/*.html</code>
+          <span class="cite">[SPEC.md 讲稿目录形状]</span></li>
+        <li>引擎里不许出现任何具体讲稿的信息——换话题只换 <code>--deck</code>
+          <span class="cite">[build.py 模块 docstring]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <pre class="mermaid">
+flowchart TB
+  A["deck.toml"] --> B["build.py"]
+  C["sections/*.html"] --> B
+  D["runtime/ + vendor/"] --> B
+  E["edits.json (人在浏览器里改的)"] --> B
+  B --> F["index.html<br/>单文件 · 离线 · 可编辑"]
+</pre>
+      <figcaption class="cite" style="text-align:center">构建链路（示意，自绘） <span class="cite">[README.md §6.1]</span></figcaption>
+    </div>
+  </div>
+  <p class="takeaway">👉 「一场讲演 = 一个目录」这条契约，是它没有被做成前端工程的原因。</p>
+</section>

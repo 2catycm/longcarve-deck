@@ -1,0 +1,103 @@
+# 用引擎自己构建自我介绍讲稿, 发到 GitHub Pages。
+#
+# 为什么需要这条流水线: GitHub 不渲染仓库里的 HTML(github-markup 只认
+# .md/.rst/.adoc 之类, README.html 会被当源码展示, raw 又强制 text/plain),
+# 所以「用自己的引擎展示自己」只能走 Pages。README.md 留在首页负责被查、
+# 被搜、被 AI 读; Pages 那份负责被讲。
+#
+# 顺带得到一个真闸门: 每次 push 都在干净机器上跑一遍 build + qa_smoke,
+# 比任何单元测试都更接近「上台前那一刻」。
+name: pages
+
+on:
+  push:
+    branches: [main]
+    # 引擎、讲稿、依赖清单变了才重发; 纯文档改动不必占用 Pages 部署额度。
+    paths:
+      - 'build.py'
+      - 'runtime/**'
+      - 'vendor/**'
+      - 'src/**'
+      - 'selfdemo/**'
+      - 'qa_smoke.py'
+      - 'package*.json'
+      - 'vite.config.js'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同时只允许一个部署在跑; 排队中的旧 run 直接取消。
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      # 首选路径: Vite 把 katex/hljs/mermaid 打成一个 dist/deps.js。
+      # 拿不到 npm 也不算失败 —— vendor/ 里有这三个库的离线归档,
+      # build.py 会自己退回去(见 build.py: asset() / vendor_js())。
+      # 仓里的 .npmrc 指向 npmmirror(国内开发机需要), CI 走官方源。
+      - name: Bundle third-party deps (optional)
+        continue-on-error: true
+        run: |
+          npm ci --registry=https://registry.npmjs.org
+          npm run deps
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # qa_smoke.py 找 playwright 缓存里的 chromium(见 qa_smoke.py: cache_roots)。
+      - name: Install headless chromium
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Build the deck
+        run: python3 build.py --deck selfdemo
+
+      # 15/15 才算能上台。这一步失败就不发布, 线上那份永远是过闸门的版本。
+      - name: Gate (qa_smoke)
+        run: python3 qa_smoke.py --deck selfdemo --skip-build
+
+      # 产物是单文件, 所以「站点」就是这一个 index.html。
+      # .nojekyll: 别让 Jekyll 碰它(下划线开头的资源会被吃掉)。
+      - name: Assemble the site
+        run: |
+          mkdir -p _site
+          cp selfdemo/index.html _site/index.html
+          if [ -d selfdemo/assets ]; then cp -r selfdemo/assets _site/assets; fi
+          touch _site/.nojekyll
+          ls -lh _site
+
+      # enablement: true —— 第一次跑会自己把 Pages 打开, 不需要先去 Settings 点。
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

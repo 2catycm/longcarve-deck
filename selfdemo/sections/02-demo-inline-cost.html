@@ -1,0 +1,158 @@
+<!-- 护城河页:方法本身的演示。状态全部交给 LCDemo(见 DEMO_STATE.md),
+     所以演讲者点一下,观众窗口画出同一帧。派生量(体积/占比/损失)一律现算。 -->
+<section class="slide" id="demo-inline-cost" data-title="演示 · 单文件的代价">
+  <h2>「全部内联」到底贵在哪：自己点掉一样，看体积和能力同时掉下去</h2>
+
+  <style>
+    #demo-inline-cost .ic-wrap { display: flex; gap: 18px; align-items: stretch; margin-top: 2px; }
+    #demo-inline-cost .ic-left { flex: 1.05; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+    #demo-inline-cost .ic-right { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+    #demo-inline-cost .ic-ctrl { display: flex; flex-wrap: wrap; gap: 8px 10px; }
+    #demo-inline-cost .ic-btn { font-size: 14px; padding: 5px 12px; border-radius: 8px; cursor: pointer;
+      border: 1px solid rgba(127,127,127,.42); background: rgba(127,127,127,.10); font-weight: 600;
+      font-family: inherit; transition: background .18s, border-color .18s, opacity .18s; }
+    #demo-inline-cost .ic-btn[data-on="1"] { background: rgba(200,72,47,.22); border-color: rgba(200,72,47,.66); }
+    #demo-inline-cost .ic-btn[data-on="0"] { opacity: .55; text-decoration: line-through; }
+    #demo-inline-cost .ic-bar { display: flex; height: 30px; border-radius: 8px; overflow: hidden;
+      border: 1px solid rgba(127,127,127,.35); background: rgba(127,127,127,.08); }
+    #demo-inline-cost .ic-seg { display: flex; align-items: center; justify-content: center;
+      font-size: 11.5px; font-weight: 700; letter-spacing: .02em; white-space: nowrap; overflow: hidden;
+      transition: flex-grow .45s ease, opacity .3s; color: #14100e; }
+    #demo-inline-cost .ic-seg-base { background: #8d8578; }
+    #demo-inline-cost .ic-seg-katex { background: #d9a441; }
+    #demo-inline-cost .ic-seg-fonts { background: #b9873a; }
+    #demo-inline-cost .ic-seg-hljs { background: #6f9e7a; }
+    #demo-inline-cost .ic-seg-mermaid { background: #c8482f; color: #fdf6ec; }
+    #demo-inline-cost .ic-total { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 15px; }
+    #demo-inline-cost .ic-total b { font-size: 25px; }
+    #demo-inline-cost .ic-pane { border: 1px solid rgba(127,127,127,.3); border-radius: 9px; padding: 8px 11px;
+      font-size: 13.5px; line-height: 1.5; }
+    #demo-inline-cost .ic-pane h4 { margin: 0 0 5px; font-size: 12.5px; letter-spacing: .06em;
+      opacity: .72; font-weight: 700; font-family: inherit; }
+    #demo-inline-cost .ic-loss { margin: 0; padding-left: 1.1em; }
+    #demo-inline-cost .ic-loss li { padding: 1px 0; }
+    #demo-inline-cost .ic-ok { opacity: .62; font-style: italic; }
+    #demo-inline-cost .ic-note { font-size: 12.5px; opacity: .74; }
+  </style>
+
+  <div class="ic-wrap">
+    <div class="ic-left">
+      <div class="ic-ctrl">
+        <button class="ic-btn" id="ic-katex" type="button" data-on="1">KaTeX 引擎</button>
+        <button class="ic-btn" id="ic-fonts" type="button" data-on="1">KaTeX 字体（base64）</button>
+        <button class="ic-btn" id="ic-hljs" type="button" data-on="1">highlight.js</button>
+        <button class="ic-btn" id="ic-mermaid" type="button" data-on="1">mermaid</button>
+        <button class="ic-btn" id="ic-reset" type="button">↺ 全开</button>
+      </div>
+      <div class="ic-bar" id="ic-bar"></div>
+      <div class="ic-total" id="ic-total"></div>
+      <div class="ic-note" id="ic-note"></div>
+    </div>
+    <div class="ic-right">
+      <div class="ic-pane"><h4>省下体积的代价</h4><ul class="ic-loss" id="ic-loss"></ul></div>
+      <div class="ic-pane"><h4>为什么不做成 CDN 外链</h4>
+        一旦外链，断网 / 十年后 / 审稿人的隔离网络里就打不开了；而单文件的代价是**一次性**的
+        ——4.6 MB 拷进 U 盘不心疼，讲到一半加载不出公式才心疼。
+        <span class="cite">[README.md §设计原则]</span></div>
+      <p class="note">字体那一项的税是算得出来的：base64 把 $n$ 字节变成
+        $\lceil n/3 \rceil \cdot 4$ 字节，加上换行约 $1.37\times$ ——
+        这行公式本身也是 KaTeX 现场排的。
+        <span class="cite">[build.py §6.1 第 3 步]</span></p>
+    </div>
+  </div>
+
+  <p class="takeaway">👉 mermaid 一个库就占掉产物的四分之三。知道这件事，才谈得上「这页图值不值得用流程图画」。</p>
+
+  <aside class="notes">⏱ 约 90 秒，这是全场唯一必须动手的一页。
+    脚本：①先点掉 mermaid——体积条塌掉一大截，右侧立刻列出「流程图退化成纯文本」；
+    ②再点掉 KaTeX 字体——提醒观众这一项是 woff2 转 base64，涨了约 37%，这是内联的固定税；
+    ③全部点掉，指着剩下的骨架说「这才是引擎自己的重量」；④点「全开」回到出厂状态。
+    诚实边界：数字取自本仓 vendor/ 的实际文件大小（du -sk），base64 按 ×1.37 估算，
+    骨架含 runtime + 全部主题 + 本讲稿 sections，是量级而非逐字节对账。</aside>
+
+  <script>
+  // 真相只在 state 里:四个开关。体积、占比、损失清单全部是它的纯函数(DEMO_STATE.md §派生量不进 state)。
+  LCDemo('demo-inline-cost', {
+    state: { katex: true, fonts: true, hljs: true, mermaid: true },
+    render: function (root, s) {
+      // vendor/ 实测 KB(du -sk);字体按 base64 膨胀 ×1.37 计入。
+      var PARTS = [
+        { key: 'base',    cls: 'ic-seg-base',    kb: 420,  label: '骨架', on: true },
+        { key: 'katex',   cls: 'ic-seg-katex',   kb: 294,  label: 'KaTeX', on: s.katex },
+        { key: 'fonts',   cls: 'ic-seg-fonts',   kb: 362,  label: '字体', on: s.fonts },
+        { key: 'hljs',    cls: 'ic-seg-hljs',    kb: 127,  label: 'hljs', on: s.hljs },
+        { key: 'mermaid', cls: 'ic-seg-mermaid', kb: 3482, label: 'mermaid', on: s.mermaid }
+      ];
+      var total = 0, i;
+      for (i = 0; i < PARTS.length; i++) if (PARTS[i].on) total += PARTS[i].kb;
+
+      var bar = root.querySelector('#ic-bar');
+      bar.textContent = '';
+      for (i = 0; i < PARTS.length; i++) {
+        var p = PARTS[i];
+        if (!p.on) continue;
+        var seg = document.createElement('div');
+        seg.className = 'ic-seg ' + p.cls;
+        seg.style.flexGrow = String(p.kb);
+        seg.style.flexBasis = '0';
+        var share = Math.round(p.kb / total * 100);
+        seg.textContent = share >= 7 ? (p.label + ' ' + share + '%') : '';
+        seg.title = p.label + ' ≈ ' + p.kb + ' KB';
+        bar.appendChild(seg);
+      }
+
+      var mb = (total / 1024).toFixed(2);
+      root.querySelector('#ic-total').innerHTML =
+        'index.html ≈ <b>' + mb + ' MB</b>　（全开 ≈ 4.6 MB；本页产物实测 4.7 MB）';
+
+      var LOSS = [
+        { on: !s.katex,   t: '行内与块级公式退回原始 <code>$…$</code> 文本' },
+        { on: !s.fonts,   t: '公式仍排版，但字形回落到系统字体，断网时更明显' },
+        { on: !s.hljs,    t: '代码块变成无高亮的等宽文本（行步进仍在）' },
+        { on: !s.mermaid, t: '<code>&lt;pre class="mermaid"&gt;</code> 原样显示成流程图源码' }
+      ];
+      var ul = root.querySelector('#ic-loss');
+      ul.textContent = '';
+      var any = false;
+      for (i = 0; i < LOSS.length; i++) {
+        if (!LOSS[i].on) continue;
+        any = true;
+        var li = document.createElement('li');
+        li.innerHTML = LOSS[i].t;
+        ul.appendChild(li);
+      }
+      if (!any) {
+        var okli = document.createElement('li');
+        okli.className = 'ic-ok';
+        okli.textContent = '全开：公式、代码高亮、流程图、离线字体都在。';
+        ul.appendChild(okli);
+      }
+
+      root.querySelector('#ic-note').innerHTML = s.mermaid
+        ? 'mermaid 占 <b>' + Math.round(3482 / total * 100) + '%</b> —— 一个只在少数页用到的库，扛走了大半个产物。'
+        : '关掉 mermaid，产物立刻回到 <b>1 MB 级</b>：这就是「这页图要不要用流程图」的真实代价。';
+
+      // 受控组件:按钮的视觉状态由 state 决定,不由点击事件直接改(DEMO_STATE.md 铁律二/三)。
+      var KEYS = ['katex', 'fonts', 'hljs', 'mermaid'];
+      for (i = 0; i < KEYS.length; i++) {
+        root.querySelector('#ic-' + KEYS[i]).dataset.on = s[KEYS[i]] ? '1' : '0';
+      }
+    },
+    wire: function (root, api) {
+      var KEYS = ['katex', 'fonts', 'hljs', 'mermaid'];
+      KEYS.forEach(function (k) {
+        root.querySelector('#ic-' + k).addEventListener('click', function (e) {
+          e.stopPropagation();
+          var patch = {};
+          patch[k] = !api.state[k];
+          api.set(patch);
+        });
+      });
+      root.querySelector('#ic-reset').addEventListener('click', function (e) {
+        e.stopPropagation();
+        api.reset();
+      });
+    }
+  });
+  </script>
+</section>

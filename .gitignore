@@ -26,3 +26,6 @@ dist/
 # 导出产物：pptx / pdf / 截图，跟 index.html 一样不进仓
 */*.pptx
 */*.pdf
+
+# GitHub Pages 的站点组装目录，由 .github/workflows/pages.yml 在 CI 里生成
+_site/

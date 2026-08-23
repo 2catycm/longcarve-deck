@@ -1,5 +1,18 @@
 # 登壇 Dengtan · LongCarve Deck
 
+[![pages](https://github.com/2catycm/longcarve-deck/actions/workflows/pages.yml/badge.svg)](https://github.com/2catycm/longcarve-deck/actions/workflows/pages.yml)
+
+> ### ▶ [在浏览器里看它自己讲自己](https://2catycm.github.io/longcarve-deck/)
+>
+> 那一页就是本引擎的产物(讲稿在 `selfdemo/`,CI 每次 push 后 `build.py` 构建 +
+> 过 `qa_smoke.py` 闸门才发布)。其中一页可以动手:点掉 mermaid / KaTeX,当场看
+> 产物体积与能力一起掉下去。进去后按 `?` 看键位,按 `e` 进浏览器内编辑器。
+>
+> **为什么不是 `README.html`**:GitHub 不渲染仓库里的 HTML(github-markup 只认
+> `.md` / `.rst` / `.adoc` 之类),`README.html` 会被当源码展示,`raw` 又强制
+> `text/plain`。所以 README 留在这里负责**被查**(Ctrl+F、diff、被搜索引擎与 AI
+> 读),Pages 那份负责**被讲**。
+
 > *登坛而讲。* 论文讲演用的幻灯片工具,属于 **雕龍 LongCarve** 论文工程体系。
 > 家族里 [點睛](https://github.com/2catycm/longcarve-figures) 管论文里的图,
 > 本仓管上台讲的那一套。
@@ -21,7 +34,7 @@
 ## 1. 快速开始
 
 本仓是**引擎**，讲稿是**内容**，两者分离：引擎在仓根（`build.py` / `runtime/` /
-`vendor/`），每一场讲演是一个自带 `deck.toml` 的目录（`example/`，或论文仓里的
+`vendor/`），每一场讲演是一个自带 `deck.toml` 的目录（`example/`、`selfdemo/`，或论文仓里的
 `talks/<日期>-<主题>/`）。引擎里**不放任何具体讲稿的信息**。
 
 ```bash
@@ -30,6 +43,7 @@ python3 qa_smoke.py
 
 # 构建某一场讲演（生成 <deck>/index.html）
 python3 build.py --deck example
+python3 build.py --deck selfdemo          # 引擎的自我介绍,就是线上 Pages 那一份
 python3 build.py --deck ../../talks/0818-xxx
 
 # 方式一：直接打开（离线，file:// 可用）
@@ -556,6 +570,8 @@ deck/                         # ← 引擎（本仓）
 │   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
 │   └── print.css             # 打印/PDF
 ├── vendor/                   # katex / hljs / mermaid（构建期内联源）
+├── .github/workflows/pages.yml  # CI：构建 selfdemo/ + 过闸门 → 发 GitHub Pages
+├── selfdemo/                 # ← 引擎的自我介绍讲稿（线上 Pages 就是它的产物）
 └── example/                  # ← 一场「讲演」的形状（这一份是引擎自检页）
     ├── deck.toml             # 必填 id/title；标题页与命名空间的唯一来源
     ├── sections/*.html       # 内容片段（按名排序自动收录）
