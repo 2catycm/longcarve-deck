@@ -128,17 +128,26 @@ def load_config(deck_dir: Path) -> dict:
     return cfg
 
 
-TITLE_DECO = (
-    '  <div class="title-deco" aria-hidden="true">'
-    "@@ -1,3 +1,3 @@\n"
-    "-  noisy boilerplate\n"
-    "+  refined text\n"
-    "+  completed context</div>"
-)
+def title_deco(cfg: dict) -> str:
+    """标题页左下的等宽装饰块，内容由 deck.toml 的 `deco` 给。
+
+    这里原来硬编码着一段 `@@ -1,3 +1,3 @@ / - noisy boilerplate / + refined text`
+    —— 那是 UltraX 那场讲稿的构思(用 diff 表达「改写」), 被写进了引擎, 于是每一份
+    deck 的封面都替 UltraX 讲了一遍它的故事。引擎不该有内容主张: 缺省不画,
+    要画由 deck 自己写。`white-space: pre` 已经在主题里, 所以原样插入即可
+    (与 title / kicker 一致, 不转义, 允许作者放 span)。
+    """
+    text = str(cfg.get("deco", "") or "").strip("\n")
+    if not text:
+        return ""
+    return '  <div class="title-deco" aria-hidden="true">' + text + "</div>"
 
 
 def title_slide(cfg: dict) -> str:
-    out = ['<section class="slide title active" data-title="Title">', TITLE_DECO]
+    out = ['<section class="slide title active" data-title="Title">']
+    deco = title_deco(cfg)
+    if deco:
+        out.append(deco)
     if cfg.get("kicker"):
         out.append(f'  <div class="kicker">{cfg["kicker"]}</div>')
     out.append(f'  <h1>{cfg["title"]}</h1>')

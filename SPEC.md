@@ -8,7 +8,7 @@
 
 ```
 talks/<date>-<topic>/
-├── deck.toml        # 唯一的自我命名处：deck.id / title / kicker / subtitle / notes / theme
+├── deck.toml        # 唯一的自我命名处：deck.id / title / kicker / subtitle / notes / deco / theme
 ├── BRIEF.md         # 本场目标、受众、时长、什么算讲成功
 ├── OUTLINE.md       # 问题驱动的大纲（先列研究问题，再填论据）
 ├── SOURCES.md       # 一手论文（citekey）、图表 ↔ 文件名映射、本场引用缩写

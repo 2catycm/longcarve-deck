@@ -6,6 +6,13 @@ subtitle = "这一份不是演讲稿，是给 build.py / runtime 的自检页：
 notes = "跑 python3 build.py --deck example 后打开，按 l 开激光笔、点要点看聚焦是否生效，公式与流程图是否渲染。"
 theme = "longcarve"   # 引擎自带示例走家族默认(雕龍); "" = Dark-Tech
 
+# 标题页左下的等宽装饰块。引擎缺省不画 —— 这里放的是这份 deck 自己的事:
+# 两条命令 + 两道闸门。不写 deco 就没有这块, 别再让引擎替某场讲稿说话。
+deco = """
+$ python3 build.py   --deck example
+$ python3 qa_smoke.py --deck example
+  15/15 checks · 0 JS errors"""
+
 # 家族默认讲法是聚焦优先(best-practices/README.md §1)。引擎自带的示例必须演示默认值,
 # 否则新 agent 抄走的就是「动画阻挡翻页」那一套。要看逐条 reveal 才改成 "steps"。
 [behavior]
