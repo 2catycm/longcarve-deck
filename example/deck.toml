@@ -3,5 +3,10 @@ id = "example"
 title = "登壇 <span class=\"accent\">·</span> 引擎自检"
 kicker = "LongCarve Deck · smoke test"
 subtitle = "这一份不是演讲稿，是给 build.py / runtime 的自检页：fragment、代码步进、KaTeX、Mermaid、命名布局各测一遍"
-notes = "跑 python3 build.py --deck example 后打开，逐个按空格看动画是否推进、公式与流程图是否渲染。"
+notes = "跑 python3 build.py --deck example 后打开，按 l 开激光笔、点要点看聚焦是否生效，公式与流程图是否渲染。"
 theme = "longcarve"   # 引擎自带示例走家族默认(雕龍); "" = Dark-Tech
+
+# 家族默认讲法是聚焦优先(best-practices/README.md §1)。引擎自带的示例必须演示默认值,
+# 否则新 agent 抄走的就是「动画阻挡翻页」那一套。要看逐条 reveal 才改成 "steps"。
+[behavior]
+fragments = "spotlight"

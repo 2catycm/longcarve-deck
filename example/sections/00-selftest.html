@@ -1,12 +1,22 @@
-<section class="slide" data-title="Fragment 自检">
-  <h2>按空格应该看到三条依次出现，第三条变红</h2>
+<section class="slide" data-title="聚焦自检">
+  <h2>默认讲法是聚焦:一进页全都在,按 <code>l</code> 开激光笔,点哪条亮哪条</h2>
   <ul>
-    <li class="fragment">第一条 · 默认淡入 <span class="cite">[SPEC.md §动画与交互]</span></li>
-    <li class="fragment fade-up">第二条 · 从下方淡入上移 <span class="cite">[SPEC.md §动画与交互]</span></li>
-    <li class="fragment highlight-red">第三条 · 出现时变红 <span class="cite">[SPEC.md §动画与交互]</span></li>
+    <li class="fragment">要点都是 <code>.fragment</code> —— <b>聚焦只认 <code>.fragment</code></b>,
+      普通 <code>&lt;li&gt;</code> 点了没反应 <span class="cite">[runtime/deck.js setSpotlight]</span></li>
+    <li class="fragment">点第二次同一条 = 取消;点空白 = 清掉聚焦而<b>不翻页</b>
+      <span class="cite">[best-practices/NAVIGATION.md]</span></li>
+    <li class="fragment">聚焦是<b>视图状态</b>,会同步到观众窗口 —— 台上点亮哪条,投影就亮哪条
+      <span class="cite">[runtime/deck.js post spotlight]</span></li>
+    <li class="fragment">要翻页不用等任何动画:<code>→</code> 直接走,<code>Shift+→</code> 整页跳,
+      连按进入快进 <span class="cite">[best-practices/NAVIGATION.md]</span></li>
   </ul>
-  <p class="takeaway">👉 隐藏用 opacity/transform，所以三步之间版面不跳动。</p>
-  <aside class="notes">如果一次全出现，说明 fragment 逻辑或 x-transitions.css 没内联进来。</aside>
+  <p class="note">这一页也是自检:如果点要点没有高亮,先看 <code>deck.toml</code> 是不是漏了
+    <code>[behavior] fragments = "spotlight"</code>,再看激光笔开没开(裸鼠标只翻页)。</p>
+  <p class="takeaway">👉 动画不是默认;<b>聚焦</b>才是。逐条 reveal 只留给「顺序本身是内容」的页。</p>
+  <aside class="notes">
+    引擎自带示例必须演示家族默认值。之前这页写的是「按空格看三条依次出现」,
+    在 steps 模式下前两条被 opacity 藏住, 页面看起来是空的 —— 既难看又教错了做法。
+  </aside>
 </section>
 
 <section class="slide layout-two-cols" data-title="布局 + KaTeX 自检">
