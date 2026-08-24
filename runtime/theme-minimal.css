@@ -31,6 +31,8 @@
   --accent-2:  #1d4ed8;
   --accent-3:  #0f766e;
   --danger:    #dc2626;
+  --ink-strong: var(--ink);   /* 亮底: 最亮的墨就是墨(基座默认 #fff 是暗底假设) */
+  --chrome-scrim: rgba(255,255,255,.8);
 
   /* sans-serif headings for the clean minimal look */
   --font-sans: ui-sans-serif, "Inter", "Segoe UI", "Helvetica Neue", Arial,

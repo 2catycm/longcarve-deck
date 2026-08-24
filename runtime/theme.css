@@ -16,6 +16,13 @@
   --accent-2:  #38bdf8;   /* cyan — secondary */
   --accent-3:  #34d399;   /* green — positive */
   --danger:    #f87171;   /* red — negative/contradict */
+  /* 「最亮的墨」: 标题 / strong / 公式块这类要压过正文的字。暗底下是纯白;
+     亮底主题(金石留白、minimal、thu)必须把它改成 var(--ink), 否则白字落在
+     米白纸上完全看不见。新主题只改这一个变量, 不用逐条覆盖 color。 */
+  --ink-strong: #fff;
+  /* chrome(页码、返回、快捷键提示)背后的那层半透明底。deck.js 注入的样式排在
+     主题表之后, 主题表按同等特异性覆盖不掉 —— 所以走变量, 亮底改这一行即可。 */
+  --chrome-scrim: rgba(12,16,23,.6);
 
   /* type */
   --font-sans: "Iowan Old Style", "Charter", "Palatino", ui-sans-serif,
@@ -82,7 +89,7 @@ html, body {
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -.01em;
-  color: #fff;
+  color: var(--ink-strong);
   margin-bottom: .7em;
   padding-bottom: .35em;
   position: relative;
@@ -107,7 +114,7 @@ html, body {
 .slide li { margin: .5em 0; }
 .slide li::marker { color: var(--accent); }
 .slide p { margin: .5em 0; }
-.slide strong { color: #fff; }
+.slide strong { color: var(--ink-strong); }
 .slide em { color: var(--accent); font-style: italic; }
 .slide code {
   font-family: var(--font-mono);
@@ -163,7 +170,7 @@ html, body {
   border-radius: 0 10px 10px 0;
   font-size: .95em;
   font-weight: 600;
-  color: #fff;
+  color: var(--ink-strong);
 }
 
 /* ---------- KPI big-stat ---------- */
@@ -220,7 +227,7 @@ html, body {
   background: var(--bg-2);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  color: #fff;
+  color: var(--ink-strong);
 }
 .eq .cite { display: block; margin-top: .5em; }
 
@@ -240,7 +247,7 @@ html, body {
   border-left: 5px solid var(--accent-2);
   border-radius: 0 var(--radius) var(--radius) 0;
   font-size: 1.05em;
-  color: #fff;
+  color: var(--ink-strong);
   margin: .4em 0;
 }
 .q::before {
@@ -328,7 +335,7 @@ td strong { color: var(--accent-3); }
   font-weight: 800;
   line-height: 1.14;
   letter-spacing: -.02em;
-  color: #fff;
+  color: var(--ink-strong);
   max-width: 16ch;
   text-wrap: balance;
 }
@@ -393,7 +400,7 @@ td strong { color: var(--accent-3); }
   font-size: 14px;
   color: var(--ink-faint);
   z-index: 100;
-  background: rgba(12,16,23,.6);
+  background: var(--chrome-scrim);
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
@@ -446,12 +453,10 @@ body.laser-on, body.zhiyue-on { cursor: none; }
 /* ---- KaTeX: inherit theme ink; size block equations to the .eq box ---- */
 .katex { color: inherit; }
 .eq .katex,
-.eq .katex-display { font-size: 1em; margin: 0; color: #fff; }
+.eq .katex-display { font-size: 1em; margin: 0; color: var(--ink-strong); }
 .eq .katex-display > .katex { white-space: normal; }
 .eq[data-tex-done] { line-height: 1.1; }
-/* light themes: block-equation ink follows theme (overridden by scoped theme css if needed) */
-[data-theme="thu"] .eq .katex,
-[data-theme="minimal"] .eq .katex { color: var(--ink); }
+/* 亮底主题不用在这里登记: .eq 的墨色走 --ink-strong, 主题改变量就够了。 */
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: .15em 0; }
 
 /* ---- highlight.js code blocks: <pre><code class="language-xxx"> ---- */

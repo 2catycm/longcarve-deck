@@ -23,6 +23,8 @@
   --accent-2:  #a21caf;   /* plum/fuchsia — secondary */
   --accent-3:  #0d9488;   /* teal — positive */
   --danger:    #dc2626;   /* red — negative */
+  --ink-strong: var(--ink);   /* 亮底: 最亮的墨就是墨(基座默认 #fff 是暗底假设) */
+  --chrome-scrim: rgba(255,255,255,.7);
   /* signature gradient reused everywhere */
   --thu-grad:  linear-gradient(100deg, #4a0d5c 0%, #660874 32%, #a21caf 68%, #c026d3 100%);
   --thu-glow:  rgba(102,8,116,.28);

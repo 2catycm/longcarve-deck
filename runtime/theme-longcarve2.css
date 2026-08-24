@@ -24,6 +24,11 @@
   --accent-2:  #2f5f6e;   /* 石青 */
   --accent-3:  #5d7a4a;   /* 苔绿 */
   --danger:    #a8261a;
+  /* 亮底主题必须把「最亮的墨」拉回墨色 —— 基座默认是 #fff(暗底假设),
+     不改这一行的话标题、strong、公式块会变成白字压在宣纸上, 完全看不见。 */
+  --ink-strong: var(--ink);
+  /* chrome 的半透明底: 亮底用纸白, 不然那几颗 chrome 会是黑药丸压在宣纸上 */
+  --chrome-scrim: rgba(255,255,255,.62);
   --lc2-seal:  rgba(184,50,31,.10);
   --lc2-grad:  linear-gradient(96deg, #b8321f 0%, #d4562f 46%, #2f5f6e 100%);
   --font-serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC",
@@ -209,8 +214,14 @@
 }
 [data-theme="longcarve2"] .slide.title h1 .accent {
   color: var(--accent);
-  /* 朱砂横杠压在字下面, 像批红 */
-  background: linear-gradient(180deg, transparent 62%, rgba(184,50,31,.22) 62%);
+  /* 基座给 .accent 上了渐变裁字(background-clip:text + color:transparent),
+     这里必须把裁字关掉, 否则下面这条批红横杠会被裁成字形, 看着像一团粉块。 */
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  /* 朱砂横杠压在字下面, 像批红。只留一道细杠 —— 早先那版是从 62% 一路刷到底,
+     accent 只有一两个字(甚至一个「·」)时就糊成一块粉方块。 */
+  background: linear-gradient(180deg,
+    transparent 76%, rgba(184,50,31,.34) 76%, rgba(184,50,31,.34) 88%, transparent 88%);
 }
 [data-theme="longcarve2"] .slide.title .kicker {
   color: var(--accent-2);
@@ -218,6 +229,12 @@
   text-transform: uppercase;
 }
 [data-theme="longcarve2"] .slide.title .subtitle { color: var(--ink-dim); }
+/* 封面左下的 diff 装饰: 基座那套 ink-faint + opacity .55 是给暗底调的,
+   落在宣纸上淡到几乎没有 —— 这里加深并收掉透明度。 */
+[data-theme="longcarve2"] .slide.title .title-deco {
+  color: var(--ink-dim);
+  opacity: .78;
+}
 /* 右下角的大印:空心方框 + 内圈, 不写字, 免得跟讲稿内容打架 */
 [data-theme="longcarve2"] .slide.title::after {
   content: "";
@@ -233,9 +250,8 @@
 [data-theme="longcarve2"] #deck-progress { background: var(--lc2-grad); }
 [data-theme="longcarve2"] #deck-counter {
   color: var(--ink-faint);
-  background: rgba(255,255,255,.55);
   border: 1px solid var(--line);
-  border-radius: 2px;
+  border-radius: 2px;   /* 底色走 --chrome-scrim, 这里不再单独写 background */
 }
 [data-theme="longcarve2"] #deck-counter b { color: var(--accent); }
 [data-theme="longcarve2"] .badge {

@@ -803,7 +803,7 @@ backStyle.textContent = `
 #deck-back {
   position: fixed; right: 18px; bottom: 46px; z-index: 100;
   font-family: var(--font-mono, monospace); font-size: 13px; cursor: pointer;
-  color: var(--ink, #e8edf5); background: rgba(12,16,23,.72);
+  color: var(--ink, #e8edf5); background: var(--chrome-scrim, rgba(12,16,23,.72));
   border: 1px solid var(--accent, #f0b429); border-radius: 999px;
   padding: 6px 14px; opacity: .85; transition: opacity .2s;
 }
@@ -1568,7 +1568,7 @@ html.editing #deck-help { display: none !important; }
 #deck-help-hint {
   position: fixed; left: 16px; bottom: 14px; z-index: 100;
   font-family: var(--font-mono, monospace); font-size: 12px;
-  color: var(--ink-faint, #64748b); background: rgba(12,16,23,.55);
+  color: var(--ink-faint, #64748b); background: var(--chrome-scrim, rgba(12,16,23,.55));
   border: 1px solid var(--line, #263145); border-radius: 999px;
   padding: 4px 10px; cursor: pointer; opacity: .72; transition: opacity .2s, color .2s;
   user-select: none;
