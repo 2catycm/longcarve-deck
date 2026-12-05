@@ -41,6 +41,9 @@
 # 自检：构建 + headless 渲染 + 特性断言 + 编辑器交互自检（无需 npm/pip 安装）
 python3 qa_smoke.py
 
+# serve.py 的看板地址解析 / 批注回链单测（不连真看板）
+python3 -m unittest discover -s tests
+
 # 构建某一场讲演（生成 <deck>/index.html）
 python3 build.py --deck example
 python3 build.py --deck selfdemo          # 引擎的自我介绍,就是线上 Pages 那一份
@@ -375,9 +378,11 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 建卡走的是 board 的 REST API，所以卡片天然进 `revision_plan/cards/`，
 和其它任务卡同一套优先级与流程。
 
-环境变量（`serve.py` 读）：`LC_BOARD_API`（默认 `http://127.0.0.1:8787`）、
-`LC_BOARD_GROUP`（默认 `90_inbox`）。`serve.py` 默认绑 `0.0.0.0`
-（讲演常常要用另一台机器/手机打开），端口默认 `8420`。
+看板地址（`serve.py` 读，优先级从高到低）：`--board-api`、`LC_BOARD_API`、
+`BOARD_PORT`（与 `board.sh` 共用，缺省 8787）；卡片分组用 `--board-group` /
+`LC_BOARD_GROUP`（默认 `90_inbox`）。批注卡片会带 `artifact:deck:<id>`、组件锚点，
+以及浏览器地址栏给出的「打开讲稿 pN」回链（`file://` 打开时没有可用 URL，只留锚点）。
+`serve.py` 默认绑 `0.0.0.0`（讲演常常要用另一台机器/手机打开），端口默认 `8420`。
 
 ---
 

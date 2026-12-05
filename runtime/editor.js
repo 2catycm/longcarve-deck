@@ -61,6 +61,14 @@ const DECK_TITLE = (() => {
   const h1 = document.querySelector('.slide.title h1');
   return (h1 ? h1.textContent : DECK_ID).trim().replace(/\s+/g, ' ').slice(0, 120);
 })();
+// Backlink sent with 批注: the browser knows where this deck is actually served.
+// file:// has origin "null"; the card then keeps the anchor but has no URL.
+const DECK_URL = (() => {
+  try {
+    if (location.protocol === 'file:' || !location.origin || location.origin === 'null') return '';
+    return location.origin + location.pathname;
+  } catch (_) { return ''; }
+})();
 const LS_KEY = 'lcdeck-edits::' + DECK_ID;
 const RESUME_KEY = 'lcdeck-resume-edit';   // sessionStorage flag to re-enter edit after reload
 
@@ -2098,6 +2106,7 @@ function fileFeedback(ref, el, text, priority) {
     snippet: (el.textContent || '').trim().slice(0, 160),
     html: prettyHtml(cleanClone(el).outerHTML).slice(0, 1200),
     deckTitle: DECK_TITLE,
+    deckUrl: DECK_URL,
     ts: new Date().toISOString(),
     card: null, pending: true,
   });

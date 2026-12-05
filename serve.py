@@ -16,8 +16,10 @@ Usage:
     python3 serve.py [deck_dir] [--port 8420]
     # then open http://<host>:8420/index.html and press "e" to edit
 
-    # board wiring (defaults shown; env vars win over flags' defaults)
-    LC_BOARD_API=http://127.0.0.1:8787 LC_BOARD_GROUP=90_inbox python3 serve.py
+    # board wiring: --board-api wins over LC_BOARD_API, which wins over
+    # BOARD_PORT (the same variable board.sh uses), then 8787.
+    python3 serve.py talks/0818-progedit --board-api http://127.0.0.1:8810
+    LC_BOARD_API=http://127.0.0.1:8810 LC_BOARD_GROUP=90_inbox python3 serve.py
 """
 import argparse
 import functools
@@ -30,13 +32,47 @@ import urllib.error
 import urllib.request
 
 
-BOARD_API = os.environ.get("LC_BOARD_API", "http://127.0.0.1:8787").rstrip("/")
+def default_board_api() -> str:
+    """Board API for the project this deck belongs to.
+
+    A deck is often served inside a paper repo whose board is not on 8787
+    (this report's board is 8810 because 8787 belongs to another project).
+    Prefer the explicit LC_BOARD_API, then honor BOARD_PORT — the same env
+    board.sh reads — so `BOARD_PORT=8810` is enough for both processes.
+    """
+    explicit = os.environ.get("LC_BOARD_API", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    port = os.environ.get("BOARD_PORT", "").strip() or "8787"
+    return f"http://127.0.0.1:{port}"
+
+
+BOARD_API = default_board_api()
 BOARD_GROUP = os.environ.get("LC_BOARD_GROUP", "90_inbox")
+
+
+def _deck_link(fb: dict) -> str:
+    """Deep link back to the annotated slide, when the browser sent a URL.
+
+    file:// has no usable origin; in that case the card still carries the
+    component address, it just cannot offer a clickable "open the deck" link.
+    """
+    base = str(fb.get("deckUrl") or "").strip().split("#", 1)[0]
+    if not base:
+        return ""
+    slide = fb.get("slide")
+    return f"{base}#{slide}" if slide not in (None, "") else base
 
 
 def _card_body(fb: dict) -> str:
     """Everything an agent needs to find the exact component the human clicked."""
     path = ".".join(str(i) for i in (fb.get("path") or []))
+    deck_link = _deck_link(fb)
+    open_line = (
+        f"- 打开讲稿: [p{fb.get('slide', '?')}]({deck_link})"
+        if deck_link
+        else "- 打开讲稿: （未提供 URL；从 `serve.py` 打开 deck 时才会自动带上）"
+    )
     return f"""## 人类批注（deck 编辑器「批注手指」）
 
 > {fb.get('note', '').strip()}
@@ -44,6 +80,8 @@ def _card_body(fb: dict) -> str:
 ## 组件锚点（AI 按这个定位，不要靠猜）
 
 - deck: `{fb.get('deck', '')}`（{fb.get('deckTitle', '')}）
+- 产物: `artifact:deck:{fb.get('deck', '')}`（一个 deck 是一整个产物目录：index.html + assets/）
+{open_line}
 - 页: 第 {fb.get('slide', '?')} / {fb.get('slides', '?')} 页 · `data-title`: {fb.get('title', '') or '(无)'}
 - slide sid: `{fb.get('sid', '')}`
 - 元素路径（自 slide 根起的 childIndex 链）: `{path or '(整页)'}`
@@ -69,22 +107,22 @@ def _card_body(fb: dict) -> str:
 """
 
 
-def create_board_card(fb: dict):
+def create_board_card(fb: dict, board_api: str = "", board_group: str = ""):
     """POST the remark to the board API. Returns the new card id, or None."""
     title = f"讲稿批注: p{fb.get('slide', '?')} {fb.get('kind', '组件')} — {(fb.get('note') or '').strip()[:40]}"
     payload = {
         "title": title,
-        "group": BOARD_GROUP,
+        "group": board_group or BOARD_GROUP,
         "body": _card_body(fb),
         "status": "todo",
         "priority": fb.get("priority") or "P1",
         "mode": "text_simple",
         "gtd": "next",
         "origin": "human_direct",
-        "source": f"deck 批注手指 · {fb.get('deck', '')} p{fb.get('slide', '?')}",
+        "source": f"deck 批注手指 · artifact:deck:{fb.get('deck', '')} p{fb.get('slide', '?')}",
     }
     req = urllib.request.Request(
-        BOARD_API + "/api/issues",
+        (board_api or BOARD_API).rstrip("/") + "/api/issues",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -94,6 +132,9 @@ def create_board_card(fb: dict):
 
 
 class DeckHandler(http.server.SimpleHTTPRequestHandler):
+    board_api = BOARD_API
+    board_group = BOARD_GROUP
+
     def _save_edits(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -128,7 +169,7 @@ class DeckHandler(http.server.SimpleHTTPRequestHandler):
             f.write(json.dumps(fb, ensure_ascii=False) + "\n")
         card_id, err = None, None
         try:
-            card_id = create_board_card(fb)
+            card_id = create_board_card(fb, self.board_api, self.board_group)
         except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as e:
             err = str(e)
         body = json.dumps({"ok": True, "id": card_id, "error": err}).encode("utf-8")
@@ -160,18 +201,35 @@ def main():
     # LAN (projector laptop / phone), and a server only listening on 127.0.0.1 is
     # not actually up for that purpose. Ports stay in the 8000-9000 band.
     ap.add_argument("--host", default=os.environ.get("BIND_HOST", "0.0.0.0"))
+    ap.add_argument(
+        "--board-api",
+        default=default_board_api(),
+        help="LongCarve Board API base (default: $LC_BOARD_API, else $BOARD_PORT, else 8787)",
+    )
+    ap.add_argument(
+        "--board-group",
+        default=BOARD_GROUP,
+        help="card group for 批注 cards (default: $LC_BOARD_GROUP, else 90_inbox)",
+    )
     args = ap.parse_args()
 
     root = pathlib.Path(args.deck_dir).resolve()
     if not (root / "index.html").exists():
         sys.exit(f"ERROR: {root}/index.html not found - run build.py first")
 
-    handler = functools.partial(DeckHandler, directory=str(root))
+    class ConfiguredDeckHandler(DeckHandler):
+        board_api = args.board_api.rstrip("/")
+        board_group = args.board_group
+
+    handler = functools.partial(ConfiguredDeckHandler, directory=str(root))
     srv = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     print(f"[serve] deck: {root}")
     print(f'[serve] open http://{args.host}:{args.port}/index.html  (press "e" to edit)')
     print(f"[serve] edits auto-save to {root / 'edits.json'} - Ctrl-C to stop")
-    print(f"[serve] 批注手指 -> {root / 'feedback.jsonl'} + board {BOARD_API} (group {BOARD_GROUP})")
+    print(
+        f"[serve] 批注手指 -> {root / 'feedback.jsonl'} + board "
+        f"{args.board_api.rstrip('/')} (group {args.board_group})"
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
