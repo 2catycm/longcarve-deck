@@ -16,8 +16,8 @@ Usage:
     python3 serve.py [deck_dir] [--port 8420]
     # then open http://<host>:8420/index.html and press "e" to edit
 
-    # board wiring: --board-api wins over LC_BOARD_API, which wins over
-    # BOARD_PORT (the same variable board.sh uses), then 8787.
+    # board wiring: --board-api wins over LC_BOARD_API, then the project's
+    # revision_plan/.board_runtime.json, then BOARD_PORT, then 8787.
     python3 serve.py talks/0818-progedit --board-api http://127.0.0.1:8810
     LC_BOARD_API=http://127.0.0.1:8810 LC_BOARD_GROUP=90_inbox python3 serve.py
 """
@@ -32,17 +32,51 @@ import urllib.error
 import urllib.request
 
 
+def _project_board_api() -> str:
+    """Read revision_plan/.board_runtime.json from the enclosing paper project.
+
+    This is the same file board.sh writes when it starts a non-default port
+    (e.g. this report's 8810). Walk up from cwd and from serve.py's own
+    directory; the nearest project wins. A malformed file is ignored — the
+    env/port fallback still works.
+    """
+    starts = (pathlib.Path.cwd(), pathlib.Path(__file__).resolve().parent)
+    seen = set()
+    for start in starts:
+        for root in (start, *start.parents):
+            if root in seen:
+                continue
+            seen.add(root)
+            runtime = root / "revision_plan" / ".board_runtime.json"
+            if not runtime.is_file():
+                continue
+            try:
+                data = json.loads(runtime.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            api = str(data.get("api_base") or "").strip()
+            if api:
+                return api.rstrip("/")
+            port = str(data.get("port") or "").strip()
+            if port:
+                return f"http://127.0.0.1:{port}"
+    return ""
+
+
 def default_board_api() -> str:
     """Board API for the project this deck belongs to.
 
     A deck is often served inside a paper repo whose board is not on 8787
     (this report's board is 8810 because 8787 belongs to another project).
-    Prefer the explicit LC_BOARD_API, then honor BOARD_PORT — the same env
-    board.sh reads — so `BOARD_PORT=8810` is enough for both processes.
+    Prefer the explicit LC_BOARD_API, then the project's board runtime file,
+    then BOARD_PORT — the same env board.sh reads — then 8787.
     """
     explicit = os.environ.get("LC_BOARD_API", "").strip()
     if explicit:
         return explicit.rstrip("/")
+    project = _project_board_api()
+    if project:
+        return project
     port = os.environ.get("BOARD_PORT", "").strip() or "8787"
     return f"http://127.0.0.1:{port}"
 
@@ -204,7 +238,7 @@ def main():
     ap.add_argument(
         "--board-api",
         default=default_board_api(),
-        help="LongCarve Board API base (default: $LC_BOARD_API, else $BOARD_PORT, else 8787)",
+        help="LongCarve Board API base (default: $LC_BOARD_API, project .board_runtime.json, $BOARD_PORT, else 8787)",
     )
     ap.add_argument(
         "--board-group",

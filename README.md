@@ -379,6 +379,7 @@ theme = ""                    # "" | longcarve | thu | thu-dark | minimal
 和其它任务卡同一套优先级与流程。
 
 看板地址（`serve.py` 读，优先级从高到低）：`--board-api`、`LC_BOARD_API`、
+项目仓的 `revision_plan/.board_runtime.json`（`board.sh` 在非默认端口启动时写的那份）、
 `BOARD_PORT`（与 `board.sh` 共用，缺省 8787）；卡片分组用 `--board-group` /
 `LC_BOARD_GROUP`（默认 `90_inbox`）。批注卡片会带 `artifact:deck:<id>`、组件锚点，
 以及浏览器地址栏给出的「打开讲稿 pN」回链（`file://` 打开时没有可用 URL，只留锚点）。

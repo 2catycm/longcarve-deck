@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -24,11 +25,28 @@ class BoardApiResolutionTest(unittest.TestCase):
 
     def test_board_port_is_shared_with_board_sh(self):
         with mock.patch.dict(os.environ, {"BOARD_PORT": "8810"}, clear=True):
-            self.assertEqual(serve.default_board_api(), "http://127.0.0.1:8810")
+            with mock.patch.object(serve, "_project_board_api", return_value=""):
+                self.assertEqual(serve.default_board_api(), "http://127.0.0.1:8810")
 
     def test_legacy_default_is_8787(self):
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(serve.default_board_api(), "http://127.0.0.1:8787")
+            with mock.patch.object(serve, "_project_board_api", return_value=""):
+                self.assertEqual(serve.default_board_api(), "http://127.0.0.1:8787")
+
+    def test_project_runtime_file_wins_over_board_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = pathlib.Path(tmp) / "revision_plan"
+            runtime.mkdir()
+            (runtime / ".board_runtime.json").write_text(
+                json.dumps({"api_base": "http://127.0.0.1:8810"}), encoding="utf-8"
+            )
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.dict(os.environ, {"BOARD_PORT": "9999"}, clear=True):
+                    self.assertEqual(serve.default_board_api(), "http://127.0.0.1:8810")
+            finally:
+                os.chdir(old_cwd)
 
 
 class CardBodyTest(unittest.TestCase):
