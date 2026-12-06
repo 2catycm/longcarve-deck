@@ -29,7 +29,10 @@ import os
 import pathlib
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+from deck_store import AssetError, DeckAssetStore, load_storage_config, save_storage_config
 
 
 def _project_board_api() -> str:
@@ -83,6 +86,7 @@ def default_board_api() -> str:
 
 BOARD_API = default_board_api()
 BOARD_GROUP = os.environ.get("LC_BOARD_GROUP", "90_inbox")
+ASSET_PREFIX = "/api/deck/assets/"
 
 
 def _deck_link(fb: dict) -> str:
@@ -168,20 +172,122 @@ def create_board_card(fb: dict, board_api: str = "", board_group: str = ""):
 class DeckHandler(http.server.SimpleHTTPRequestHandler):
     board_api = BOARD_API
     board_group = BOARD_GROUP
+    asset_store = None
+    storage_config_path = None
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self, limit=8 * 1024 * 1024):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise AssetError(413, "asset exceeds the 8 MiB limit")
+        return self.rfile.read(n)
+
+    def _get_asset(self, rel):
+        try:
+            data, headers = self.asset_store.get(rel)
+        except AssetError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+            return
+        self.send_response(200)
+        for key, value in headers.items():
+            if value:
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _put_asset(self, rel):
+        try:
+            body = self._read_body()
+            result = self.asset_store.put(rel, body, self.headers.get("Content-Type", ""))
+        except AssetError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+            return
+        self._send_json(200, result)
+
+    def _delete_asset(self, rel):
+        try:
+            result = self.asset_store.delete(rel)
+        except AssetError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+            return
+        self._send_json(200, result)
+
+    def _storage_info(self):
+        self._send_json(200, self.asset_store.storage_info())
+
+    def _set_storage(self):
+        try:
+            payload = json.loads(self._read_body(64 * 1024).decode("utf-8") or "{}")
+            mode = str(payload.get("mode") or "").strip()
+            self.asset_store.set_mode(mode)
+            if self.storage_config_path:
+                save_storage_config(pathlib.Path(self.storage_config_path), mode)
+        except (AssetError, ValueError) as exc:
+            message = exc.message if isinstance(exc, AssetError) else f"invalid JSON: {exc}"
+            status = exc.status if isinstance(exc, AssetError) else 400
+            self._send_json(status, {"ok": False, "error": message})
+            return
+        print(f"[serve] storage mode -> {mode}")
+        self._send_json(200, self.asset_store.storage_info())
 
     def _save_edits(self):
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(n)
+            body = self._read_body()
             json.loads(body.decode("utf-8"))          # validate before writing
-        except Exception as e:
-            self.send_error(400, f"invalid JSON: {e}")
+        except AssetError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
             return
-        out = pathlib.Path(self.directory) / "edits.json"
-        out.write_bytes(body)
-        self.send_response(204)
-        self.end_headers()
-        print(f"[serve] edits.json updated ({len(body):,} bytes)")
+        except Exception as e:
+            self._send_json(400, {"ok": False, "error": f"invalid JSON: {e}"})
+            return
+        try:
+            result = self.asset_store.put("edits.json", body, "application/json")
+        except AssetError as exc:
+            self._send_json(exc.status, {"ok": False, "error": exc.message})
+            return
+        result["ok"] = True
+        print(f"[serve] edits.json updated ({len(body):,} bytes, {result.get('backend')})")
+        self._send_json(200, result)
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/deck/storage":
+            self._storage_info()
+        elif path.startswith(ASSET_PREFIX):
+            self._get_asset(path[len(ASSET_PREFIX):])
+        else:
+            super().do_GET()
+
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith(ASSET_PREFIX):
+            self._delete_asset(path[len(ASSET_PREFIX):])
+        else:
+            self.send_error(405, "DELETE only supported on /api/deck/assets/")
+
+    def do_PUT(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        if path.startswith(ASSET_PREFIX.rstrip("/") + "/"):
+            self._put_asset(path[len(ASSET_PREFIX.rstrip("/") + "/"):])
+        elif path == "/api/deck/storage":
+            self._set_storage()
+        elif path.endswith("__save_edits__"):
+            self._save_edits()
+        elif path.endswith("__feedback__"):
+            self._save_feedback()
+        else:
+            self.send_error(405, "PUT/POST only supported on deck storage, assets, edits and feedback")
+
+    do_POST = do_PUT
 
     def _save_feedback(self):
         """Append one 批注 to feedback.jsonl, then try to file it on the board.
@@ -215,16 +321,6 @@ class DeckHandler(http.server.SimpleHTTPRequestHandler):
         where = f"board #{card_id}" if card_id else f"NOT filed ({err})"
         print(f"[serve] feedback p{fb.get('slide')} {fb.get('kind')} -> feedback.jsonl + {where}")
 
-    def do_PUT(self):
-        path = self.path.split("?")[0].rstrip("/")
-        if path.endswith("__save_edits__"):
-            self._save_edits()
-        elif path.endswith("__feedback__"):
-            self._save_feedback()
-        else:
-            self.send_error(405, "PUT/POST only supported on /__save_edits__ and /__feedback__")
-
-    do_POST = do_PUT
 
 
 def main():
@@ -245,21 +341,49 @@ def main():
         default=BOARD_GROUP,
         help="card group for 批注 cards (default: $LC_BOARD_GROUP, else 90_inbox)",
     )
+    ap.add_argument(
+        "--board-token",
+        default=os.environ.get("LC_BOARD_TOKEN", ""),
+        help="optional x-longcarve-token for Board writes (default: $LC_BOARD_TOKEN)",
+    )
+    ap.add_argument(
+        "--storage",
+        default=os.environ.get("LC_DECK_STORAGE", ""),
+        help="file | plugin-data | board-card (default: .deck-storage.json, then file)",
+    )
     args = ap.parse_args()
 
     root = pathlib.Path(args.deck_dir).resolve()
     if not (root / "index.html").exists():
         sys.exit(f"ERROR: {root}/index.html not found - run build.py first")
 
+    config = load_storage_config(root)
+    storage = (args.storage or "").strip() or str(config.get("mode") or "file")
+    try:
+        store = DeckAssetStore(
+            root,
+            mode=storage,
+            board_api=args.board_api.rstrip("/"),
+            board_token=args.board_token,
+            board_group=args.board_group,
+            deck_id=str(config.get("deck_id") or root.name),
+        )
+    except AssetError as exc:
+        sys.exit(f"ERROR: storage: {exc.message}")
+
     class ConfiguredDeckHandler(DeckHandler):
         board_api = args.board_api.rstrip("/")
         board_group = args.board_group
+        asset_store = store
+        storage_config_path = root
 
     handler = functools.partial(ConfiguredDeckHandler, directory=str(root))
     srv = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     print(f"[serve] deck: {root}")
     print(f'[serve] open http://{args.host}:{args.port}/index.html  (press "e" to edit)')
-    print(f"[serve] edits auto-save to {root / 'edits.json'} - Ctrl-C to stop")
+    print(f"[serve] edits auto-save to {root / 'edits.json'} (storage={store.mode}) - Ctrl-C to stop")
+    if store.mode != "file":
+        print(f"[serve] asset storage -> {store.mode} via {args.board_api.rstrip('/')} (local cache kept)")
     print(
         f"[serve] 批注手指 -> {root / 'feedback.jsonl'} + board "
         f"{args.board_api.rstrip('/')} (group {args.board_group})"

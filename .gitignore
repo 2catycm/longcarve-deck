@@ -29,3 +29,8 @@ dist/
 
 # GitHub Pages 的站点组装目录，由 .github/workflows/pages.yml 在 CI 里生成
 _site/
+
+# Deck asset storage runtime state (卡 #165)
+.deck-storage.json
+.deck-cards.json
+.deck-*.tmp

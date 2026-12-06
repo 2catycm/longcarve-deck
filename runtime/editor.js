@@ -141,8 +141,9 @@ function renderDiskDot() {
     local:  ['仅浏览器缓存 (file:// 未写盘)', '#9aa7bd'],
     idle:   ['已连接 serve.py',               '#9aa7bd'],
     saving: ['写盘…',                         '#f0b429'],
-    saved:  ['✓ 已写盘 edits.json',           '#34d399'],
-    error:  ['✗ 写盘失败 (serve.py 未运行?)', '#f87171'],
+    saved:    ['✓ 已写盘 edits.json',           '#34d399'],
+    fallback: ['⚠ Board 离线，已写本地缓存',        '#f0b429'],
+    error:    ['✗ 写盘失败 (serve.py 未运行?)', '#f87171'],
   }[diskState] || ['', '#9aa7bd'];
   toolbar._diskDot.textContent = txt;
   toolbar._diskDot.style.color = color;
@@ -156,8 +157,14 @@ function pushToDisk() {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(store),
-    }).then((r) => setDiskState(r.ok ? 'saved' : 'error'))
-      .catch(() => setDiskState('error'));
+    }).then(async (r) => {
+      if (!r.ok) { setDiskState('error'); return; }
+      let info = null;
+      try { info = await r.json(); } catch (_) {}
+      // Board 数据面离线时 serve.py 会把编辑写回本地缓存，并返回
+      // {ok:true, fallback:"file"}。这不是失败，必须让作者看见“已写本地”。
+      setDiskState(info && info.fallback ? 'fallback' : 'saved');
+    }).catch(() => setDiskState('error'));
   }, 300);
 }
 

@@ -153,6 +153,35 @@
           "export.request"
         ]
       }
+    },
+    "storage": {
+      "default": "file",
+      "authoritative": "file",
+      "optional": [
+        {
+          "adapter": "plugin-data",
+          "endpoint": "/api/plugins/deck/data/",
+          "local_cache": true,
+          "note": "Board 通用插件数据面；edits.json 等大文件同步，同时保留本地副本供 build.py 烘焙。"
+        },
+        {
+          "adapter": "board-card",
+          "card_kind": "doc",
+          "card_metadata": {
+            "deck_asset": true
+          },
+          "visible_by_default": false,
+          "fields": [
+            "deck_id",
+            "asset_id",
+            "asset_type",
+            "content_hash",
+            "source_path",
+            "revision"
+          ],
+          "note": "只建隐藏索引卡（kind: doc + deck_asset 元数据）；二进制仍走 plugin-data。Board 尚无 deck_asset 枚举，不伪造。"
+        }
+      ]
     }
   },
   "agent": {

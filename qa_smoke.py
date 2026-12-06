@@ -191,6 +191,8 @@ def main() -> int:
     slides_total = len(re.findall(r'<section[^>]*class="slide(?:\s|")', visible))
     result.append(("studio thumbs == real slides", thumbs > 0 and thumbs == slides_total - thumbs))
     result.append(("studio page knobs in inspector", len(re.findall(r'class="lcs-knob-row"', st_dom)) > 0))
+    storage_modes = set(re.findall(r'<option value="(file|plugin-data|board-card)"', st_dom))
+    result.append(("studio storage selector", 'id="lcs-storage"' in visible and storage_modes == {"file", "plugin-data", "board-card"}))
     js_err += [ln for ln in st_err.splitlines()
                if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
 

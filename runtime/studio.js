@@ -42,6 +42,7 @@
   let thumbSig = '';
   let toastTimer = null;
   let noteTimer = null;
+  let storageMode = 'file';
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -96,7 +97,8 @@
   function saveLabel() {
     if (diskState === 'saving') return ['saving', '写盘中'];
     if (diskState === 'error') return ['error', '写盘失败'];
-    if (diskState === 'saved') return ['saved', '已写盘'];
+    if (diskState === 'fallback') return ['error', 'Board 离线 · 本地缓存'];
+    if (diskState === 'saved') return ['saved', storageMode === 'file' ? '已写盘' : 'Board 已存'];
     if (diskState === 'local') return ['local', '仅浏览器缓存'];
     return ['saved', '自动保存'];
   }
@@ -175,6 +177,13 @@
             <div class="lcs-kicker">本页旋钮</div>
             <p class="lcs-copy">带 <code>data-knobs</code> 的页面会自动出现滑杆；没有声明时，用版式与组件库先定结构。</p>
             <div id="lcs-knobs"></div>
+            <div class="lcs-kicker">存储 · 本 deck</div>
+            <select class="lcs-storage" id="lcs-storage" aria-label="Deck 资产存储">
+              <option value="file">文件（默认，权威副本）</option>
+              <option value="plugin-data">Board 数据面（本地缓存保留）</option>
+              <option value="board-card">Board 索引卡（隐藏 doc 卡）</option>
+            </select>
+            <p class="lcs-copy" id="lcs-storage-note">文件始终是构建读取的权威副本；Board 是可选同步面。切换不迁移、不删除本地文件。</p>
           </section>
 
           <section class="lcs-panel" data-panel="insert">
@@ -218,6 +227,8 @@
       if (b) setTab(b.dataset.tab);
     });
     $('#lcs-notes', shell).addEventListener('input', onNoteInput);
+    const storageSel = $('#lcs-storage', shell);
+    if (storageSel) storageSel.addEventListener('change', () => setStorage(storageSel.value));
 
     buildThemes();
     buildLayouts();
@@ -713,6 +724,56 @@
   }
 
   // -------------------------------------------------------------------------
+  // storage adapter (serve.py is the authority; file:// stays file-only)
+  // -------------------------------------------------------------------------
+  function storageNote() {
+    const note = $('#lcs-storage-note', shell);
+    if (!note) return;
+    note.textContent = storageMode === 'file'
+      ? '文件是权威副本；build.py 直接读它。切到 Board 时仍保留本地缓存。'
+      : storageMode === 'plugin-data'
+        ? '每次保存写 Board 数据面，同时保留本地 edits.json 供 build.py 烘焙；断网自动回退。'
+        : '写 Board 索引卡（kind: doc + deck_asset 元数据），二进制仍走数据面；卡默认 gtd=someday，不进任务队列。';
+  }
+
+  async function loadStorage() {
+    if (!/^https?:$/.test(location.protocol)) return;
+    try {
+      const r = await fetch('api/deck/storage', { cache: 'no-store' });
+      if (!r.ok) return;
+      const info = await r.json();
+      if (info && info.mode) storageMode = info.mode;
+    } catch (_) {}
+    const sel = $('#lcs-storage', shell);
+    if (sel) sel.value = storageMode;
+    storageNote();
+    sync();
+  }
+
+  async function setStorage(mode) {
+    const sel = $('#lcs-storage', shell);
+    const previous = storageMode;
+    try {
+      const r = await fetch('api/deck/storage', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const info = await r.json();
+      storageMode = info.mode || mode;
+      if (sel) sel.value = storageMode;
+      storageNote();
+      toast(storageMode === 'file' ? '存储：文件（权威）' : storageMode === 'plugin-data' ? '存储：Board 数据面' : '存储：Board 索引卡');
+      sync();
+    } catch (err) {
+      storageMode = previous;
+      if (sel) sel.value = previous;
+      toast('存储切换失败：' + (err.message || err));
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // lifecycle
   // -------------------------------------------------------------------------
   function sync() {
@@ -749,6 +810,7 @@
       shell.style.display = 'grid';
       buildThumbs(true);
       sync();
+      loadStorage();
       requestAnimationFrame(() => { if (document.documentElement.classList.contains('lc-studio-on')) updateStage(); });
     } else {
       document.documentElement.classList.remove('lc-studio-on');

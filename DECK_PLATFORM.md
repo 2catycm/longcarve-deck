@@ -69,7 +69,14 @@ Deck 新增 `provides.deck`，两者可以在同一个 manifest 里共存：
       "blocks": [
         {"id": "counter", "title": "计数器", "html": "blocks/counter.html"}
       ],
-      "storage": {"kind": "board-card", "card_kind": "deck_asset"}
+      "storage": {
+        "default": "file",
+        "optional": [
+          {"adapter": "plugin-data", "endpoint": "/api/plugins/deck/data/", "local_cache": true},
+          {"adapter": "board-card", "card_kind": "doc",
+           "card_metadata": {"deck_asset": true}, "visible_by_default": false}
+        ]
+      }
     },
     "ui": {"nav": [{"label": "动效包", "path": "/plugins/anim"}]}
   }
@@ -110,7 +117,7 @@ deck 在没网的答辩现场仍然能打开。
 命名版式与模板都走同一套 `layout-*` / `section.slide` 契约，因此 Markdown
 转换器、插件模板和手写 HTML 可以混用。
 
-## 4. 存储：Board 卡片是可选 NoSQL
+## 4. 存储：文件权威，Board 是可选同步面
 
 Deck 的默认存储仍是文件：
 
@@ -118,29 +125,41 @@ Deck 的默认存储仍是文件：
 deck.toml + sections/*.html + index.html + edits.json
 ```
 
-需要跨设备、跨 agent、可搜索时，插件可以在 manifest 里声明：
+`edits.json` 是构建读取的权威副本；`build.py` 在构建时把它烘焙进 `index.html`。
+Board 不是替代品，而是跨设备、跨 agent 的可选同步面。`serve.py` 提供三种模式：
 
-```json
-"storage": {
-  "kind": "board-card",
-  "card_kind": "deck_asset",
-  "default_hidden": true,
-  "fields": ["deck_id", "asset_id", "asset_type", "content_hash", "source_path", "revision"]
-}
+| 模式 | 写到哪里 | 说明 |
+| --- | --- | --- |
+| `file`（默认） | `<deck>/<path>` | 与旧行为完全一致；`file://` 也能用 |
+| `plugin-data` | Board `/api/plugins/deck/data/<path>` | 同时保留本地缓存；离线自动回退 |
+| `board-card` | `plugin-data` + 一张隐藏索引卡 | 卡是 `kind: doc` + `deck_asset: true` 元数据，不是新枚举 |
+
+端点：
+
+```text
+GET    /api/deck/storage            当前模式、Board 地址、可用模式
+PUT    /api/deck/storage            {"mode":"file|plugin-data|board-card"}，写 .deck-storage.json
+GET    /api/deck/assets/<path>      读资产（远端优先，404/离线回退本地缓存）
+PUT    /api/deck/assets/<path>      写资产（8 MiB，Board 写失败时回退本地）
+DELETE /api/deck/assets/<path>      删资产（Board 数据面 DELETE；本地缓存同步删除）
 ```
 
 约定：
 
-- 一张卡就是一条 asset 记录；`kind: deck_asset`（或插件自定义 kind）默认在
-  Board 任务视图隐藏，只通过搜索/资产视图出现；
-- `deck_id` + `asset_id` 是幂等键；`content_hash` 用于去重与漂移检测；
-- `source_path` 指回仓库文件，卡片不是唯一副本；
-- 复用 Board 的 `/api/search`、卡片修订、commit 回链，不另建数据库；
-- 不是所有配置都进卡：`deck.toml`、主题、构建参数仍留在文件里。插件按项目
-  选择 `file` / `board-card` / 混合，不强制一种。
+- 文件始终是权威副本；Board 数据面是同步目标，不是唯一副本。切换模式不迁移、
+  不删除本地文件。
+- `plugin-data` 写入返回 `sha256`；Deck 用它做 `content_hash` 去重与漂移检测。
+- `board-card` 只建**索引卡**：`kind: doc`、`gtd: someday`、`deck_asset: true`
+  元数据；二进制仍走 `plugin-data`。Board 目前没有 `deck_asset` 枚举，不伪造。
+- `source_path` 指回仓库文件；卡默认不在任务视图出现，只通过 Board 搜索/资产
+  视图出现。不是所有配置都进卡：`deck.toml`、主题、构建参数仍留在文件里。
+- Board 离线时 `PUT` 返回 `{ok:true, fallback:"file"}`，编辑器显示“已写本地缓存”；
+  下次保存重试远端。`GET` 在远端 404/离线时回退本地缓存，并带 `X-Deck-Cache: local`。
+- 删除后索引卡保留为审计记录（正文标记 deleted）；数据面文件已删除。
 
-`serve.py` 已有 `--board-api` / `LC_BOARD_API` / 项目 `.board_runtime.json`
-的地址解析；卡片存储 adapter 是下一步，不在本版假装已通。
+`serve.py` 读取 `--storage` / `LC_DECK_STORAGE` / `<deck>/.deck-storage.json`，
+默认 `file`；`--board-api` / `LC_BOARD_API` / 项目 `.board_runtime.json` 解析
+Board 地址，`--board-token` / `LC_BOARD_TOKEN` 只在服务端转发，不写进 deck。
 
 ## 5. 事件与插件通信
 
@@ -205,7 +224,9 @@ python3 tools/deck_md.py to-md talks/my-talk --out talk.md
 - `longcarve-plugin.json` 的 `provides.deck`；`build.py` 从项目 catalog 发现
   已安装插件并注入主题/模板；
 - `tools/deck_md.py` 的 Markdown 双向有损转换；
-- QA 增加 Studio shell / 缩略图计数 / 旋钮检查。
+- `serve.py` + `deck_store.py` 的 file / plugin-data / board-card 三后端，
+  `DELETE /api/deck/assets/*` 与离线回退；
+- Studio 右栏“存储 · 本 deck”切换器；QA 增加 Studio shell / 缩略图计数 / 旋钮检查。
 
 下一张卡（不假装已完成）：
 

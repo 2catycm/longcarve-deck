@@ -917,3 +917,17 @@ html.editing.lc-studio-on #deck-knobs { display: none !important; }
 /* self-test verdicts are for qa_smoke.py, not for the authoring canvas */
 html.lc-studio-on #lcdeck-selftest,
 html.lc-studio-on #lcdeck-audit { display: none !important; }
+
+/* ---- storage adapter ---------------------------------------------------- */
+#lc-studio .lcs-storage {
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid var(--lcs-line);
+  border-radius: 7px;
+  background: var(--lcs-panel-2);
+  color: var(--lcs-ink);
+  font: 11px/1.4 ui-sans-serif, system-ui, sans-serif;
+  outline: none;
+}
+#lc-studio .lcs-storage:focus { border-color: var(--lcs-amber); }
+#lc-studio .lcs-storage + .lcs-copy { margin-top: 6px; }

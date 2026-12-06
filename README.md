@@ -587,6 +587,8 @@ deck/                         # ← 引擎（本仓）
 ├── build.py                  # 构建器：deck.toml + sections → 单文件 index.html
 ├── serve.py                  # 本地服务(默认 0.0.0.0:8420)；PUT /__save_edits__ → edits.json
 │                             #   POST /__feedback__ → feedback.jsonl + board 建卡(批注手指)
+│                             #   /api/deck/storage + /api/deck/assets/* → 文件/Board 数据面/索引卡
+├── deck_store.py             # 三种存储后端：file（默认）/ plugin-data / board-card
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
@@ -660,6 +662,17 @@ deck/                         # ← 引擎（本仓）
 
 `serve.py` 起服务时，编辑器可以 `PUT /__save_edits__` 把这份 store 落成
 `<deck>/edits.json`；下次 `build.py` 会把它烘焙进 `index.html`，于是产物自带编辑。
+
+`serve.py` 还提供三种可选存储（默认 `file`，右栏「存储 · 本 deck」可切换）：
+
+- `file`：只写 `<deck>/edits.json`，与旧行为一致；
+- `plugin-data`：写 Board `/api/plugins/deck/data/…`，同时保留本地副本供构建读取；
+  断网时返回 `{ok:true, fallback:"file"}`，编辑器显示“已写本地缓存”；
+- `board-card`：在 `plugin-data` 之上建一张隐藏索引卡（`kind: doc` + `deck_asset: true`
+  元数据，`gtd: someday`），不伪造 Board 的 `deck_asset` 枚举。
+
+`/api/deck/assets/*` 支持 GET/PUT/DELETE；单文件 8 MiB；Board 侧删除走
+`DELETE /api/plugins/deck/data/*`。文件始终是构建读取的权威副本，Board 是同步面。
 
 ---
 
