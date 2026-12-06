@@ -1,0 +1,22 @@
+<section class="slide layout-three-cols" data-title="三条机制">
+  <h2>三个机制，各回答一个失败模式</h2>
+  <div class="cols">
+    <div class="col">
+      <p class="badge">01 · LOCATE</p>
+      <h3>三层写权限</h3>
+      <p>项目数据、能力、上游模板分开写；越界写入在入口被拒绝。</p>
+    </div>
+    <div class="col">
+      <p class="badge">02 · TRACE</p>
+      <h3>pin + lock</h3>
+      <p>意图与观测分离；改 gitlink 不更新 lock，漂移检查会报错。</p>
+    </div>
+    <div class="col">
+      <p class="badge">03 · REUSE</p>
+      <h3>插件回流</h3>
+      <p>一次性脚本留在项目，可复用修复进插件仓并打 annotated tag。</p>
+    </div>
+  </div>
+  <p class="takeaway">机制不是功能清单，是对“agent 会怎么错”的逐条回答。<span class="cite">[LongCarve §3–§4]</span></p>
+  <aside class="notes">三列按 RQ1/RQ2/RQ3 顺序讲，每列只留一个动词。</aside>
+</section>

@@ -1,0 +1,24 @@
+<section class="slide layout-compare" data-title="对照">
+  <h2>裸仓 vs. LongCarve：差在“下一步写哪里”</h2>
+  <div class="compare">
+    <div class="side">
+      <h3>裸仓 + agent</h3>
+      <ul>
+        <li>文件靠猜，越界写入靠事后发现</li>
+        <li>claim 与 commit 没有稳定映射</li>
+        <li>审稿意见留在聊天记录</li>
+      </ul>
+    </div>
+    <div class="vs">VS</div>
+    <div class="side">
+      <h3>LongCarve + agent</h3>
+      <ul>
+        <li>卡片给出写入边界与验收条件</li>
+        <li>commit 回链，claim 追到 pin</li>
+        <li>finding 转卡，关闭率可计算</li>
+      </ul>
+    </div>
+  </div>
+  <p class="note">对照实验是 exploratory；这里展示机制差异，不宣称效率提升。<span class="cite">[LongCarve §6]</span></p>
+  <aside class="notes">不要让听众以为这是大规模 A/B；明确说样本小、任务是自编的。</aside>
+</section>

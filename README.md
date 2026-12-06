@@ -23,11 +23,34 @@
 
 ## 设计原则
 
-- **零依赖**：无 Node、无框架、无构建期 npm。运行时是两个 vanilla ES module（`deck.js` + `editor.js`）。
+- **零依赖**：无 Node、无框架、无构建期 npm。运行时是三个 vanilla ES module（`deck.js` + `editor.js` + `studio.js`）。
 - **单文件**：`build.py` 把主题、KaTeX、highlight.js、字体（base64）、全部 section 都内联进一个 `index.html`。
 - **离线 / `file://` 可用**：无 `fetch`、无 CORS、无网络请求，邮件发送或长期归档皆可。
 - **AI 可编辑**：内容就是 md / html / data-URL 字符串（DOM + `localStorage` + JSON patch），程序化改写友好。
 - **人类 WYSIWYG 可编辑**：`e` 进入编辑模式，拖拽 / 拉伸 / 提升块、缩略图增删排序、导出 standalone HTML。
+
+---
+
+## Studio 三栏与统一插件
+
+按 `e` 进入编辑后，`studio.js` 会在 `editor.js` 之上挂一层三栏作者壳：
+
+- 左栏是实时缩略图，可拖拽排序、悬停复制/删除；
+- 中间是舞台，拖动/缩放/双击改字仍由原编辑器负责；
+- 右栏是设计/插入/备注/检查，命令面板用 `⌘K`，导出菜单在顶栏；
+- 旧的浮动工具栏与旋钮面板在 Studio 下隐藏，旋钮改为右栏内联。
+
+主题、模板、版式不是 Deck 自己的商店：`build.py` 从项目最近的
+`plugins/catalog.json` 读取已安装插件，再读每个插件根的
+`longcarve-plugin.json` 的 `provides.deck`。完整协议（存储卡、事件、Markdown
+往返的 lossy 边界）见 **[DECK_PLATFORM.md](DECK_PLATFORM.md)**。
+
+Markdown 简单稿可以双向转换（有损）：
+
+```bash
+python3 tools/deck_md.py from-md talk.md --out talks/my-talk --build
+python3 tools/deck_md.py to-md talks/my-talk --out talk.md
+```
 
 ---
 
@@ -83,7 +106,7 @@ notes = "标题页的讲者备注"
 deco = """
 $ make pdfs
   0 warnings"""              # 标题页左下的等宽装饰块；不写就不画
-theme = ""                    # "" | longcarve | thu | thu-dark | minimal
+theme = ""                    # "" | atlas | longcarve | longcarve2 | thu | thu-dark | minimal
 ```
 
 > **`deco` 缺省是空的，这是故意的。** 它曾经在 `build.py` 里写死成一段

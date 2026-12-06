@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "id": "deck",
+  "title": "登壇 · Deck",
+  "summary": "论文讲演与答辩演示引擎：单文件 HTML、浏览器内编辑、PPTX/PDF 导出，并与 Board 共用插件目录。",
+  "kind": "tool",
+  "min_host_api": 1,
+  "provides": {
+    "cli": [
+      "longcarve-deck"
+    ],
+    "deck": {
+      "schema": 1,
+      "themes": [
+        {
+          "id": "atlas",
+          "title": "Atlas 纸本",
+          "summary": "暖纸、衬线标题、朱砂与钴蓝；为学术报告设计的新默认。",
+          "css": "runtime/theme-atlas.css"
+        },
+        {
+          "id": "longcarve",
+          "title": "雕龍 墨石朱丹",
+          "summary": "墨石底、朱砂与鎏金；LongCarve 家族深色主题。",
+          "css": "runtime/theme-longcarve.css"
+        },
+        {
+          "id": "minimal",
+          "title": "Minimal 白纸",
+          "summary": "纯白、无渐变、最大投影对比。",
+          "css": "runtime/theme-minimal.css"
+        },
+        {
+          "id": "longcarve2",
+          "title": "雕龍 2.0 金石留白",
+          "summary": "米白纸、青瓷与朱砂；亮底家族变体。",
+          "css": "runtime/theme-longcarve2.css"
+        },
+        {
+          "id": "thu",
+          "title": "清华紫 THU",
+          "summary": "校色紫，亮底答辩场景。",
+          "css": "runtime/theme-thu.css"
+        },
+        {
+          "id": "thu-dark",
+          "title": "清华紫 · 夜",
+          "summary": "校色紫，暗场投影。",
+          "css": "runtime/theme-thu-dark.css"
+        }
+      ],
+      "templates": [
+        {
+          "id": "cover",
+          "title": "封面",
+          "description": "标题、副标题、讲者信息与一句主张。",
+          "html": "templates/cover.html"
+        },
+        {
+          "id": "statement",
+          "title": "核心判断",
+          "description": "整页只放一句可被记住的话。",
+          "html": "templates/statement.html"
+        },
+        {
+          "id": "agenda",
+          "title": "议程",
+          "description": "三个问题，不是三条目录。",
+          "html": "templates/agenda.html"
+        },
+        {
+          "id": "two-col",
+          "title": "问题 / 做法",
+          "description": "左问题、右机制，双栏论证。",
+          "html": "templates/two-col.html"
+        },
+        {
+          "id": "three-up",
+          "title": "三条机制",
+          "description": "三栏并列，每栏一个动词。",
+          "html": "templates/three-up.html"
+        },
+        {
+          "id": "stat",
+          "title": "关键数字",
+          "description": "三个大数字；先写分母，再填值。",
+          "html": "templates/stat.html"
+        },
+        {
+          "id": "quote",
+          "title": "引用",
+          "description": "大字 pull-quote 与来源。",
+          "html": "templates/quote.html"
+        },
+        {
+          "id": "timeline",
+          "title": "时间线",
+          "description": "四步状态机，不是项目计划。",
+          "html": "templates/timeline.html"
+        },
+        {
+          "id": "compare",
+          "title": "对照",
+          "description": "左右两种条件，中间一条 VS。",
+          "html": "templates/compare.html"
+        },
+        {
+          "id": "code",
+          "title": "代码与约束",
+          "description": "左代码步进、右三条约束。",
+          "html": "templates/code.html"
+        },
+        {
+          "id": "section",
+          "title": "章节分隔",
+          "description": "给下一部分一个干净的入口。",
+          "html": "templates/section.html"
+        },
+        {
+          "id": "section-image",
+          "title": "图 + 论点",
+          "description": "左论点、右图；没有图时先换占位。",
+          "html": "templates/section-image.html"
+        }
+      ],
+      "storage": {
+        "default": "file",
+        "optional": [
+          {
+            "adapter": "board-card",
+            "card_kind": "deck_asset",
+            "visible_by_default": false,
+            "fields": [
+              "deck_id",
+              "asset_id",
+              "asset_type",
+              "content_hash",
+              "source_path",
+              "revision"
+            ],
+            "note": "跨项目复用的主题/模板/素材可存为 Board 卡；单场 deck 的 edits.json 仍留在文件里，避免把每次拖拽都变成卡片。"
+          }
+        ]
+      },
+      "events": {
+        "namespace": "lc.deck",
+        "version": 1,
+        "public": [
+          "slide.change",
+          "selection.change",
+          "theme.change",
+          "asset.insert",
+          "export.request"
+        ]
+      }
+    }
+  },
+  "agent": {
+    "docs": "README.md",
+    "cli": [
+      "python3 longcarve/deck/build.py --deck <deck-dir>",
+      "python3 longcarve/deck/serve.py <deck-dir>"
+    ],
+    "summary": "写讲稿前先读 SPEC.md；需要新主题/版式时先查 plugins/catalog.json 的 provides.deck，不要另起一套商店。",
+    "priority": 50
+  }
+}

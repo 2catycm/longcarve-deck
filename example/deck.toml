@@ -4,7 +4,7 @@ title = "登壇 <span class=\"accent\">·</span> 引擎自检"
 kicker = "LongCarve Deck · smoke test"
 subtitle = "这一份不是演讲稿，是给 build.py / runtime 的自检页：fragment、代码步进、KaTeX、Mermaid、命名布局各测一遍"
 notes = "跑 python3 build.py --deck example 后打开，按 l 开激光笔、点要点看聚焦是否生效，公式与流程图是否渲染。"
-theme = "longcarve"   # 引擎自带示例走家族默认(雕龍); "" = Dark-Tech
+theme = "atlas"       # 引擎自带示例走 Atlas 纸本; "" = Dark-Tech
 
 # 标题页左下的等宽装饰块。引擎缺省不画 —— 这里放的是这份 deck 自己的事:
 # 两条命令 + 两道闸门。不写 deco 就没有这块, 别再让引擎替某场讲稿说话。

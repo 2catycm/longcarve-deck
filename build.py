@@ -85,8 +85,8 @@ kicker = ""               # small line above the title
 subtitle = ""             # line under the title
 author = ""               # optional smaller line under subtitle (speaker · affiliation · email)
 notes = ""                # opening speaker notes (audience never sees these)
-theme = "longcarve"       # 家族默认 雕龍; 其他: longcarve2 | thu | thu-dark | minimal
-                          # 整行删掉 = 也是 longcarve; 写 "" = Dark-Tech 基础主题
+theme = "atlas"           # 新讲稿默认 Atlas 纸本; 其他: longcarve | longcarve2 | thu | thu-dark | minimal
+                          # 整行删掉 = 雕龍 longcarve（兼容旧稿）; 写 "" = Dark-Tech 基础主题
 doc_title = ""            # browser tab title; defaults to a tag-stripped `title`
 """
 
@@ -105,7 +105,7 @@ def load_config(deck_dir: Path) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", cfg["id"]):
         print(f"ERROR: deck.id must match [A-Za-z0-9._-]+ (got {cfg['id']!r})")
         raise SystemExit(2)
-    themes = ("thu", "thu-dark", "minimal", "longcarve", "longcarve2")
+    themes = ("atlas", "thu", "thu-dark", "minimal", "longcarve", "longcarve2")
     if cfg.get("theme") and cfg["theme"] not in themes:
         print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of " + "/".join(themes))
     # House default: 雕龍 longcarve (best-practices/README.md §0). A deck that never
@@ -113,9 +113,10 @@ def load_config(deck_dir: Path) -> dict:
     # stylesheet. But `theme = ""` written OUT LOUD is a choice — Dark-Tech — and
     # existing decks made it, so absence and explicit-empty must not be conflated.
     if "theme" not in cfg:
-        cfg["theme"] = "longcarve"
-        print("deck.theme absent — using house default 雕龍 longcarve"
-              " (write theme = \"\" for Dark-Tech)")
+        cfg["theme"] = "atlas"
+        print("deck.theme absent — using authoring default Atlas 纸本"
+              " (write theme = \"longcarve\" for the old dark house style;"
+              " write theme = \"\" for Dark-Tech)")
     # [behavior] fragments = "steps" (default, incremental reveal) | "spotlight"
     # (all fragments visible on slide entry; click one to highlight it).
     frag_mode = str(doc.get("behavior", {}).get("fragments", "steps") or "steps")
@@ -357,6 +358,172 @@ def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# DECK PLUGIN REGISTRY — one catalog, two hosts
+# ---------------------------------------------------------------------------
+# Deck does NOT own a second store. It reads the same project `plugins/catalog.json`
+# that Board's Plugins page installs and updates, then consumes only the surfaces
+# a plugin explicitly declares under `provides.deck`:
+#
+#   "provides": { "deck": {
+#       "themes":    [{"id","title","summary","css"}],
+#       "templates": [{"id","title","description","html"}],
+#       "blocks":    [{"id","title","description","html"}],
+#       "storage":   {...}, "events": {...}
+#   }}
+#
+# Paths are relative to that plugin's manifest directory. Themes are inlined at
+# build time; templates/blocks are passed to the Studio as HTML strings, so the
+# output stays one offline file. Network discovery/installation belongs to the
+# Board store; build.py never fetches a URL.
+PLUGIN_SCHEMA = 1
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"WARNING: cannot read plugin manifest {path}: {exc}")
+        return None
+
+
+def _manifest_base(manifest_path: Path) -> Path:
+    return manifest_path.parent
+
+
+def _collect_manifest(manifest_path: Path, source: str):
+    data = _read_json(manifest_path)
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != PLUGIN_SCHEMA:
+        print(f"WARNING: {manifest_path} schema_version != {PLUGIN_SCHEMA}; skipped")
+        return None
+    deck = (data.get("provides") or {}).get("deck")
+    if not isinstance(deck, dict):
+        return None
+    return {
+        "id": data.get("id") or manifest_path.parent.name,
+        "title": data.get("title") or data.get("id") or manifest_path.parent.name,
+        "kind": data.get("kind") or "tool",
+        "source": source,
+        "base": _manifest_base(manifest_path),
+        "deck": deck,
+    }
+
+
+def _find_project_root(deck_dir: Path):
+    for root in (deck_dir, *deck_dir.parents):
+        if (root / "plugins" / "catalog.json").is_file():
+            return root
+    return None
+
+
+def discover_deck_plugins(deck_dir: Path) -> dict:
+    """Return the installed deck surfaces, deduplicated by plugin id.
+
+    The engine's own manifest is always first, so a project catalog entry for
+    `deck` does not hide the built-in themes/templates. A catalog plugin that is
+    not installed (path missing) is reported but does not fail the build: a deck
+    must still build on a machine that has only the engine.
+    """
+    manifests = []
+    engine_manifest = _collect_manifest(ENGINE / "longcarve-plugin.json", "builtin")
+    if engine_manifest:
+        manifests.append(engine_manifest)
+    project_root = _find_project_root(deck_dir)
+    if project_root:
+        catalog_path = project_root / "plugins" / "catalog.json"
+        catalog = _read_json(catalog_path) or {}
+        for entry in catalog.get("plugins", []):
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("path") or "").strip()
+            if not rel:
+                continue
+            plugin_dir = (project_root / rel).resolve()
+            if not plugin_dir.is_dir():
+                continue
+            manifest_path = plugin_dir / "longcarve-plugin.json"
+            if not manifest_path.is_file():
+                continue
+            item = _collect_manifest(manifest_path, "catalog")
+            if item:
+                # carry provenance from the catalog, not from the manifest (one identity)
+                item["repository"] = entry.get("repository") or ""
+                item["revision"] = entry.get("revision") or ""
+                manifests.append(item)
+    # dedupe by id, first wins (builtin before catalog)
+    seen_plugins = set()
+    uniq = []
+    for m in manifests:
+        if m["id"] in seen_plugins:
+            continue
+        seen_plugins.add(m["id"])
+        uniq.append(m)
+
+    out = {"schema": PLUGIN_SCHEMA, "root": str(project_root or ""),
+           "plugins": [], "themes": [], "templates": [], "blocks": [],
+           "css": [], "warnings": []}
+    seen_themes, seen_templates, seen_blocks = set(), set(), set()
+    for m in uniq:
+        deck = m["deck"]
+        entry = {"id": m["id"], "title": m["title"], "kind": m["kind"],
+                 "source": m["source"]}
+        if m.get("repository"):
+            entry["repository"] = m["repository"]
+        if m.get("revision"):
+            entry["revision"] = m["revision"]
+        out["plugins"].append(entry)
+        for theme in deck.get("themes", []) or []:
+            if not isinstance(theme, dict):
+                continue
+            tid = str(theme.get("id") or "").strip()
+            rel = str(theme.get("css") or "").strip()
+            if not tid or tid in seen_themes:
+                continue
+            css_path = (m["base"] / rel).resolve()
+            if not rel or not css_path.is_file():
+                out["warnings"].append(f"{m['id']}: theme {tid} css missing: {rel}")
+                continue
+            seen_themes.add(tid)
+            out["themes"].append({
+                "id": tid,
+                "title": theme.get("title") or tid,
+                "summary": theme.get("summary") or "",
+                "plugin": m["id"],
+                "css_path": str(css_path),
+            })
+            # Built-in runtime themes are already in alt_css; only plugin-owned
+            # stylesheets need an extra inline block.
+            if not css_path.is_relative_to(RUNTIME):
+                out["css"].append(f"/* ---- plugin {m['id']} · theme {tid} ---- */\n"
+                                  + read(css_path))
+        for key, bucket, seen in (("templates", out["templates"], seen_templates),
+                                  ("blocks", out["blocks"], seen_blocks)):
+            for item in deck.get(key, []) or []:
+                if not isinstance(item, dict):
+                    continue
+                iid = str(item.get("id") or "").strip()
+                rel = str(item.get("html") or "").strip()
+                if not iid or iid in seen:
+                    continue
+                html_path = (m["base"] / rel).resolve()
+                if not rel or not html_path.is_file():
+                    out["warnings"].append(f"{m['id']}: {key} {iid} html missing: {rel}")
+                    continue
+                seen.add(iid)
+                bucket.append({
+                    "id": iid,
+                    "title": item.get("title") or iid,
+                    "description": item.get("description") or "",
+                    "plugin": m["id"],
+                    "html": read(html_path),
+                })
+    for w in out["warnings"]:
+        print("WARNING: deck plugin: " + w)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # build
 # ---------------------------------------------------------------------------
 def build(deck_dir: Path) -> int:
@@ -366,12 +533,13 @@ def build(deck_dir: Path) -> int:
     css = read(RUNTIME / "theme.css")
     js = read(RUNTIME / "deck.js")
     editor = read(RUNTIME / "editor.js")
+    studio = read(RUNTIME / "studio.js")
     # LCDemo must be a CLASSIC script inlined BEFORE the sections: slide-local
     # <script> blocks run at parse time, long before the deferred runtime modules,
     # so a demo's LCDemo(...) call has to find the component already defined.
     demo = read(RUNTIME / "demo.js")
     for name, blob in (("theme.css", css), ("deck.js", js), ("editor.js", editor),
-                       ("demo.js", demo)):
+                       ("studio.js", studio), ("demo.js", demo)):
         if not blob:
             print(f"WARNING: runtime/{name} missing")
 
@@ -381,6 +549,18 @@ def build(deck_dir: Path) -> int:
         print(f"inlined alt theme: {p.name}")
     if not alt_themes:
         print("note: no runtime/theme-*.css alt themes present")
+
+    # Deck surfaces published by installed plugins in the SAME catalog Board uses.
+    # This is the only plugin discovery path; there is no second store.
+    deck_plugins = discover_deck_plugins(deck_dir)
+    plugin_css = "\n".join(deck_plugins["css"])
+    plugin_registry = json.dumps(deck_plugins, ensure_ascii=False).replace("</", "<\\/")
+    if deck_plugins["plugins"]:
+        print("deck plugins: " + ", ".join(
+            f"{p['id']}({p['source']})" for p in deck_plugins["plugins"]))
+        print(f"  {len(deck_plugins['themes'])} theme(s), "
+              f"{len(deck_plugins['templates'])} template(s), "
+              f"{len(deck_plugins['blocks'])} block(s)")
 
     extra_sheets = sorted(RUNTIME.glob("x-*.css"))
     extra_css = "\n".join(f"/* ---- {p.name} ---- */\n" + read(p) for p in extra_sheets)
@@ -438,6 +618,9 @@ def build(deck_dir: Path) -> int:
 <style id="deck-extra-css">
 {extra_css}
 </style>
+<style id="deck-plugin-themes">
+{plugin_css}
+</style>
 <style id="deck-katex-css">
 {katex_css}
 </style>
@@ -455,9 +638,11 @@ def build(deck_dir: Path) -> int:
 {chr(10).join(body)}
 {baked_tag}
 {cite_tag}
+<script type="application/json" id="deck-plugin-registry">{plugin_registry}</script>
 {deps_block}
 <script type="module" id="deck-editor">
 {editor}
+{studio}
 </script>
 <script type="module" id="deck-runtime">
 {js}
@@ -480,6 +665,9 @@ def build(deck_dir: Path) -> int:
     ven_used = sorted(k for k, v in _asset_src.items() if v == "vendor")
     if vite_used:
         print(f"third-party from vite bundle: {', '.join(vite_used)}")
+    if deck_plugins["plugins"]:
+        print("deck plugin surfaces: "
+              + ", ".join(p["id"] for p in deck_plugins["plugins"]))
     print(f"third-party from npm: {', '.join(npm_used) or '(none)'}")
     print(f"third-party from vendor/: {', '.join(ven_used) or '(none)'}")
     return 0

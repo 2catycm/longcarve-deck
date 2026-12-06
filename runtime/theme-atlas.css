@@ -1,0 +1,306 @@
+/* ============================================================
+   登壇 Dengtan — ATLAS · 现代学术纸本
+   A warm-paper, editorial theme for research talks: serif display
+   type, ink-black body, cinnabar + cobalt accents, hairline rules.
+   No glow, no bevel, no dark-tech gradients. The slide should look
+   like a well-set page, not a dashboard.
+
+   Toggle: document.documentElement.dataset.theme = 'atlas'
+   Every rule is scoped under [data-theme="atlas"], so switching back
+   to another theme restores that theme untouched.
+   ============================================================ */
+
+:root[data-theme="atlas"] {
+  --bg:        #f6f2ea;   /* warm paper */
+  --bg-2:      #efe9de;   /* recessed panel */
+  --bg-3:      #e8dfd0;   /* raised / code inline */
+  --ink:       #191b1f;   /* ink black */
+  --ink-dim:   #5b606a;   /* secondary text */
+  --ink-faint: #8b8e95;   /* captions */
+  --line:      #d8d0c2;   /* hairline */
+  --accent:    #df5b3c;   /* cinnabar / coral */
+  --accent-2:  #2457c5;   /* cobalt */
+  --accent-3:  #0f7a63;   /* pine */
+  --danger:    #b83a2e;
+  --ink-strong: var(--ink);
+  --chrome-scrim: rgba(246,242,234,.86);
+
+  --font-sans: "Inter", "Source Han Sans SC", "Noto Sans CJK SC",
+               "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-body: var(--font-sans);
+  --font-serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC",
+                "Iowan Old Style", Georgia, serif;
+  --fs-base: 25px;
+  --pad: 6.4vh 6.6vw;
+  --radius: 12px;
+}
+
+/* ---------- paper surface ---------- */
+[data-theme="atlas"] html,
+[data-theme="atlas"] body {
+  background: var(--bg);
+  color: var(--ink);
+}
+
+[data-theme="atlas"] .slide {
+  background:
+    radial-gradient(900px 560px at 92% -6%, rgba(223,91,60,.075), transparent 62%),
+    radial-gradient(760px 520px at -4% 104%, rgba(36,87,197,.055), transparent 60%),
+    repeating-linear-gradient(0deg, rgba(25,27,31,.018) 0 1px, transparent 1px 34px),
+    var(--bg);
+}
+[data-theme="atlas"] .slide::before {
+  content: "";
+  position: absolute; top: 0; left: 0; right: 0; height: 3px;
+  background: linear-gradient(90deg, var(--accent), #f0a36f 42%, var(--accent-2));
+  opacity: .9;
+}
+
+/* ---------- headings ---------- */
+[data-theme="atlas"] .slide h2 {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  letter-spacing: -.015em;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: .42em;
+  margin-bottom: .72em;
+}
+[data-theme="atlas"] .slide h2::after {
+  content: "";
+  width: 64px; height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: none;
+}
+[data-theme="atlas"] .slide h3 {
+  font-family: var(--font-sans);
+  color: var(--accent-2);
+  font-weight: 650;
+  letter-spacing: -.01em;
+}
+
+/* ---------- body text ---------- */
+[data-theme="atlas"] .slide p,
+[data-theme="atlas"] .slide li {
+  color: var(--ink);
+}
+[data-theme="atlas"] .slide strong { color: var(--ink); font-weight: 750; }
+[data-theme="atlas"] .slide em {
+  color: var(--accent);
+  font-style: italic;
+  text-decoration: underline;
+  text-decoration-color: rgba(223,91,60,.32);
+  text-underline-offset: .18em;
+}
+[data-theme="atlas"] .slide li::marker { color: var(--accent); }
+[data-theme="atlas"] .slide a {
+  color: var(--accent-2);
+  text-decoration-color: rgba(36,87,197,.35);
+  text-underline-offset: .16em;
+}
+
+/* ---------- inline code / blocks ---------- */
+[data-theme="atlas"] .slide code,
+[data-theme="atlas"] .m {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  color: #7a2f1e;
+  border-radius: 5px;
+}
+[data-theme="atlas"] .slide pre {
+  background: #1b1e24;
+  color: #ece6da;
+  border: 1px solid #2b2f37;
+  border-radius: 12px;
+  box-shadow: 0 18px 40px -28px rgba(0,0,0,.7);
+}
+[data-theme="atlas"] .slide pre code {
+  background: none;
+  border: 0;
+  color: inherit;
+}
+
+/* ---------- citation ---------- */
+[data-theme="atlas"] .cite {
+  color: var(--accent-2);
+  opacity: .92;
+  background: rgba(36,87,197,.06);
+  border-bottom: 1px solid rgba(36,87,197,.18);
+}
+
+/* ---------- callouts ---------- */
+[data-theme="atlas"] .q,
+[data-theme="atlas"] .eq,
+[data-theme="atlas"] .kpi {
+  background: rgba(255,255,255,.58);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 30px -24px rgba(25,27,31,.45);
+}
+[data-theme="atlas"] .q {
+  border-left: 4px solid var(--accent-2);
+  color: var(--ink);
+}
+[data-theme="atlas"] .q::before { color: var(--accent-2); }
+[data-theme="atlas"] .eq { color: var(--ink); }
+
+/* KPI: solid ink numeral, cobalt label rule */
+[data-theme="atlas"] .kpi-num {
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  color: var(--accent-2);
+  filter: none;
+  font-family: var(--font-serif);
+  letter-spacing: -.03em;
+}
+[data-theme="atlas"] .kpi > span:not(.kpi-num),
+[data-theme="atlas"] .kpi small { color: var(--ink-dim); }
+
+/* ---------- badges / chips ---------- */
+[data-theme="atlas"] .badge {
+  background: rgba(223,91,60,.08);
+  color: #9a3a25;
+  border: 1px solid rgba(223,91,60,.30);
+  border-radius: 999px;
+  letter-spacing: .05em;
+}
+
+/* ---------- takeaway ---------- */
+[data-theme="atlas"] .takeaway {
+  background: linear-gradient(90deg, rgba(223,91,60,.10), rgba(223,91,60,.02) 72%, transparent);
+  border-left: 4px solid var(--accent);
+  color: #6d2a1c;
+  box-shadow: none;
+  border-radius: 0 10px 10px 0;
+}
+
+/* ---------- notes ---------- */
+[data-theme="atlas"] .note { color: var(--ink-dim); }
+
+/* ---------- figures ---------- */
+[data-theme="atlas"] figure img,
+[data-theme="atlas"] .slide img {
+  border: 1px solid var(--line);
+  background: #fff;
+  box-shadow: 0 18px 46px -28px rgba(25,27,31,.55);
+  border-radius: 8px;
+}
+[data-theme="atlas"] figcaption {
+  color: var(--ink-faint);
+  font-size: .78em;
+}
+
+/* ---------- tables ---------- */
+[data-theme="atlas"] table {
+  background: rgba(255,255,255,.62);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: none;
+}
+[data-theme="atlas"] th,
+[data-theme="atlas"] td { border-bottom: 1px solid var(--line); }
+[data-theme="atlas"] thead th {
+  background: var(--bg-2);
+  color: var(--ink);
+  border-bottom: 2px solid var(--ink);
+  letter-spacing: .02em;
+}
+[data-theme="atlas"] tbody tr:nth-child(even) { background: rgba(239,233,222,.55); }
+[data-theme="atlas"] tbody tr:hover { background: rgba(36,87,197,.055); }
+[data-theme="atlas"] td strong { color: var(--accent-3); }
+
+/* ---------- title slide ---------- */
+[data-theme="atlas"] .slide.title {
+  text-align: left;
+  align-items: flex-start;
+  justify-content: center;
+}
+[data-theme="atlas"] .slide.title h1 {
+  font-family: var(--font-serif);
+  font-size: clamp(52px, 7.4vw, 106px);
+  line-height: .98;
+  letter-spacing: -.035em;
+  color: var(--ink);
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  filter: none;
+  max-width: 13em;
+}
+[data-theme="atlas"] .slide.title h1 .accent {
+  color: var(--accent);
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+}
+[data-theme="atlas"] .slide.title .kicker {
+  color: var(--accent-2);
+  letter-spacing: .18em;
+  font-size: .58em;
+  font-weight: 700;
+}
+[data-theme="atlas"] .slide.title .subtitle {
+  color: var(--ink-dim);
+  font-size: .92em;
+  max-width: 44em;
+  line-height: 1.55;
+}
+[data-theme="atlas"] .slide.title::after {
+  content: "";
+  position: absolute;
+  right: 7vw; bottom: 8vh;
+  width: 180px; height: 180px;
+  border: 1px solid rgba(223,91,60,.22);
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 34% 30%, rgba(223,91,60,.13), transparent 58%),
+    radial-gradient(circle at 70% 72%, rgba(36,87,197,.10), transparent 56%);
+  pointer-events: none;
+}
+[data-theme="atlas"] .slide.title .title-deco {
+  color: var(--ink-faint);
+  border-left: 2px solid var(--accent);
+  padding-left: .9em;
+}
+
+/* ---------- section / statement / cover: keep light-theme text visible ---------- */
+[data-theme="atlas"] .slide.layout-section :is(h1, h2),
+[data-theme="atlas"] .slide.layout-statement :is(h1, h2),
+[data-theme="atlas"] .slide.layout-cover :is(h1, h2),
+[data-theme="atlas"] .slide.layout-quote :is(blockquote, .q) {
+  color: var(--ink);
+}
+[data-theme="atlas"] .slide.layout-section,
+[data-theme="atlas"] .slide.layout-statement,
+[data-theme="atlas"] .slide.layout-cover {
+  text-align: left;
+  align-items: flex-start;
+}
+[data-theme="atlas"] .slide.layout-section h2::after,
+[data-theme="atlas"] .slide.layout-statement h2::after,
+[data-theme="atlas"] .slide.layout-cover h2::after {
+  left: 0;
+  transform: none;
+}
+
+/* ---------- chrome ---------- */
+[data-theme="atlas"] #deck-progress {
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  box-shadow: none;
+}
+[data-theme="atlas"] #deck-counter {
+  color: var(--ink-dim);
+  background: var(--chrome-scrim);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px -14px rgba(25,27,31,.5);
+}
+[data-theme="atlas"] #deck-counter b { color: var(--accent); }
+[data-theme="atlas"] .accent { color: var(--accent); }
+
+/* ---------- code highlighting: light token set ---------- */
+[data-theme="atlas"] .hljs {
+  background: #1b1e24;
+  color: #ece6da;
+}

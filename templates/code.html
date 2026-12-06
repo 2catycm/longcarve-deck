@@ -1,0 +1,22 @@
+<section class="slide layout-two-cols" data-title="代码与约束">
+  <h2>把“写哪里”变成可执行的约束</h2>
+  <div class="cols">
+    <div class="col">
+      <pre data-line-steps="1|2-4|5"><code class="language-python">def write(claim, commit):
+    card = board.claim(claim)
+    card.require("tests", "pdfs")
+    card.link(commit)
+    return card.verify()</code></pre>
+    </div>
+    <div class="col">
+      <h3>三个约束</h3>
+      <ul>
+        <li>没有卡，不开始写</li>
+        <li>没有 commit，不关闭卡</li>
+        <li>没有验证，不写进论文</li>
+      </ul>
+      <p class="takeaway">约束不是流程装饰，是 agent 的接口签名。<span class="cite">[LongCarve §4]</span></p>
+    </div>
+  </div>
+  <aside class="notes">代码是示意，不要逐行念；让听众看 return 之前的三个动词。</aside>
+</section>

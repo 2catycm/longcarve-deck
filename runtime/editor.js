@@ -168,7 +168,12 @@ function pushToDisk() {
 // a persisted order exists, physically reorder / add / remove DOM nodes so that
 // document.querySelectorAll('section.slide') (used by deck.js) is authoritative.
 
-function liveSlides() { return Array.from(document.querySelectorAll('section.slide')); }
+function liveSlides() {
+  // Studio thumbnails are live clones inside #lc-studio; they must never enter
+  // the document model (otherwise slide counts multiply on every sync).
+  return Array.from(document.querySelectorAll('section.slide'))
+    .filter((s) => !s.closest('#lc-studio'));
+}
 const sidOf = (slide) => slide.dataset.sid;
 
 // Insert a slide node into the body just before the first <script> (keeps slides
@@ -235,10 +240,12 @@ function slideStoreBySid(sid) {
 // ---------------------------------------------------------------------------
 const LAYOUTS = [
   ['default', '默认 Default'], ['two-cols', '双栏 Two-cols'],
-  ['image-left', '图左 Image-left'], ['image-right', '图右 Image-right'],
-  ['center', '居中 Center'], ['quote', '引用 Quote'],
-  ['section', '章节 Section'], ['statement', '声明 Statement'],
-  ['cover', '封面 Cover'],
+  ['three-cols', '三栏 Three-cols'], ['image-left', '图左 Image-left'],
+  ['image-right', '图右 Image-right'], ['center', '居中 Center'],
+  ['quote', '引用 Quote'], ['section', '章节 Section'],
+  ['statement', '声明 Statement'], ['cover', '封面 Cover'],
+  ['agenda', '议程 Agenda'], ['timeline', '时间线 Timeline'],
+  ['compare', '对比 Compare'], ['stat', '数字 Stat'],
 ];
 const LAYOUT_NAMES = LAYOUTS.map((l) => l[0]);
 function layoutOf(slide) {                // current layout class on a slide element
@@ -1369,6 +1376,7 @@ function showSlide(i) {
   refreshFilmstrip();
   updateStage();                       // re-place + re-fit the newly active slide
   renderPins();                        // 批注手指 markers for THIS slide
+  if (typeof window.__lcDeckStudio?.sync === 'function') window.__lcDeckStudio.sync();
 }
 
 // --- edit "stage" geometry ------------------------------------------------
@@ -1404,21 +1412,35 @@ function updateStage() {
   if (!slide) return;
 
   const vw = window.innerWidth, vh = window.innerHeight;
-  // reserved margins (measured live so ▤ toggle + resize track exactly)
-  let topReserve = 64;
-  if (toolbar && toolbar.style.display !== 'none') {
-    const r = toolbar.getBoundingClientRect();
-    if (r.height) topReserve = r.bottom;
-  }
-  let leftReserve = 0;
-  const fsHidden = document.documentElement.classList.contains('fs-hidden');
-  if (filmstrip && !fsHidden) {
-    const r = filmstrip.getBoundingClientRect();
-    if (r.width) leftReserve = r.right;
+  // reserved margins (measured live so the ▤ toggle, Studio panels and resize
+  // all track exactly). Studio mode uses the real grid panels; the legacy
+  // floating toolbar / filmstrip are ignored even though they still exist as
+  // hidden action holders.
+  let topReserve = 64, leftReserve = 0, rightReserve = 0, bottomReserve = 0;
+  const studioShell = document.getElementById('lc-studio');
+  if (studioShell && document.documentElement.classList.contains('lc-studio-on')) {
+    const top = studioShell.querySelector('.lcs-top');
+    const left = studioShell.querySelector('.lcs-left');
+    const right = studioShell.querySelector('.lcs-right');
+    const bottom = studioShell.querySelector('.lcs-bottom');
+    if (top) topReserve = top.getBoundingClientRect().bottom;
+    if (left) leftReserve = left.getBoundingClientRect().right;
+    if (right) rightReserve = Math.max(0, vw - right.getBoundingClientRect().left);
+    if (bottom) bottomReserve = Math.max(0, vh - bottom.getBoundingClientRect().top);
+  } else {
+    if (toolbar && toolbar.style.display !== 'none') {
+      const r = toolbar.getBoundingClientRect();
+      if (r.height) topReserve = r.bottom;
+    }
+    const fsHidden = document.documentElement.classList.contains('fs-hidden');
+    if (filmstrip && !fsHidden) {
+      const r = filmstrip.getBoundingClientRect();
+      if (r.width) leftReserve = r.right;
+    }
   }
   const availX = leftReserve + STAGE_GAP, availY = topReserve + STAGE_GAP;
-  const availW = Math.max(120, vw - availX - STAGE_GAP);
-  const availH = Math.max(120, vh - availY - STAGE_GAP);
+  const availW = Math.max(120, vw - availX - rightReserve - STAGE_GAP);
+  const availH = Math.max(120, vh - availY - bottomReserve - STAGE_GAP);
   const aspect = vw / vh;
   let w = availW, h = w / aspect;
   if (h > availH) { h = availH; w = h * aspect; }
@@ -1653,7 +1675,7 @@ function buildToolbar() {
 
   const themeSel = document.createElement('select');
   themeSel.title = 'Theme (t to cycle)';
-  [['', 'Dark-Tech'], ['longcarve', '雕龍 LongCarve'], ['longcarve2', '雕龍 2.0 金石留白'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
+  [['', 'Dark-Tech'], ['atlas', 'Atlas 纸本'], ['longcarve', '雕龍 LongCarve'], ['longcarve2', '雕龍 2.0 金石留白'], ['thu', '清华紫 THU'], ['thu-dark', '清华紫·夜'], ['minimal', 'Minimal']].forEach(([v, l]) => {
     const o = document.createElement('option'); o.value = v; o.textContent = l; themeSel.appendChild(o);
   });
   themeSel.value = store.theme || '';
@@ -1735,7 +1757,7 @@ function buildToolbar() {
 // ===========================================================================
 // 10. Theme (persisted) — cycle '' -> longcarve -> longcarve2 -> thu -> thu-dark -> minimal
 // ===========================================================================
-const THEMES = ['', 'longcarve', 'longcarve2', 'thu', 'thu-dark', 'minimal'];
+const THEMES = ['', 'atlas', 'longcarve', 'longcarve2', 'thu', 'thu-dark', 'minimal'];
 function applyTheme(t) {
   document.documentElement.dataset.theme = t || '';
   store.theme = t || '';
@@ -1746,6 +1768,7 @@ function applyTheme(t) {
   // channel. broadcastTheme is a no-op while deck.js is applying a REMOTE theme,
   // so presenter⇄audience never ping-pong.
   if (typeof window.__lcDeckBroadcastTheme === 'function') window.__lcDeckBroadcastTheme(t || '');
+  if (typeof window.__lcDeckStudio?.themeChanged === 'function') window.__lcDeckStudio.themeChanged(t || '');
 }
 // deck.js applies remote theme messages through this hook so the dropdown +
 // persistence stay in sync (not just document.documentElement.dataset.theme).
@@ -2213,6 +2236,7 @@ function setEditing(on) {
     // faithful to present. Content is verified non-clipped either way.
     liveSlides().forEach((s) => { s.style.transform = ''; s.style.transformOrigin = ''; });
   }
+  if (typeof window.__lcDeckStudio?.setEditing === 'function') window.__lcDeckStudio.setEditing(on);
 }
 
 // Enter edit mode; sync editIdx to whatever slide deck.js currently shows.
@@ -2602,12 +2626,14 @@ function clearSelection() {
   if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = null;
   clearExtraSel();
+  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
 function selectBlock(el) {
   if (!el) return;
   if (selectedBlockEl && selectedBlockEl !== el) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = el;
   el.classList.add('eb-selected');
+  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
 function selectedInfo() {
   if (!selectedBlockEl || !selectedBlockEl.isConnected) return null;

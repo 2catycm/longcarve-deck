@@ -180,6 +180,17 @@ def main() -> int:
         result.append(("editor selftest", body.lstrip().startswith("SELFTEST OK")))
         for ln in body.strip().splitlines()[1:]:
             print("      " + ln.strip())
+    # Studio shell is built by studio.js only in edit mode; the dump above is
+    # the cheapest place to verify it really mounted and its rails agree with
+    # the document (thumbnails are clones, so they must not inflate the count).
+    # --dump-dom embeds the bundled <script> source, which contains the very
+    # template strings we are counting; strip scripts/styles before counting.
+    visible = re.sub(r'<(script|style)\b.*?</\1>', '', st_dom, flags=re.S)
+    result.append(("studio shell mounted", 'id="lc-studio"' in visible))
+    thumbs = len(re.findall(r'class="lcs-thumb(?:\s|")', visible))
+    slides_total = len(re.findall(r'<section[^>]*class="slide(?:\s|")', visible))
+    result.append(("studio thumbs == real slides", thumbs > 0 and thumbs == slides_total - thumbs))
+    result.append(("studio page knobs in inspector", len(re.findall(r'class="lcs-knob-row"', st_dom)) > 0))
     js_err += [ln for ln in st_err.splitlines()
                if re.search(r"Uncaught|ReferenceError|TypeError|SyntaxError", ln)]
 
