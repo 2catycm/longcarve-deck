@@ -203,10 +203,14 @@ function nodeFromHTML(html) {
   return node ? document.importNode(node, true) : null;
 }
 
+const pristineSlideHtml = new Map();
 (function reconstructStructure() {
   // 1a. Assign stable ids to freshly-built slides (by their natural DOM order).
   const built = liveSlides();
-  built.forEach((s, i) => { if (!s.dataset.sid) s.dataset.sid = 'b' + i; });
+  built.forEach((s, i) => {
+    if (!s.dataset.sid) s.dataset.sid = 'b' + i;
+    pristineSlideHtml.set(s.dataset.sid, cleanSlideOuterHTML(s, s.dataset.sid));
+  });
   const builtBySid = new Map(built.map((s) => [s.dataset.sid, s]));
 
   // 1b. If a persisted order exists, materialise it. Otherwise leave natural order
@@ -238,8 +242,8 @@ function nodeFromHTML(html) {
 let slides = liveSlides();
 if (!slides.length) console.warn('[editor] no slides; editor idle');
 
-function ensureOrder() {                 // lazily snapshot current order into the store
-  if (!Array.isArray(store.order)) store.order = liveSlides().map(sidOf);
+function ensureOrder() {                 // snapshot live DOM order into the store
+  store.order = liveSlides().map(sidOf);
   return store.order;
 }
 function slideStoreBySid(sid) {
@@ -328,8 +332,8 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
   }
   html.editing { background: rgba(0,0,0,.35); }
   .edit-block.interactive { pointer-events:auto; }
-  html.editing .edit-block { outline:1px dashed rgba(56,189,248,.40); outline-offset:2px; }
-  html.editing .edit-block.interactive:hover { outline-color: rgba(56,189,248,.75); }
+  html.editing .edit-block { outline:none; user-select:none; }
+  html.editing .edit-block.interactive:hover:not(.eb-selected) { outline:1px dashed rgba(96,165,250,.6); outline-offset:2px; }
   html.editing .edit-block.dragging { outline:2px solid var(--accent,#f0b429); }
   /* --- block SELECTION outline (PowerPoint-style). Editor-only chrome (this <style>
      is stripped on export), so selection never leaks into present/export. --- */
@@ -343,7 +347,8 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     color:#0c1017; background:var(--accent,#f0b429); padding:3px 6px;
     border-radius:6px; cursor:grab; user-select:none; white-space:nowrap;
   }
-  html.editing .edit-block.interactive .eb-handle { display:inline-flex; }
+  html.editing .edit-block.interactive .eb-handle { display:none; }
+  html.editing .edit-block.eb-selected .eb-handle { display:inline-flex; }
   .eb-handle .eb-btn {
     border:none; background:rgba(0,0,0,.18); color:#0c1017; cursor:pointer;
     font-size:12px; line-height:1; padding:2px 5px; border-radius:4px; margin-left:2px;
@@ -356,7 +361,8 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     background:#fff; border:1.5px solid var(--accent,#f0b429); border-radius:2px;
     z-index:7; touch-action:none;
   }
-  html.editing .edit-block.eb-selected > .eb-rs { display:block; }
+  html.editing .edit-block.interactive > .eb-rs { display:none; }
+  html.editing .edit-block.eb-selected:not(.eb-locked) > .eb-rs { display:block; }
   .eb-rs-nw { top:-6px; left:-6px;                 cursor:nwse-resize; }
   .eb-rs-n  { top:-6px; left:50%; margin-left:-6px; cursor:ns-resize; }
   .eb-rs-ne { top:-6px; right:-6px;                cursor:nesw-resize; }
@@ -702,7 +708,9 @@ function renderMarkdown(md) {
 // 4. Free-layout blocks (markdown / image / html) — per-slide overlay + drag
 // ===========================================================================
 let editing = false;
-let editIdx = 0;                          // editor's own "current slide" pointer
+let editIdx = 0;
+let textEditEl = null;          // inline text-edit target (dblclick starts, Esc ends)
+let selectedAuthoredEl = null;  // in-flow object selected (not caret)                          // editor's own "current slide" pointer
 let structureDirty = false;               // set when slide add/delete/dup/reorder happens
 const overlays = new Map();               // slide element -> overlay div
 
@@ -747,10 +755,13 @@ function renderBlock(slide, sid, model) {
   if (model.type === 'markdown')   body.innerHTML = renderMarkdown(model.content || '');
   else if (model.type === 'image') body.innerHTML = `<img src="${model.src || ''}" alt="">`;
   else if (model.type === 'html')  body.innerHTML = model.content || ''; // raw HTML injection
-  // promoted authored elements are html blocks whose INNER text stays editable in edit mode
-  // (drag is via the handle; attachDrag already ignores pointerdown on a contenteditable body).
-  if (model.promoted != null && editing) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
-  else if (model.promoted != null) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
+  body.style.fontSize = model.fontSize ? model.fontSize + 'px' : '';
+  body.style.color = model.color || '';
+  body.style.textAlign = model.align || '';
+  body.style.fontWeight = model.bold ? '700' : '';
+  // WPS model: a block is first a selectable/draggable object; text edit starts on double-click.
+  if (model.promoted != null && body === textEditEl) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
+  else { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
   if (editing) decorateBlock(el, slide, sid, model);
   el.classList.toggle('interactive', editing);
   return el;
@@ -800,65 +811,81 @@ function decorateBlock(el, slide, sid, model) {
 // Movement is snapped (PPTist-style magnetic alignment) against the slide edges/
 // centre and the other blocks' edges/centres; the matched axes draw guide lines.
 // A whole multi-selection moves together, keeping relative offsets.
+function modelOfBlock(bEl) {
+  if (!bEl) return null;
+  const slide = bEl.closest('section.slide');
+  if (!slide) return null;
+  const s = store.slides[sidOf(slide)];
+  return ((s && s.blocks) || []).find((b) => b.id === bEl.dataset.bid) || null;
+}
+
 function attachDrag(el, slide, sid, model) {
-  let startX = 0, startY = 0, baseX = 0, baseY = 0, dragging = false, scale = 1, others = [];
-  el.addEventListener('pointerdown', (e) => {
-    if (!editing) return;
-    if (model.locked) return;
-    if (e.target.closest('.eb-btn')) return;
-    if (e.target.closest('.eb-rs')) return;                 // resize grips handle their own pointer
-    if (e.target.closest('.eb-body') && e.target.isContentEditable) return;
-    dragging = true;
-    startX = e.clientX; startY = e.clientY;
-    baseX = model.x || 0; baseY = model.y || 0;
-    const rect = el.getBoundingClientRect();
-    scale = (el.offsetWidth > 0) ? (rect.width / el.offsetWidth) : stageScaleNow(slide);
-    if (!scale || !isFinite(scale)) scale = 1;
-    others = coMoveModels(el, slide, sid);   // rest of the multi-selection, with base x/y
-    try { el.setPointerCapture(e.pointerId); } catch (_) {}
-    el.classList.add('dragging');
-    e.preventDefault(); e.stopPropagation();
+  const bEl = el;
+  let down = false, moving = false, sx = 0, sy = 0, startX = 0, startY = 0, scale = 1, pointerId = null;
+  let group = [];
+
+  bEl.addEventListener('pointerdown', (e) => {
+    if (!editing || model.locked || e.button !== 0) return;
+    if (e.target.closest('.eb-handle button, .eb-rs')) return;
+    if (textEditEl && textEditEl.contains(e.target)) {
+      if (selectedBlockEl !== bEl) selectBlock(bEl);
+      return;
+    }
+    down = true; moving = false; pointerId = e.pointerId;
+    sx = e.clientX; sy = e.clientY;
+    scale = Math.max(0.05, bEl.getBoundingClientRect().width / Math.max(1, bEl.offsetWidth || 1));
+    startX = model.x || 0; startY = model.y || 0;
+    group = selectionEls().filter((o) => o !== bEl).map((o) => {
+      const m = modelOfBlock(o);
+      return m && !m.locked ? { el: o, m, x: m.x || 0, y: m.y || 0 } : null;
+    }).filter(Boolean);
   });
-  el.addEventListener('pointermove', (e) => {
-    if (!dragging) return;
-    const rawX = baseX + (e.clientX - startX) / scale;
-    const rawY = baseY + (e.clientY - startY) / scale;
-    const box = { x: rawX, y: rawY, w: el.offsetWidth, h: el.offsetHeight };
-    // Alt/Option temporarily disables magnetism, like every desktop editor.
-    const snap = e.altKey ? { dx: 0, dy: 0, guides: [] } : computeSnap(slide, sid, box, model.id);
-    model.x = Math.round(rawX + snap.dx);
-    model.y = Math.round(rawY + snap.dy);
-    el.style.transform = `translate(${model.x}px, ${model.y}px)`;
-    others.forEach((o) => {
-      o.model.x = Math.round(o.bx + (model.x - baseX));
-      o.model.y = Math.round(o.by + (model.y - baseY));
-      o.el.style.transform = `translate(${o.model.x}px, ${o.model.y}px)`;
+
+  window.addEventListener('pointermove', (e) => {
+    if (!down || e.pointerId !== pointerId) return;
+    const dxRaw = e.clientX - sx, dyRaw = e.clientY - sy;
+    if (!moving) {
+      if (Math.hypot(dxRaw, dyRaw) < 4) return;
+      moving = true;
+      bEl.classList.add('dragging');
+      if (selectedBlockEl !== bEl && !e.shiftKey) clearExtraSel();
+      if (selectedBlockEl !== bEl) selectBlock(bEl);
+      try { bEl.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    e.preventDefault();
+    const dx = dxRaw / scale, dy = dyRaw / scale;
+    const w = model.w || bEl.offsetWidth, h = bEl.offsetHeight;
+    const snap = computeSnap(slide, sid, { x: startX + dx, y: startY + dy, w, h }, model.id);
+    const mx = startX + dx + snap.dx - (startX + dx), my = startY + dy + snap.dy - (startY + dy);
+    model.x = Math.round(startX + dx + mx); model.y = Math.round(startY + dy + my);
+    bEl.style.transform = `translate(${model.x}px, ${model.y}px)`;
+    group.forEach((g) => {
+      g.m.x = Math.round(g.x + dx + mx); g.m.y = Math.round(g.y + dy + my);
+      g.el.style.transform = `translate(${g.m.x}px, ${g.m.y}px)`;
     });
     drawGuides(slide, snap.guides);
     showBadge(el, `${model.x}, ${model.y} · ${el.offsetWidth}×${el.offsetHeight}`);
   });
-  const end = (e) => {
-    if (!dragging) return;
-    dragging = false;
-    el.classList.remove('dragging');
-    clearGuides(slide); hideBadge();
-    try { el.releasePointerCapture(e.pointerId); } catch (_) {}
-    save();
+
+  const finish = (e) => {
+    if (!down || (e.pointerId != null && e.pointerId !== pointerId)) return;
+    down = false;
+    if (moving) {
+      moving = false;
+      bEl.classList.remove('dragging');
+      clearGuides(slide);
+      hideBadge();
+      saveNow();
+      updateStage();
+    } else if (e && e.type === 'pointerup') {
+      if (e.shiftKey && selectedBlockEl && selectedBlockEl !== bEl) { toggleExtraSel(bEl); updateStageHint(); }
+      else { clearExtraSel(); selectBlock(bEl); }
+    }
   };
-  el.addEventListener('pointerup', end);
-  el.addEventListener('pointercancel', end);
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
 }
 
-// ---------------------------------------------------------------------------
-// PowerPoint-style RESIZE — 8 grips (nw n ne e se s sw w). Pointer movement is
-// mapped screen->slide-local through the current stage scale so 1px mouse ≈ 1px
-// slide-local: the block lives inside the edit-stage-transformed (+zoom) active
-// slide, and its on-screen size = local size × (that composite scale). We recover
-// the composite scale as rect.width / offsetWidth on the block itself (unit-safe:
-// offsetWidth is the same px unit we write to style.width and read back on restore).
-// Corner grips resize both axes; edge grips one. NW/N/W grips also move the origin
-// (model.x/model.y). Image blocks lock aspect on corner drags (Shift = free).
-// ---------------------------------------------------------------------------
 const RS_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 const MIN_W = 60, MIN_H = 30;
 
@@ -996,6 +1023,19 @@ function assignPids() {
       if (!p) return;
       if (p.classList.contains('slide') || p.classList.contains('col')) el.dataset.pid = sid + ':p' + (n++);
     });
+    // Pass 2 (Studio drag-any-box): top-level/card divs, tables and figures not already
+    // covered by an outer data-pid box. Deterministic document order so reloads match.
+    slide.querySelectorAll('table, figure').forEach((el) => {
+      if (el.dataset.pid || el.closest('.edit-overlay, aside.notes, [data-editor-chrome], button, a')) return;
+      if (el.classList.contains('stage-frame') || el.classList.contains('stage-canvas')) return;
+      if (el.closest('[data-pid]')) return;
+      const p = el.parentElement;
+      if (!p || !(p.classList.contains('slide') || p.classList.contains('col') || p.tagName === 'DIV')) return;
+      if (el.closest('table') && el.tagName !== 'TABLE') return;
+      if (el.tagName === 'DIV' && /(^|\s)(lcs-|eb-|notes|thu-src)/.test(el.className || '')) return;
+      if (el.offsetWidth < 60 || el.offsetHeight < 18) return;
+      el.dataset.pid = sid + ':p' + (n++);
+    });
   });
 }
 
@@ -1037,7 +1077,7 @@ function eligiblePromote(start) {
   return el;
 }
 
-function promoteElement(el) {
+function promoteElement(el, opts = {}) {
   const slide = el.closest('section.slide');
   if (!slide) return null;
   const sid = sidOf(slide);
@@ -1046,26 +1086,34 @@ function promoteElement(el) {
   const s = slideStoreBySid(sid);
   s.promoted ||= {};
   if (s.promoted[pid]) return null;                     // already promoted
+  const cs = getComputedStyle(el);
   const box = localRectOf(slide, el);                   // position BEFORE we hide it
   // capture current (post-text-edit) HTML, stripped of editor-only attributes
   const clone = el.cloneNode(true);
-  clone.classList.remove('promoted-hidden');
+  clone.classList.remove('promoted-hidden', 'lc-authored-sel');
   clone.removeAttribute('data-pid');
   clone.querySelectorAll('[data-editor-chrome]').forEach((n) => n.remove());
   clone.querySelectorAll('[contenteditable]').forEach((n) => { n.removeAttribute('contenteditable'); n.classList.remove('editable-text'); });
   clone.removeAttribute('contenteditable'); clone.classList.remove('editable-text');
   clone.querySelectorAll('[data-eid],[data-pid]').forEach((n) => { n.removeAttribute('data-eid'); n.removeAttribute('data-pid'); });
   clone.removeAttribute('data-eid');
+  // Width follows the block box (100%) so resizing the promoted block works naturally;
+  // margin:0 keeps the clone's visual box flush with model.x / model.y.
+  clone.style.width = '100%';
+  clone.style.boxSizing = 'border-box';
+  clone.style.margin = '0';
+  clone.style.height = 'auto';
   const model = {
     id: nextId(), type: 'html', content: clone.outerHTML, promoted: pid,
-    x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w),  // ceil: never under-size the copy (a sub-px round-down could force the text to wrap 1 extra line, nudging the edit-stage autofit)
+    x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w),
+    textAlign: cs.textAlign && cs.textAlign !== 'start' ? cs.textAlign : undefined,
   };
   s.blocks.push(model);
   s.promoted[pid] = model.id;
   el.classList.add('promoted-hidden');                  // hide original (no duplicate)
   const bEl = renderBlock(slide, sid, model);
-  saveNow();
-  updateStage();
+  if (!opts.deferSave) saveNow();
+  if (!opts.deferStage) updateStage();
   return bEl;
 }
 
@@ -1127,6 +1175,7 @@ function hidePromoteBtn() { if (promoteBtn) promoteBtn.style.display = 'none'; p
 
 document.addEventListener('mouseover', (e) => {
   if (!editing) return;
+  if (document.documentElement.classList.contains('lc-studio-on')) { hidePromoteBtn(); return; }
   if (promoteBtn && (e.target === promoteBtn || promoteBtn.contains(e.target))) return;
   const el = eligiblePromote(e.target);
   if (el) { promoteTarget = el; positionPromoteBtn(el); }
@@ -1383,17 +1432,103 @@ function openBlockEditor(slide, sid, model, el) {
 // ===========================================================================
 // 6. Inline text editing (contenteditable) — stable eids "<sid>:<n>"
 // ===========================================================================
-const TEXT_SEL = 'h1,h2,h3,h4,p,li,figcaption,.takeaway';
+const TEXT_SEL = 'h1,h2,h3,h4,p,li,figcaption,.takeaway';   // legacy order preserved for stored eids
+const EXTRA_TEXT_SEL = 'td,th,caption,blockquote,dt,dd,h5,h6,div,span';
+const pristineInlineCss = new Map();
 
 function assignEids() {
   liveSlides().forEach((slide) => {
     const sid = sidOf(slide);
     let n = 0;
     slide.querySelectorAll(TEXT_SEL).forEach((el) => {
-      if (el.closest('.edit-overlay')) return;   // skip free-block internals
+      if (el.closest('.edit-overlay, aside.notes')) return;
       el.dataset.eid = sid + ':' + (n++);
     });
+    // Extra text units (table cells, h5/h6, blockquote, leaf divs/spans) appended AFTER
+    // legacy indices and never nested inside another [data-eid] so innerHTML overrides never conflict.
+    slide.querySelectorAll(EXTRA_TEXT_SEL).forEach((el) => {
+      if (el.dataset.eid || el.closest('.edit-overlay, aside.notes, [data-editor-chrome], button, a')) return;
+      if (el.closest('[data-eid]') || el.querySelector('[data-eid]')) return;
+      if (el.querySelector('table,ul,ol,pre,svg,img')) return;
+      if (el.tagName === 'DIV' || el.tagName === 'SPAN') {
+        const directText = Array.from(el.childNodes).some((c) => c.nodeType === 3 && c.textContent.trim().length > 0);
+        if (!directText || el.children.length > 4) return;
+      }
+      el.dataset.eid = sid + ':' + (n++);
+    });
+    // Pass 3: movable PPT color shapes and images (never full-bleed backgrounds).
+    slide.querySelectorAll('.thu-fill, img').forEach((el) => {
+      if (el.dataset.eid || el.closest('.edit-overlay, aside.notes, [data-editor-chrome]')) return;
+      const st = el.getAttribute('style') || '';
+      const wm = st.match(/width\s*:\s*([\d.]+)px/i), hm = st.match(/height\s*:\s*([\d.]+)px/i);
+      if (wm && hm && parseFloat(wm[1]) >= 1200 && parseFloat(hm[1]) >= 680) return;
+      if (el.classList.contains('thu-fill')) el.dataset.shape = '1';
+      el.dataset.eid = sid + ':' + (n++);
+    });
+    slide.querySelectorAll('[data-eid]').forEach((el) => {
+      if (!pristineInlineCss.has(el.dataset.eid)) pristineInlineCss.set(el.dataset.eid, el.getAttribute('style') || '');
+    });
   });
+}
+function baseTransformOf(baseCss) {
+  const m = (baseCss || '').match(/(?:^|;)\s*transform\s*:\s*([^;]+)/i);
+  return m ? m[1].trim() : '';
+}
+function applyGeoTransform(el, baseTf, g) {
+  const parts = [];
+  if (baseTf && baseTf !== 'none') parts.push(baseTf);
+  if (g && (g.dx || g.dy)) parts.push('translate(' + Math.round(g.dx || 0) + 'px, ' + Math.round(g.dy || 0) + 'px)');
+  if (parts.length) el.style.transform = parts.join(' ');
+  else el.style.removeProperty('transform');
+  if (g && g.w) el.style.width = Math.round(g.w) + 'px';
+}
+function applyTextStyles() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    slide.querySelectorAll('[data-eid]').forEach((el) => {
+      if (el.closest('.edit-overlay')) return;
+      const base = pristineInlineCss.get(el.dataset.eid) || '';
+      if (base) el.setAttribute('style', base); else el.removeAttribute('style');
+      const st = s && s.styles && s.styles[el.dataset.eid];
+      if (st && typeof st === 'object') {
+        Object.entries(st).forEach(([k, v]) => { el.style[k] = (v != null ? v : ''); });
+      }
+      const g = s && s.geo && s.geo[el.dataset.eid];
+      applyGeoTransform(el, baseTransformOf(base), g);
+    });
+  });
+  applyImageOverrides();
+}
+const pristineImgSrc = new Map();
+function applyImageOverrides() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    slide.querySelectorAll('img[data-eid]').forEach((el) => {
+      if (el.closest('.edit-overlay')) return;
+      if (!pristineImgSrc.has(el.dataset.eid)) pristineImgSrc.set(el.dataset.eid, el.getAttribute('src') || '');
+      const override = s && s.images && s.images[el.dataset.eid];
+      const want = override || pristineImgSrc.get(el.dataset.eid) || '';
+      if (el.getAttribute('src') !== want) el.setAttribute('src', want);
+    });
+  });
+}
+function nudgeAuthored(key, step) {
+  const el = selectedAuthoredEl;
+  if (!el || !el.dataset.eid || /^(TD|TH)$/.test(el.tagName)) return false;
+  const slide = el.closest('section.slide'); if (!slide) return false;
+  const sid = sidOf(slide), eid = el.dataset.eid;
+  const st = slideStoreBySid(sid);
+  st.geo ||= {};
+  const g = Object.assign({ dx: 0, dy: 0 }, st.geo[eid] || {});
+  if (key === 'ArrowLeft') g.dx -= step;
+  else if (key === 'ArrowRight') g.dx += step;
+  else if (key === 'ArrowUp') g.dy -= step;
+  else if (key === 'ArrowDown') g.dy += step;
+  st.geo[eid] = g;
+  applyGeoTransform(el, baseTransformOf(pristineInlineCss.get(eid) || ''), g);
+  save();   // debounced: a burst of arrow nudges collapses into one undo entry
+  if (window.__lcDeckStudio && typeof window.__lcDeckStudio.refreshAuthoredPos === 'function') window.__lcDeckStudio.refreshAuthoredPos();
+  return true;
 }
 function applyTextOverrides() {
   liveSlides().forEach((slide) => {
@@ -1401,18 +1536,144 @@ function applyTextOverrides() {
     if (!s || !s.texts) return;
     for (const [eid, html] of Object.entries(s.texts)) {
       const el = slide.querySelector(`[data-eid="${CSS.escape(eid)}"]`);
-      if (el) el.innerHTML = html;
+      if (el && !el.closest('.edit-overlay')) el.innerHTML = html;
     }
   });
 }
 function setEditableText(on) {
+  if (!on && textEditEl) endTextEdit(false);
   liveSlides().forEach((slide) => {
     slide.querySelectorAll('[data-eid]').forEach((el) => {
-      if (on) { el.setAttribute('contenteditable', 'true'); el.classList.add('editable-text'); }
+      if (el === textEditEl && on) { el.setAttribute('contenteditable', 'true'); el.classList.add('editable-text'); }
       else { el.removeAttribute('contenteditable'); el.classList.remove('editable-text'); }
     });
   });
 }
+function isTypingTarget(t) {
+  if (!t || t === document || t === window) return false;
+  return !!(t.isContentEditable || (t.tagName && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)));
+}
+function clearAuthoredSelection(silent) {
+  if (selectedAuthoredEl) selectedAuthoredEl.classList.remove('lc-authored-sel');
+  selectedAuthoredEl = null;
+  if (!silent && typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+}
+function selectAuthored(el) {
+  if (!el || !editing) return;
+  if (textEditEl && textEditEl !== el) endTextEdit(true);
+  clearSelection(true);
+  selectedAuthoredEl = el;
+  el.classList.add('lc-authored-sel');
+  updateStageHint();
+  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+}
+function beginTextEdit(target, x, y) {
+  if (!target || !editing) return;
+  if (textEditEl === target) { try { target.focus({ preventScroll: true }); } catch (_) {} return; }
+  if (textEditEl) endTextEdit(true);
+  const inBlock = target.classList.contains('eb-body');
+  if (!inBlock && !target.hasAttribute('data-eid')) return;
+  clearSelection(true);
+  clearAuthoredSelection(true);
+  textEditEl = target;
+  textEditEl._lcBaseline = textEditEl.innerHTML;
+  textEditEl.setAttribute('contenteditable', 'true');
+  textEditEl.classList.add('editable-text', 'lc-inline-editing');
+  if (inBlock) {
+    const blk = target.closest('.edit-block');
+    if (blk) { clearExtraSel(); selectBlock(blk); }
+  } else {
+    selectedAuthoredEl = target;
+    target.classList.add('lc-authored-sel');
+  }
+  try { target.focus({ preventScroll: true }); } catch (_) { try { target.focus(); } catch (__) {} }
+  try {
+    const range = document.caretRangeFromPoint(x, y);
+    if (range && target.contains(range.commonAncestorContainer)) {
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  } catch (_) {}
+  updateStageHint();
+  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+}
+function endTextEdit(reselect = true) {
+  const el = textEditEl;
+  if (!el) return;
+  textEditEl = null;
+  el.removeAttribute('contenteditable');
+  el.classList.remove('lc-inline-editing');
+  const changed = el.innerHTML !== el._lcBaseline;
+  delete el._lcBaseline;
+  if (el.classList.contains('eb-body')) {
+    const blk = el.closest('.edit-block');
+    const m = modelOfBlock(blk);
+    if (m) m.content = el.innerHTML;
+    if (changed) saveNow();
+    if (reselect && editing && blk && blk.isConnected) selectBlock(blk);
+  } else {
+    if (el.hasAttribute('data-eid') && el.isConnected) {
+      const eid = el.dataset.eid;
+      const sid = eid.slice(0, eid.lastIndexOf(':'));
+      slideStoreBySid(sid).texts[eid] = el.innerHTML;
+    }
+    if (changed) saveNow();
+    if (reselect && editing && el.isConnected) selectAuthored(el);
+  }
+  if (document.activeElement === el) { try { el.blur(); } catch (_) {} }
+  updateStageHint();
+  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+}
+function demoteSelectedBlock() {
+  const info = selectedInfo();
+  if (!info || info.model.promoted == null) return false;
+  const el = info.el;
+  clearSelection();
+  demoteBlock(info.slide, info.sid, info.model, el);
+  return true;
+}
+function findStudioBlockSpot(slide, sid, w, h) {
+  const list = (slideStoreBySid(sid).blocks || []);
+  if (!list.length) return { x: 110, y: 120 };
+  const cw = slide.offsetWidth || 1280, ch = slide.offsetHeight || 720;
+  const offsets = [];
+  for (let k = 1; k <= 10; k++) {
+    offsets.push([48 * k, 44 * k], [48 * k, 0], [0, 44 * k], [24 * k, 36 * k], [36 * k, 20 * k]);
+  }
+  for (const [ox, oy] of offsets) {
+    const x = 110 + ox, y = 120 + oy;
+    if (x < 16 || y < 16 || x + w > cw - 16 || y + h > ch - 16) continue;
+    let overlap = 0;
+    list.forEach((b) => {
+      const bx = b.x || 0, by = b.y || 0, bw = b.w || w, bh = b.h || h;
+      const iw = Math.max(0, Math.min(x + w, bx + bw) - Math.max(x, bx));
+      const ih = Math.max(0, Math.min(y + h, by + bh) - Math.max(y, by));
+      overlap += iw * ih;
+    });
+    if (overlap < w * h * 0.08) return { x, y };
+  }
+  return { x: 110 + list.length * 28, y: 120 + list.length * 24 };
+}
+function insertStudioBlock(type, opts = {}) {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return null;
+  const sid = sidOf(slide);
+  const w = opts.w || (type === 'image' ? 360 : 440);
+  const spot = findStudioBlockSpot(slide, sid, w, type === 'image' ? 240 : 120);
+  const model = { id: nextId(), type, x: opts.x != null ? opts.x : spot.x, y: opts.y != null ? opts.y : spot.y, w };
+  if (type === 'markdown') model.content = opts.content || '双击编辑文字';
+  else if (type === 'html') model.content = opts.content || '<div style="padding:16px;border:1px solid currentColor;border-radius:8px">自定义 HTML / 公式 / 图示</div>';
+  else if (type === 'image') model.src = opts.src || '';
+  slideStoreBySid(sid).blocks.push(model);
+  const el = renderBlock(slide, sid, model);
+  saveNow();
+  clearAuthoredSelection(true);
+  selectBlock(el);
+  updateStage();
+  return el;
+}
+
 // Delegated: persist any inline text edit under its slide sid.
 document.addEventListener('input', (e) => {
   if (!editing) return;
@@ -1482,7 +1743,10 @@ document.addEventListener('paste', (e) => {
 // ===========================================================================
 function showSlide(i) {
   const live = liveSlides();
-  editIdx = Math.max(0, Math.min(live.length - 1, i));
+  const nextIdx = Math.max(0, Math.min(live.length - 1, i));
+  if (textEditEl) endTextEdit(false);
+  if (nextIdx !== editIdx || i !== nextIdx) { clearSelection(true); clearAuthoredSelection(true); }
+  editIdx = nextIdx;
   live.forEach((s, k) => s.classList.toggle('active', k === editIdx));
   hidePromoteBtn();
   if (toolbar && toolbar._layoutSel && live[editIdx]) toolbar._layoutSel.value = layoutOf(live[editIdx]);
@@ -1681,7 +1945,6 @@ function insertSlideNode(node, atIdx) {
   document.body.insertBefore(node, ref);
   if (!pristineTitles.has(node.dataset.sid)) pristineTitles.set(node.dataset.sid, node.dataset.title || '');
   ensureOrder();
-  store.order.splice(atIdx, 0, node.dataset.sid);
   markDirty(); saveNow(); showSlide(atIdx);
 }
 
@@ -1729,35 +1992,40 @@ function duplicateSlide(i) {
   restoreBlocks(); assignEids(); assignPids(); applyPromotions(); setEditableText(true); setEditableNotes(true);
 }
 
-function deleteSlide(i) {
+function deleteSlide(i, opts = {}) {
   const live = liveSlides();
-  if (live.length <= 1) { alert('At least one slide is required.'); return; }
-  const slide = live[i]; if (!slide) return;
-  if (!confirm(`Delete slide ${i + 1}?`)) return;
+  const inStudio = !!document.documentElement.classList.contains('lc-studio-on');
+  if (live.length <= 1) {
+    if (inStudio && typeof window.__lcDeckStudio?.toast === 'function') window.__lcDeckStudio.toast('至少需要保留一页幻灯片');
+    else alert('At least one slide is required.');
+    return false;
+  }
+  const slide = live[i]; if (!slide) return false;
+  if (!inStudio && !opts.skipConfirm && !confirm(`Delete slide ${i + 1}?`)) return false;
   const sid = sidOf(slide);
+  // Keep a restorable HTML snapshot (for undo in place, without losing edits) and remove from live order.
+  if (!store.created[sid]) store.created[sid] = pristineSlideHtml.get(sid) || cleanSlideOuterHTML(slide, sid);
   ensureOrder();
   store.order = store.order.filter((s) => s !== sid);
-  delete store.created[sid];
-  // keep store.slides[sid] edits around harmlessly (orphaned); prune to stay tidy:
-  delete store.slides[sid];
   slide.remove();
   markDirty(); saveNow();
   showSlide(Math.min(i, liveSlides().length - 1));
+  return true;
 }
 
 function reorderSlide(from, to) {
-  if (from === to || from + 1 === to) { refreshFilmstrip(); return; }
   const live = liveSlides();
-  const node = live[from]; if (!node) return;
-  ensureOrder();
-  const sid = store.order.splice(from, 1)[0];
+  const node = live[from]; if (!node) return false;
+  to = Math.max(0, Math.min(live.length, to));
   const insertAt = from < to ? to - 1 : to;
-  store.order.splice(insertAt, 0, sid);
-  // reflect in DOM: reinsert node before the target position's node (or anchor)
+  if (from === insertAt) { if (window.__lcDeckStudio) window.__lcDeckStudio.sync(); return false; }
   const others = liveSlides().filter((s) => s !== node);
   const refNode = others[insertAt] || slideAnchor();
   document.body.insertBefore(node, refNode);
+  ensureOrder();                        // store.order mirrors resulting DOM order exactly
   markDirty(); saveNow(); showSlide(insertAt);
+  if (window.__lcDeckStudio) window.__lcDeckStudio.sync();
+  return true;
 }
 
 // ===========================================================================
@@ -2332,6 +2600,8 @@ function setEditing(on) {
   if (toolbar && toolbar._themeSel) toolbar._themeSel.value = document.documentElement.dataset.theme || '';
   document.documentElement.classList.toggle('editing', on);
   if (!on) {                                    // leaving edit: drop picker chrome
+    clearSelection(true);
+    clearAuthoredSelection(true);
     if (pickMode) setPickMode(pickMode);
     if (xrayEl) xrayEl.style.display = 'none';
     if (fbPanel) fbPanel.style.display = 'none';
@@ -2348,13 +2618,8 @@ function setEditing(on) {
       if (el) {
         if (on) decorateBlock(el, slide, sidOf(slide), model);
         el.classList.toggle('interactive', on);
-        if (model.promoted != null) {                    // keep promoted content text-editable
-          const body = el.querySelector('.eb-body');
-          if (body) {
-            if (on) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
-            else { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
-          }
-        }
+        const body = el.querySelector('.eb-body');
+        if (body && body !== textEditEl) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
       }
     });
   });
@@ -2757,17 +3022,34 @@ function renderKnobPanel() {
 
 // --- selection (single block is enough; filmstrip still owns slide selection) ---
 let selectedBlockEl = null;
-function clearSelection() {
+function updateStageHint() {
+  try {
+    const h = document.querySelector('#lc-studio .lcs-stage-hint');
+    if (!h) return;
+    if (textEditEl) h.textContent = '正在编辑文字 · Esc 完成编辑（不退出编辑器）';
+    else if (selectedBlockEl) h.textContent = '拖动移动 · 拖边角缩放 · 方向键微调 · Esc 取消选中';
+    else if (selectedAuthoredEl) h.textContent = '双击改字 · 方向键微调 1px (Shift 10px) · 右侧检查面板调位置/字号 · Esc 取消选中';
+    else h.textContent = '单击选中对象 · 双击文字直接改写 · 拖动对象直接移动';
+  } catch (_) {}
+}
+function clearSelection(silent) {
+  if (typeof hideBadge === 'function') hideBadge();
   if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = null;
   clearExtraSel();
-  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+  if (!silent) {
+    updateStageHint();
+    if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+  }
 }
 function selectBlock(el) {
   if (!el) return;
+  if (textEditEl && !el.contains(textEditEl)) endTextEdit(false);
+  if (selectedAuthoredEl) clearAuthoredSelection(true);
   if (selectedBlockEl && selectedBlockEl !== el) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = el;
   el.classList.add('eb-selected');
+  updateStageHint();
   if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
 function selectedInfo() {
@@ -2800,6 +3082,132 @@ document.addEventListener('pointerdown', (e) => {
   if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes, #lc-studio, #lc-selbar, #lcs-palette, .lcs-ctx-menu, .lcs-menu, #deck-knobs, #deck-xray, #deck-note')) return;
   clearSelection();
 }, true);
+
+// Authored-object selection, double-click inline edit, and drag-to-promote controller.
+// Free blocks handle their own pointer drag in attachDrag; this controller handles
+// authored (in-flow) boxes/cells and empty slide background.
+(function authoredPointerController() {
+  let pend = null;
+
+  function inChrome(t) {
+    return !t || !t.closest || !!t.closest('#lc-studio, #lc-selbar, #lcs-help, #lcdeck-palette, #deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, #deck-xray, #deck-note, aside.notes, button, a, .cite-evidence') || !!(t.closest('[data-editor-chrome]') && !t.closest('.edit-overlay, .edit-block, .eb-handle') || t.closest('.eb-btn')); 
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (!editing || e.button !== 0 || pickMode || inChrome(e.target)) { pend = null; return; }
+    if (e.target.closest('.edit-block')) { pend = null; return; }
+    if (textEditEl && textEditEl.contains(e.target)) return;
+    if (textEditEl) endTextEdit(false);
+    const slide = e.target.closest('section.slide');
+    const eidEl = e.target.closest('[data-eid]');
+    const isCell = !!(e.target.closest('td, th') || (eidEl && /^(TD|TH)$/.test(eidEl.tagName)));
+    const selTarget = eidEl || (e.target.closest('table, figure') || null);
+    // Dragging moves non-cell authored boxes/shapes/images directly (transform offset, never cloned).
+    const dragEl = (!isCell && selTarget && selTarget.dataset.eid && !selTarget.closest('table')) ? selTarget : null;
+    pend = {
+      x: e.clientX, y: e.clientY, moved: false, slide, selTarget, dragEl,
+      eid: dragEl ? dragEl.dataset.eid : null, sid: slide ? sidOf(slide) : null,
+      scale: 1, baseTf: '', dirtyGeo: false, sx0: 0, sy0: 0, origDx: 0, origDy: 0,
+    };
+  }, true);
+
+  window.addEventListener('pointermove', (e) => {
+    if (!pend || !editing) return;
+    const dxRaw = e.clientX - pend.x, dyRaw = e.clientY - pend.y;
+    if (!pend.moved) {
+      if (Math.hypot(dxRaw, dyRaw) < 5) return;
+      pend.moved = true;
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+      if (pend.dragEl && pend.dragEl.isConnected) {
+        const ref = pend.dragEl.offsetParent || pend.slide || pend.dragEl;
+        pend.scale = Math.max(0.05, ref.getBoundingClientRect().width / Math.max(1, ref.offsetWidth || 1));
+        pend.baseTf = baseTransformOf(pristineInlineCss.get(pend.eid) || '');
+        const st = slideStoreBySid(pend.sid);
+        st.geo ||= {};
+        const curG = st.geo[pend.eid] || {};
+        pend.origDx = curG.dx || 0; pend.origDy = curG.dy || 0;
+        pend.sx0 = e.clientX; pend.sy0 = e.clientY;
+        pend.geoActive = true;
+        selectAuthored(pend.dragEl);
+        e.preventDefault();
+      }
+    }
+    if (pend.geoActive && pend.dragEl && pend.dragEl.isConnected) {
+      e.preventDefault();
+      const sc = pend.scale || 1;
+      const g = {
+        dx: Math.round(pend.origDx + (e.clientX - pend.sx0) / sc),
+        dy: Math.round(pend.origDy + (e.clientY - pend.sy0) / sc),
+      };
+      const st = slideStoreBySid(pend.sid);
+      st.geo ||= {};
+      if (st.geo[pend.eid] && st.geo[pend.eid].w) g.w = st.geo[pend.eid].w;
+      st.geo[pend.eid] = g;
+      applyGeoTransform(pend.dragEl, pend.baseTf, g);
+      pend.dirtyGeo = true;
+    }
+  }, { passive: false });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!pend) return;
+    const p = pend; pend = null;
+    if (p.geoActive && p.dirtyGeo) {
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+      saveNow();
+      if (window.__lcDeckStudio && typeof window.__lcDeckStudio.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+      return;
+    }
+    if (p.moved) {
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+      if (p.selTarget) selectAuthored(p.selTarget);
+      return;
+    }
+    if (inChrome(e.target) || e.target.closest('.edit-block')) return;
+    const sel = p.selTarget;
+    if (sel && sel.isConnected) selectAuthored(sel);
+    else { clearSelection(); clearAuthoredSelection(); }
+  }, true);
+
+  document.addEventListener('dblclick', (e) => {
+    if (!editing || pickMode || inChrome(e.target)) return;
+    const blk = e.target.closest('.edit-block');
+    if (blk) {
+      e.preventDefault();
+      const slide = blk.closest('section.slide');
+      const m = modelOfBlock(blk);
+      if (!m) return;
+      if (m.promoted != null || m.type === 'html') beginTextEdit(blk.querySelector('.eb-body'), e.clientX, e.clientY);
+      else openBlockEditor(slide, sidOf(slide), m, blk);
+      return;
+    }
+    if (e.target.tagName === 'IMG') {
+      e.preventDefault();
+      if (window.__lcDeckStudio && typeof window.__lcDeckStudio.replaceAuthoredImage === 'function') {
+        window.__lcDeckStudio.replaceAuthoredImage(e.target);
+      }
+      return;
+    }
+    let target = e.target.closest('[data-eid]');
+    if (target && target.dataset.shape === '1' && !(target.textContent || '').trim()) return;
+    if (!target) {
+      const probe = e.target.closest('td,th,p,li,h1,h2,h3,h4,h5,h6,blockquote,figcaption,div,span');
+      if (probe && !probe.closest('.edit-overlay') && !probe.querySelector('[data-eid]')) {
+        const direct = Array.from(probe.childNodes).some((c) => c.nodeType === 3 && c.textContent.trim());
+        if (direct) {
+          const slide = probe.closest('section.slide');
+          const sid = sidOf(slide);
+          let maxN = 0;
+          slide.querySelectorAll('[data-eid]').forEach((n) => { maxN = Math.max(maxN, parseInt(n.dataset.eid.split(':').pop(), 10) + 1 || 0); });
+          probe.dataset.eid = sid + ':' + maxN;
+          pristineText.set(probe.dataset.eid, probe.innerHTML);
+          pristineInlineCss.set(probe.dataset.eid, probe.getAttribute('style') || '');
+          target = probe;
+        }
+      }
+    }
+    if (target) { e.preventDefault(); beginTextEdit(target, e.clientX, e.clientY); }
+  });
+})();
 
 // --- clipboard (block-level, internal model + best-effort system clipboard) ---
 let clipboardModel = null;
@@ -2950,10 +3358,14 @@ let historyReady = false;
 function persistHistory() {
   try { sessionStorage.setItem(HIST_KEY, JSON.stringify({ stack: history, idx: histIdx })); } catch (_) {}
 }
+const normSnap = (str) => String(str || '').replace(/"savedAt":\d+/g, '"savedAt":0');
 function recordHistory() {              // called AFTER a mutating op has updated `store`
   if (!historyReady) return;
+  ensureOrder();                                      // every snapshot carries full page order
   const snap = JSON.stringify(store);
-  if (snap === history[histIdx]) return;              // dedup no-op saves
+  if (normSnap(snap) === normSnap(history[histIdx])) { // dedup timestamp-only no-op saves
+    history[histIdx] = snap; persistHistory(); return;
+  }
   history = history.slice(0, histIdx + 1);            // truncate any redo tail
   history.push(snap);
   if (history.length > HIST_MAX) history.shift();      // drop oldest
@@ -2962,6 +3374,7 @@ function recordHistory() {              // called AFTER a mutating op has update
   if (typeof window.__lcDeckStudio?.historyChanged === 'function') window.__lcDeckStudio.historyChanged();
 }
 function loadHistory() {
+  ensureOrder();
   try {
     const raw = sessionStorage.getItem(HIST_KEY);
     if (raw) {
@@ -2970,7 +3383,7 @@ function loadHistory() {
         history = o.stack;
         histIdx = Math.min((o.idx == null ? o.stack.length - 1 : o.idx), o.stack.length - 1);
         historyReady = true;
-        if (history[histIdx] !== JSON.stringify(store)) { history = [JSON.stringify(store)]; histIdx = 0; }
+        if (normSnap(history[histIdx]) !== normSnap(JSON.stringify(store))) { history = [JSON.stringify(store)]; histIdx = 0; }
         persistHistory();
         return;
       }
@@ -2991,8 +3404,39 @@ function structuralDiffers() {
 // Re-render the whole deck from `store` so the DOM matches a restored snapshot:
 // text overrides, free blocks, promotions, notes. (Slide-structure changes take the
 // reload path in restoreSnapshot.)
+function applyStructureFromStore() {
+  if (!Array.isArray(store.order) || !store.order.length) return;
+  const curSid = sidOf(liveSlides()[editIdx]);
+  const bySid = new Map(liveSlides().map((s) => [sidOf(s), s]));
+  const anchor = slideAnchor();
+  const desired = [];
+  for (const sid of store.order) {
+    let node = bySid.get(sid);
+    const html = store.created[sid] || pristineSlideHtml.get(sid);
+    if (!node && html) { node = nodeFromHTML(html); if (node) node.dataset.sid = sid; }
+    if (node) desired.push(node);
+  }
+  if (!desired.length) return;
+  const keep = new Set(desired);
+  liveSlides().forEach((s) => { if (!keep.has(s)) s.remove(); });
+  desired.forEach((node) => document.body.insertBefore(node, anchor));
+  slides = liveSlides();
+  // Re-tag fresh nodes and restore per-slide decorations for slides rebuilt from HTML.
+  slides.forEach((s) => {
+    const sid = sidOf(s);
+    const st = store.slides[sid];
+    if (st && st.title) s.dataset.title = st.title;
+  });
+  assignEids(); assignPids();
+  const foundIdx = liveSlides().findIndex((s) => sidOf(s) === curSid);
+  editIdx = foundIdx >= 0 ? foundIdx : Math.max(0, Math.min(editIdx, liveSlides().length - 1));
+  structureDirty = true;
+}
+
 function rehydrateFromStore() {
-  clearSelection();
+  if (textEditEl) { textEditEl.removeAttribute('contenteditable'); textEditEl = null; }
+  clearAuthoredSelection(true);
+  clearSelection(true);
   liveSlides().forEach((slide) => {
     const sid = sidOf(slide);
     const s = store.slides[sid];
@@ -3011,6 +3455,7 @@ function rehydrateFromStore() {
   applyLayouts();                        // re-apply persisted named layouts
   applyKnobs();                          // re-apply persisted knob values
   applySlideTitles();                    // re-apply persisted page titles
+  applyTextStyles();                     // re-apply authored inline typography overrides
   setEditableNotes(false);               // unwrap any note editing chrome
   restoreNotes();                        // reapply persisted note text (recreates asides)
   if (editing) { setEditableText(true); setEditableNotes(true); }
@@ -3020,14 +3465,10 @@ function restoreSnapshot(snapJSON) {
   store = Object.assign(emptyStore(), JSON.parse(snapJSON));
   store.created ||= {}; store.slides ||= {};
   try { localStorage.setItem(LS_KEY, JSON.stringify(store)); } catch (_) {}
-  if (structuralDiffers()) {             // slide set changed -> reload so deck.js re-captures
-    persistHistory();
-    sessionStorage.setItem(RESUME_KEY, '1');
-    location.reload();
-    return;
-  }
+  applyStructureFromStore();            // materialise slide add/delete/reorder in place (no reload)
   rehydrateFromStore();
   suppressHistory = false;
+  showSlide(editIdx);
   updateStage();
   if (typeof window.__lcDeckStudio?.sync === 'function') window.__lcDeckStudio.sync();
 }
@@ -3051,17 +3492,23 @@ document.addEventListener('keydown', (e) => {
   // Studio overlays (command palette, shortcut sheet, export menu) own every
   // key while open. This listener was registered before studio.js, so stand
   // down here or Escape would exit edit mode underneath the open overlay.
-  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu')) return;
+  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu, .lcs-ctx-menu.show')) return;
   const typing = e.target.isContentEditable ||
     /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '');
   const meta = e.metaKey || e.ctrlKey;
   // --- PowerPoint-grade edit ops. PRECEDENCE: while `typing`, we do NOTHING here for
   //     Cmd/Ctrl+C/X/V/Z/Y so the browser's native TEXT editing (caret copy/paste,
   //     contenteditable undo) works untouched. These only fire when NOT typing.
+  if (editing && meta && (e.key || '').toLowerCase() === 's') {
+    e.preventDefault(); e.stopImmediatePropagation(); saveNow();
+    if (window.__lcDeckStudio && typeof window.__lcDeckStudio.toast === 'function') window.__lcDeckStudio.toast('已保存全部修改');
+    return;
+  }
   if (editing && !typing && meta) {
     const k = (e.key || '').toLowerCase();
     if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); undo(); return; }
     if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); redo(); return; }
+    if (k === 'd') { e.preventDefault(); e.stopImmediatePropagation(); if (selectedBlockEl) { duplicateSelected(); } else { duplicateSlide(editIdx); if (window.__lcDeckStudio) window.__lcDeckStudio.sync(); } return; }
     if (k === 'c' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
     if (k === 'x' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); cutSelected(); return; }
     if (k === 'v' && clipboardModel) { e.preventDefault(); e.stopPropagation(); pasteClipboard(); return; }
@@ -3077,8 +3524,8 @@ document.addEventListener('keydown', (e) => {
   if (editing && !typing && !meta && (e.key === 'Delete' || e.key === 'Backspace') && selectedBlockEl) {
     e.preventDefault(); e.stopPropagation(); deleteSelected(); return;
   }
-  if (e.key === 'Escape' && editing && selectedBlockEl) {   // Esc first clears selection, not exit
-    e.preventDefault(); e.stopPropagation(); clearSelection(); return;
+  if (editing && !typing && !meta && selectedAuthoredEl && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
+    if (nudgeAuthored(e.key, e.shiftKey ? 10 : 1)) { e.preventDefault(); e.stopPropagation(); return; }
   }
   // Arrow-key nudge of the SELECTED block(s): 1px, Shift = 10px. Must come before
   // the slide-navigation arrows below, otherwise ←/→ would flip the page instead.
@@ -3089,18 +3536,26 @@ document.addEventListener('keydown', (e) => {
     const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
     if (nudgeSelection(dx, dy)) { e.preventDefault(); e.stopPropagation(); return; }
   }
-  if ((e.key === 'e' || e.key === 'E') && !typing && !e.metaKey && !e.ctrlKey) {
+  if (e.key === 'Escape' && editing) {
+    e.preventDefault(); e.stopImmediatePropagation();
+    if (pickMode) { setPickMode(pickMode); return; }
+    if (textEditEl) { endTextEdit(true); return; }
+    if (blockEditPanel && blockEditPanel.style.display !== 'none') { blockEditPanel.style.display = 'none'; return; }
+    if (selectedBlockEl || selectedAuthoredEl || selectionEls().length) {
+      clearSelection(); clearAuthoredSelection(); return;
+    }
+    return;
+  }
+  if (e.key.toLowerCase() === 'e' && !e.shiftKey && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault(); e.stopPropagation();
     if (editing) exitToPresent(); else enterEdit();
-  } else if ((e.key === 't' || e.key === 'T') && !typing && !e.metaKey && !e.ctrlKey) {
+  } else if (e.key.toLowerCase() === 't' && !e.shiftKey && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault(); e.stopPropagation();
     cycleTheme();
   } else if (editing && !typing && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
     e.preventDefault(); e.stopPropagation(); showSlide(editIdx + 1);
   } else if (editing && !typing && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
     e.preventDefault(); e.stopPropagation(); showSlide(editIdx - 1);
-  } else if (e.key === 'Escape' && editing) {
-    e.preventDefault(); e.stopPropagation(); exitToPresent();
   }
 }, true); // capture: run before deck.js so we can stop nav propagation in edit mode
 
@@ -3120,6 +3575,7 @@ liveSlides().forEach((slide) => {
   });
 });
 applyTextOverrides();
+applyTextStyles();
 restoreBlocks();                                   // edits visible in present mode too
 applyPromotions();                                 // hide originals that were promoted (no dup)
 applyLayouts();                                    // apply each slide's persisted named layout

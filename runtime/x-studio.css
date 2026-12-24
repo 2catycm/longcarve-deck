@@ -1142,6 +1142,129 @@ html.editing.lc-studio-on body {
 @media (max-width: 640px) {
   #lcs-help .lcs-help-cols { grid-template-columns: 1fr; gap: 18px; }
 }
+
+/* ---- WPS-parity selection, inline editing & inspector controls ------------ */
+#lc-studio [hidden], #lc-studio .lcs-layouts[hidden], #lc-studio .lcs-note-card[hidden],
+#lc-studio #lcs-theme-restore[hidden], #lc-studio #lcs-knob-sec[hidden] { display: none !important; }
+
+html.editing.lc-studio-on section.slide .lc-authored-sel {
+  outline: 2px solid #e8b45a !important;
+  outline-offset: 2px !important;
+  border-radius: 3px;
+}
+html.editing.lc-studio-on section.slide .lc-inline-editing {
+  outline: 2px solid #3b82f6 !important;
+  outline-offset: 3px !important;
+  border-radius: 3px;
+  box-shadow: 0 0 0 5px rgba(59,130,246,.14) !important;
+  cursor: text !important;
+}
+html.editing.lc-studio-on section.slide [data-pid]:not(.promoted-hidden):not(.lc-authored-sel):not(.lc-inline-editing):hover {
+  outline: 1px dashed rgba(59,130,246,.4);
+  outline-offset: 3px;
+  cursor: grab;
+}
+html.editing.lc-studio-on section.slide [data-eid]:not(.lc-authored-sel):not(.lc-inline-editing):not([data-pid]):hover {
+  outline: 1px dotted rgba(59,130,246,.32);
+  outline-offset: 2px;
+}
+html.editing.lc-studio-on .edit-block.eb-selected {
+  box-shadow: 0 0 0 1px rgba(232,180,90,.25), 0 6px 20px rgba(0,0,0,.22) !important;
+}
+html.editing.lc-studio-on .edit-block .eb-handle {
+  background: #1d232e !important;
+  color: #e8b45a !important;
+  border: 1px solid #3a4454 !important;
+  border-radius: 6px !important;
+  padding: 4px 7px !important;
+  font: 600 11px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif !important;
+  box-shadow: 0 4px 14px rgba(0,0,0,.35);
+  top: -28px !important;
+}
+html.editing.lc-studio-on .edit-block .eb-handle .eb-btn {
+  background: rgba(255,255,255,.08) !important;
+  color: #d4d9e2 !important;
+}
+html.editing.lc-studio-on .edit-block .eb-rs {
+  background: #ffffff !important;
+  border: 1.5px solid #3b82f6 !important;
+  width: 10px !important;
+  height: 10px !important;
+}
+
+#lc-studio .lcs-filter-wrap { padding: 2px 10px 8px; }
+#lc-studio .lcs-filter {
+  width: 100%; height: 30px; padding: 0 10px;
+  border: 1px solid var(--lcs-line); border-radius: 7px;
+  background: #0f1216; color: var(--lcs-ink);
+  font-size: 12px; outline: none;
+}
+#lc-studio .lcs-filter:focus { border-color: var(--lcs-accent); }
+#lc-studio .lcs-filter::placeholder { color: #6b7482; }
+
+#lc-studio .lcs-geom-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; margin-top: 8px;
+}
+#lc-studio .lcs-geom-grid label {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 10.5px; color: var(--lcs-muted);
+}
+#lc-studio .lcs-num-input {
+  width: 100%; min-width: 0; height: 28px; padding: 0 7px;
+  border: 1px solid var(--lcs-line); border-radius: 6px;
+  background: #0f1216; color: var(--lcs-ink);
+  font-size: 12px; font-variant-numeric: tabular-nums; outline: none;
+}
+#lc-studio .lcs-num-input:focus { border-color: var(--lcs-accent); }
+#lc-studio .lcs-prop-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+#lc-studio .lcs-prop-label { font-size: 11.5px; color: var(--lcs-muted); width: 28px; flex-shrink: 0; }
+#lc-studio .lcs-btn.sm { height: 28px; padding: 0 9px; font-size: 11.5px; }
+#lc-studio .lcs-btn.mini { height: 24px; padding: 0 8px; font-size: 11px; }
+#lc-studio .lcs-btn.sm.active { border-color: var(--lcs-accent); color: var(--lcs-accent); background: rgba(232,180,90,.1); }
+#lc-studio .lcs-btn.sm.danger, #lc-studio .lcs-btn.danger { color: #f07070; }
+#lc-studio .lcs-btn[disabled] { opacity: .4; cursor: not-allowed; }
+#lc-studio .lcs-color-wrap {
+  width: 30px; height: 28px; border: 1px solid var(--lcs-line); border-radius: 6px;
+  background: #0f1216; display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+}
+#lc-studio .lcs-color-wrap input[type="color"] {
+  width: 36px; height: 36px; padding: 0; border: none; background: transparent; cursor: pointer;
+}
+#lc-studio .lcs-align-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px; margin-top: 6px; }
+#lc-studio .lcs-align-grid .lcs-btn { padding: 0 4px; font-size: 11px; }
+
+#lc-studio .lcs-el-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 7px; }
+#lc-studio .lcs-el-btn {
+  height: 38px; border: 1px solid var(--lcs-line); border-radius: 7px;
+  background: var(--lcs-panel-2); color: var(--lcs-ink);
+  font-size: 12px; cursor: pointer; transition: border-color .12s, background .12s;
+}
+#lc-studio .lcs-el-btn:hover { border-color: var(--lcs-accent); background: rgba(232,180,90,.07); }
+
+#lc-studio .lcs-restore-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 7px 9px; margin-bottom: 8px; border-radius: 7px;
+  background: rgba(232,180,90,.09); border: 1px solid rgba(232,180,90,.28);
+  font-size: 11.5px; color: #e8b45a;
+}
+#lc-studio .lcs-note-card {
+  margin-top: 4px; padding: 10px 11px; border-radius: 8px;
+  background: var(--lcs-panel-2); border: 1px solid var(--lcs-line);
+  color: var(--lcs-muted); font-size: 12px; line-height: 1.55;
+}
+#lc-studio .lcs-thumb:focus-visible { outline: 2px solid var(--lcs-accent); outline-offset: 2px; }
+
+.lcs-toast { display: flex; align-items: center; gap: 12px; pointer-events: none; }
+.lcs-toast.show { pointer-events: auto; }
+.lcs-toast .lcs-toast-btn {
+  border: 1px solid rgba(232,180,90,.5); background: rgba(232,180,90,.14); color: #f2c879;
+  border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.lcs-toast .lcs-toast-btn:hover { background: rgba(232,180,90,.26); }
+
+.lcs-geom-cell { display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#9aa3b2; }
+.lcs-geom-cell .lcs-num-input { width:72px; }
+
 /* ---- body-level popups (block context menu) --------------------------------
    These nodes are appended to <body>, so the #lc-studio ancestor selector does
    not match them; style them by class directly. */
@@ -1185,3 +1308,11 @@ html.editing.lc-studio-on body {
 
 #lc-studio .lcs-zoom button { font-size: 12px; }
 #lc-studio .lcs-stage-hint { color: rgba(242,244,247,.45); }
+
+/* ---- Visual polish pass 2 (no overlap, clean inspector grid) ------------- */
+.lcs-toast { top: auto !important; bottom: 58px !important; transform: translate(-50%, 6px) !important; }
+.lcs-toast.show { transform: translate(-50%, 0) !important; }
+#lc-studio .lcs-ageo-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px; margin-top: 6px; }
+#lc-studio .lcs-ageo-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; color: var(--lcs-muted); }
+#lc-studio .lcs-prop-row .lcs-num-input { flex: 0 0 74px; width: 74px; }
+#lc-studio .lcs-left-foot { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; }
