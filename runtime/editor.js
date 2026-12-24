@@ -4139,6 +4139,7 @@ window.addEventListener('pointerdown', (e) => {
       scale: 1, baseTf: '', dirtyGeo: false, sx0: 0, sy0: 0, origDx: 0, origDy: 0,
       marquee: false, geoActive: false, moveGroup: [], dragBase: null, snapTargets: null, marqueeTargets: null,
     };
+    if (e.shiftKey && (selTarget || dragEl)) { try { e.preventDefault(); window.getSelection().removeAllRanges(); } catch (_) {} }
     if (selTarget && !e.shiftKey && !isCell && dragEl && allSelectedEls().indexOf(selTarget) < 0) {
       selectAuthored(selTarget, { silent: false });
     }
@@ -4230,7 +4231,7 @@ window.addEventListener('pointerdown', (e) => {
       return;
     }
     const sel = p.selTarget;
-    if (sel && sel.isConnected) selectAuthored(sel, { add: e.shiftKey });
+    if (sel && sel.isConnected) { try { window.getSelection().removeAllRanges(); } catch (_) {} selectAuthored(sel, { add: e.shiftKey }); }
     else { clearSelection(); clearAuthoredSelection(); }
   }, true);
 
