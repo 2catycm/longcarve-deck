@@ -244,14 +244,14 @@
           </section>
 
           <section class="lcs-panel" data-panel="inspect">
-            <div class="lcs-sec">
-              <div class="lcs-kicker">当前页</div>
-              <div id="lcs-pageinfo"></div>
-            </div>
-            <div class="lcs-sec">
-              <div class="lcs-kicker">选中对象</div>
+            <div class="lcs-sec lcs-obj-sec">
+              <div class="lcs-kicker" id="lcs-obj-kicker">选中对象</div>
               <div id="lcs-inspect"></div>
             </div>
+            <details class="lcs-page-details" id="lcs-page-details">
+              <summary class="lcs-page-summary" id="lcs-page-summary">当前页</summary>
+              <div id="lcs-pageinfo"></div>
+            </details>
             <div class="lcs-sec" id="lcs-storage-sec" hidden>
               <div class="lcs-kicker">存储</div>
               <select class="lcs-storage" id="lcs-storage" aria-label="Deck 资产存储">
@@ -860,6 +860,8 @@
         <div class="lcs-inspect-row"><b>版式</b><span>${escapeHtml(layout)}</span></div>
         <div class="lcs-inspect-row"><b>自由块</b><span>${blocks.length} 个</span></div>
       </div>`;
+    const psum = $('#lcs-page-summary', shell);
+    if (psum) psum.textContent = `当前页 · 第 ${editIdx + 1} / ${slides.length} 页`;
   }
 
   function rgbHex(rgb) {
@@ -868,8 +870,58 @@
     return '#' + [m[1], m[2], m[3]].map((n) => Math.max(0, Math.min(255, +n)).toString(16).padStart(2, '0')).join('');
   }
 
+  function currentSelTarget() {
+    if (typeof textEditEl !== 'undefined' && textEditEl && textEditEl.isConnected) return textEditEl;
+    const inf = selectedInfo();
+    if (inf && inf.el) return inf.el;
+    if (typeof selectedAuthoredEl !== 'undefined' && selectedAuthoredEl && selectedAuthoredEl.isConnected) return selectedAuthoredEl;
+    return null;
+  }
+
+  function applyAuthoredStyleMulti(prop, val, noRefresh) {
+    let list = (typeof allSelectedAuthored === 'function') ? allSelectedAuthored().filter((x) => x.isConnected && x.dataset.eid && x.tagName !== 'TABLE') : [];
+    if (typeof textEditEl !== 'undefined' && textEditEl && textEditEl.dataset.eid && list.indexOf(textEditEl) < 0) list = [textEditEl];
+    if (!list.length && selectedAuthoredEl && selectedAuthoredEl.dataset.eid && selectedAuthoredEl.tagName !== 'TABLE') list = [selectedAuthoredEl];
+    if (!list.length) { toast('请先选中文字或单元格（整表格式请点具体单元格调整）'); return; }
+    list.forEach((el) => {
+      const slide = el.closest('section.slide'); if (!slide) return;
+      const st = slideStoreBySid(sidOf(slide));
+      st.styles ||= {};
+      const cur = Object.assign({}, st.styles[el.dataset.eid] || {});
+      if (val === '') delete cur[prop]; else cur[prop] = val;
+      st.styles[el.dataset.eid] = cur;
+      el.style[prop] = val === null ? '' : String(val);
+    });
+    saveNow(); updateStage();
+    if (typeof paintSelLayer === 'function') paintSelLayer();
+    if (!noRefresh) updateInspect();
+  }
+
   function runSelAction(a) {
+    if (a === 'align-left' || a === 'align-center' || a === 'align-right') {
+      const m = a === 'align-left' ? 'left' : a === 'align-center' ? 'hcen' : 'right';
+      if (typeof alignAnySelection === 'function') alignAnySelection(m); else alignSelection(m);
+      return;
+    }
+    if (a && a.indexOf('salign:') === 0) a = 'sal-' + a.slice(7);
     const info = selectedInfo();
+    const authT = typeof textEditEl !== 'undefined' && textEditEl ? textEditEl : selectedAuthoredEl;
+    if (!info && authT) {
+      const cs = getComputedStyle(authT);
+      const curFs = parseFloat(cs.fontSize) || 18;
+      if (a === 'fs-up' || a === 'fs-down') applyAuthoredStyleMulti('fontSize', Math.max(8, Math.min(120, curFs + (a === 'fs-up' ? 2 : -2))) + 'px');
+      else if (a === 'bold') applyAuthoredStyleMulti('fontWeight', (parseInt(cs.fontWeight, 10) >= 600) ? '400' : '700');
+      else if (a === 'italic') applyAuthoredStyleMulti('fontStyle', cs.fontStyle === 'italic' ? 'normal' : 'italic');
+      else if (a === 'sal-left' || a === 'sal-center' || a === 'sal-right') applyAuthoredStyleMulti('textAlign', a.slice(4));
+      else if (a === 'brush') { if (typeof toggleFormatBrush === 'function') toggleFormatBrush(); updateStageHint(); }
+      else if (a === 'reset') resetSelectedAuthoredAll();
+      else if (a === 'reimg') chooseImageIntoBlock({ authoredEl: authT });
+      else if (a === 'dup') duplicateAnySelected();
+      else if (a === 'delete') deleteAnySelected();
+      else if (a === 'menu') { const r = authT.getBoundingClientRect(); openCtxMenu(r.left + r.width / 2, Math.max(50, r.top - 10)); }
+      sync();
+      return;
+    }
     if (a === 'front' || a === 'back') bumpLayer(a);
     else if (a === 'lock') toggleLock();
     else if (a === 'dup') { duplicateSelected(); }
@@ -885,6 +937,13 @@
       if (!info) return;
       info.model.bold = !info.model.bold;
       renderBlock(info.slide, info.sid, info.model); saveNow();
+    } else if (a === 'sal-left' || a === 'sal-center' || a === 'sal-right') {
+      if (!info) return;
+      info.model.align = a.slice(4);
+      renderBlock(info.slide, info.sid, info.model); saveNow();
+    } else if (a === 'brush') {
+      if (typeof toggleFormatBrush === 'function') toggleFormatBrush();
+      updateStageHint();
     } else if (a === 'change-img') {
       if (!info) return;
       chooseImageIntoBlock({ slide: info.slide, sid: info.sid, m: info.model, el: info.el });
@@ -892,10 +951,34 @@
     sync();
   }
 
+  function alignIconSvg(kind) {
+    const paths = {
+      left: '<path d="M2.5 3v10M5 5h8M5 11h5"/>',
+      center: '<path d="M8 3v10M4 5h8M5.5 11h5"/>',
+      right: '<path d="M13.5 3v10M3 5h8M6 11h5"/>',
+      top: '<path d="M3 2.5h10M5 5v8M11 5v5" transform="rotate(90 8 8)"/>',
+      vcen: '<path d="M3 8h10M5 4v8M11 5.5v5"/>',
+      bottom: '<path d="M2.5 8h10M5 5v6M11 7v4"/>',
+    };
+    // crisp geometric line-align icons (no rotated confusion)
+    const clean = {
+      left: '<path d="M3 2.5v11"/><path d="M6 4.5h7M6 11.5h4.5"/>',
+      hcen: '<path d="M8 2.5v11"/><path d="M4 4.5h8M5.5 11.5h5"/>',
+      right: '<path d="M13 2.5v11"/><path d="M3 4.5h7M5.5 11.5h4.5"/>',
+      top: '<path d="M2.5 3h11"/><path d="M4.5 6v7M11.5 6v4.5"/>',
+      vcen: '<path d="M2.5 8h11"/><path d="M4.5 4v8M10.5 6v4"/>',
+      bottom: '<path d="M2.5 13h11"/><path d="M4.5 3v7M10.5 5.5v4.5"/>',
+    }[kind] || '<path d="M3 4h10M3 8h10M3 12h10"/>';
+    if (kind === 'center') return '<svg class="lcs-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M3.5 5h9M5 11h6"/></svg>';
+    return `<svg class="lcs-svg" viewBox="0 0 16 16" aria-hidden="true">${clean}</svg>`;
+  }
+  function cellColIndex(cell) {
+    return cell && cell.parentElement ? Array.from(cell.parentElement.children).indexOf(cell) : 0;
+  }
   function alignLabelBtns() {
     return [['left', '左对齐'], ['hcen', '水平居中'], ['right', '右对齐'],
             ['top', '顶对齐'], ['vcen', '垂直居中'], ['bottom', '底对齐']]
-      .map(([k, label]) => `<button class="lcs-btn sm" data-align="${k}" title="${label}（1 个块=相对页面，多个=相互对齐）">${label}</button>`).join('');
+      .map(([k, label]) => `<button class="lcs-btn sm lcs-pill-btn" data-align="${k}" title="${label}（1 个对象=相对页面，多个=相互对齐）">${alignIconSvg(k)}<span class="lcs-ico-cap">${label}</span></button>`).join('');
   }
 
   function bindInspectActions() {
@@ -903,7 +986,8 @@
     if (!host) return;
     host.querySelectorAll('[data-sact]').forEach((b) => b.addEventListener('click', () => runSelAction(b.dataset.sact)));
     host.querySelectorAll('[data-align]').forEach((b) => b.addEventListener('click', () => {
-      alignSelection(b.dataset.align); saveNow(); sync();
+      if (typeof alignAnySelection === 'function') alignAnySelection(b.dataset.align); else alignSelection(b.dataset.align);
+      saveNow(); sync();
     }));
     host.querySelectorAll('[data-dist]').forEach((b) => b.addEventListener('click', () => {
       distributeSelection(b.dataset.dist); saveNow(); sync();
@@ -931,19 +1015,27 @@
       });
     });
     // Authored object typography overrides (persisted in store.slides[sid].styles[eid])
-    const applyAst = (prop, val, noRefresh) => {
-      const el = selectedAuthoredEl;
-      if (!el || !el.isConnected) return;
-      if (!el.dataset.eid) { toast('请单击或双击具体文字段来调整文字格式'); return; }
-      const slide = el.closest('section.slide'); if (!slide) return;
-      const st = slideStoreBySid(sidOf(slide));
-      st.styles ||= {};
-      const cur = Object.assign({}, st.styles[el.dataset.eid] || {});
-      if (val === '') delete cur[prop]; else cur[prop] = val;
-      st.styles[el.dataset.eid] = cur;
-      el.style[prop] = val === null ? '' : String(val);
-      saveNow(); updateStage(); if (!noRefresh) updateInspect();
-    };
+    const applyAst = (prop, val, noRefresh) => applyAuthoredStyleMulti(prop, val, noRefresh);
+    host.querySelectorAll('[data-fs-step]').forEach((b) => b.addEventListener('click', () => {
+      const src = (typeof textEditEl !== 'undefined' && textEditEl) ? textEditEl : selectedAuthoredEl;
+      if (!src) return;
+      const cur = parseFloat(getComputedStyle(src).fontSize) || 18;
+      applyAst('fontSize', Math.max(8, Math.min(120, Math.round(cur + parseFloat(b.dataset.fsStep)))) + 'px');
+    }));
+    host.querySelectorAll('[data-dist-any]').forEach((b) => b.addEventListener('click', () => { if (typeof distributeAnySelection === 'function') distributeAnySelection(b.dataset.distAny); updateInspect(); }));
+    host.querySelectorAll('[data-eq-any]').forEach((b) => b.addEventListener('click', () => { if (typeof equalSizeAny === 'function') equalSizeAny(b.dataset.eqAny); updateInspect(); }));
+    host.querySelectorAll('[data-colw]').forEach((inp) => inp.addEventListener('change', () => {
+      const cell = selectedAuthoredEl; if (!cell) return;
+      const tbl = cell.closest('table'); if (!tbl || !tbl.dataset.eid) return;
+      const cols = currentTableColWidths(tbl);
+      const colIdx = cell.parentElement ? Array.from(cell.parentElement.children).indexOf(cell) : -1;
+      if (colIdx < 0 || colIdx >= cols.length) return;
+      cols[colIdx] = Math.max(36, Math.round(parseFloat(inp.value) || cols[colIdx]));
+      const st = slideStoreBySid(sidOf(tbl.closest('section.slide')));
+      st.tblCols ||= {}; st.tblCols[tbl.dataset.eid] = cols;
+      applyTableColStylesFor(tbl, cols);
+      saveNow(); updateStage(); paintSelLayer(); updateInspect();
+    }));
     host.querySelectorAll('[data-ageo]').forEach((inp) => inp.addEventListener('change', () => {
       const el = selectedAuthoredEl; if (!el || !el.dataset.eid) return;
       const slide = el.closest('section.slide'); if (!slide) return;
@@ -953,11 +1045,18 @@
       const prop = inp.dataset.ageo;
       const v = parseFloat(inp.value);
       if (!Number.isFinite(v)) { updateInspect(); return; }
-      if (prop === 'w') g.w = Math.max(20, Math.round(v)); else g[prop] = Math.round(v);
+      if (prop === 'w') {
+        g.w = Math.max(20, Math.round(v));
+        if (el.tagName === 'TABLE' && st.tblCols && Array.isArray(st.tblCols[el.dataset.eid]) && el.offsetWidth > 0) {
+          const ratio = g.w / el.offsetWidth;
+          st.tblCols[el.dataset.eid] = st.tblCols[el.dataset.eid].map((c) => Math.max(24, Math.round(c * ratio)));
+        }
+      } else g[prop] = Math.round(v);
       st.geo[el.dataset.eid] = g;
       applyTextStyles();
+      if (el.tagName === 'TABLE' && st.tblCols && st.tblCols[el.dataset.eid]) applyTableColStylesFor(el, st.tblCols[el.dataset.eid]);
       el.classList.add('lc-authored-sel');
-      saveNow(); updateStage(); updateInspect();
+      saveNow(); updateStage(); paintSelLayer(); updateInspect();
     }));
     host.querySelectorAll('[data-astyle-num]').forEach((inp) => inp.addEventListener('change', () => {
       const v = Math.max(8, Math.min(96, parseFloat(inp.value) || 18));
@@ -969,9 +1068,9 @@
       const kind = b.dataset.astyleToggle;
       if (kind === 'fontWeight') {
         const on = !(parseInt(cs.fontWeight, 10) >= 600 || cs.fontWeight === 'bold');
-        applyAst('fontWeight', on ? '700' : '');
+        applyAst('fontWeight', on ? '700' : '400');
       } else if (kind === 'fontStyle') {
-        applyAst('fontStyle', cs.fontStyle === 'italic' ? '' : 'italic');
+        applyAst('fontStyle', cs.fontStyle === 'italic' ? 'normal' : 'italic');
       }
     }));
     host.querySelectorAll('[data-astyle-color]').forEach((inp) => {
@@ -981,11 +1080,21 @@
     host.querySelectorAll('[data-astyle-align]').forEach((b) => b.addEventListener('click', () => applyAst('textAlign', b.dataset.astyleAlign)));
     host.querySelectorAll('[data-authored-act]').forEach((b) => b.addEventListener('click', () => {
       const el = selectedAuthoredEl;
-      if (b.dataset.authoredAct === 'insert-md') { insertElementByKind('markdown'); return; }
-      if (!el || !el.isConnected) return;
       const act = b.dataset.authoredAct;
+      if (act === 'insert-md') { insertElementByKind('markdown'); return; }
+      if (act === 'selall') { selectAllObjects(); sync(); return; }
+      if (act === 'present') { presentFromHere(); return; }
+      if (act === 'paste') { pasteClipboard(); sync(); return; }
+      if (act === 'copy') { copySelected(); sync(); return; }
+      if (act === 'dup') { duplicateAnySelected(); sync(); return; }
+      if (act === 'del') { deleteAnySelected(); sync(); return; }
+      if (act === 'clear') { clearSelection(); clearAuthoredSelection(); sync(); return; }
+      if (act === 'paintfmt') { toggleFormatBrush(); updateStageHint(); updateInspect(); return; }
+      if (!el || !el.isConnected) return;
+      if (act === 'seltable') { const t = el.closest('table') || el; selectAuthored(t); return; }
       if (act === 'edit') beginTextEdit(el);
       else if (act === 'replaceimg') { chooseImageIntoBlock({ authoredEl: el }); }
+      else if (act === 'resetall') { resetSelectedAuthoredAll(); toast('已恢复原始位置、尺寸与列宽'); }
       else if (act === 'resetgeo') {
         const slide = el.closest('section.slide'); if (!slide) return;
         const st = slideStoreBySid(sidOf(slide));
@@ -1005,8 +1114,57 @@
     const host = $('#lcs-inspect', shell);
     if (!host) return;
     const info = selectedInfo();
+    const nAll = (typeof allSelectedEls === 'function') ? allSelectedEls().length : (info ? 1 : 0);
+    const kicker = $('#lcs-obj-kicker', shell);
+    if (kicker) kicker.textContent = nAll > 1 ? `选中对象（${nAll} 个）` : '选中对象';
+    if (nAll > 1) {
+      const blocksN = selectionEls().length;
+      const authList = allSelectedAuthored();
+      const txtTargets = authList.filter((x) => x.dataset.eid && x.tagName !== 'TABLE');
+      const primaryA = authList[0] || null;
+      const csA = primaryA ? getComputedStyle(primaryA) : null;
+      const canHide = authList.some((x) => x.tagName === 'IMG' || (x.dataset.shape === '1' && !(x.textContent || '').trim()));
+      host.innerHTML = `
+        <div class="lcs-info-card">
+          <div class="lcs-inspect-row"><b>多选</b><span>共 ${nAll} 个对象（自由块 ${blocksN} · 页面元素 ${authList.length}）</span></div>
+          <p class="lcs-mini-tip">一起拖动或按方向键整体移动；对齐以选中组边界为基准（只选 1 个时相对页面居中/对齐）。</p>
+        </div>
+        <div class="lcs-kicker" style="margin-top:10px">对齐</div>
+        <div class="lcs-icon-grid lcs-align6">${alignLabelBtns()}</div>
+        <div class="lcs-align-grid lcs-grid2">
+          <button class="lcs-btn sm" data-dist-any="h" ${nAll >= 3 ? '' : 'disabled'} title="水平方向等距分布（需 ≥3 个对象）">水平等距</button>
+          <button class="lcs-btn sm" data-dist-any="v" ${nAll >= 3 ? '' : 'disabled'} title="垂直方向等距分布（需 ≥3 个对象）">垂直等距</button>
+          <button class="lcs-btn sm" data-eq-any="w" title="统一为首个选中对象的宽度">等宽</button>
+          <button class="lcs-btn sm" data-eq-any="h" title="统一为首个选中对象的高度">等高</button>
+        </div>
+        ${txtTargets.length ? `
+        <div class="lcs-prop-card" style="margin-top:10px">
+          <div class="lcs-prop-row lcs-fs-row">
+            <span class="lcs-prop-label">字号</span>
+            <button class="lcs-btn sm" data-fs-step="-2" title="减小 2px">−</button>
+            <input class="lcs-num-input" type="number" min="8" max="120" value="${csA ? Math.round(parseFloat(csA.fontSize) || 18) : 18}" data-astyle-num="fontSize" title="批量设置字号">
+            <button class="lcs-btn sm" data-fs-step="2" title="增大 2px">＋</button>
+            <button class="lcs-btn sm" data-astyle-toggle="fontWeight" title="加粗/取消加粗"><b>B</b></button>
+            <label class="lcs-color-wrap" title="文字颜色"><input type="color" value="${csA ? rgbHex(csA.color) : '#222222'}" data-astyle-color="color"></label>
+          </div>
+          <div class="lcs-align-row">
+            <span class="lcs-prop-label">对齐</span>
+            ${['left', 'center', 'right'].map((al) => `<button class="lcs-btn sm lcs-ico-btn" data-astyle-align="${al}" title="文字${al === 'left' ? '左' : al === 'center' ? '居' : '右'}对齐">${alignIconSvg(al)}</button>`).join('')}
+          </div>
+        </div>` : ''}
+        <div class="lcs-inspect-actions" style="margin-top:10px">
+          <button class="lcs-btn sm" data-authored-act="paintfmt" ${txtTargets.length || selectedBlockEl ? '' : 'disabled'}>🖌 格式刷</button>
+          <button class="lcs-btn sm" data-authored-act="dup">复制一份 (⌘D)</button>
+          <button class="lcs-btn sm" data-authored-act="copy">复制 (⌘C)</button>
+          <button class="lcs-btn sm" data-authored-act="paste" ${canPaste() ? '' : 'disabled'}>粘贴 (⌘V)</button>
+          <button class="lcs-btn sm" data-authored-act="clear" style="grid-column:1/-1">取消全部选择 (Esc)</button>
+          ${(blocksN || canHide) ? `<button class="lcs-btn sm danger" data-authored-act="del" style="grid-column:1/-1">${canHide && !blocksN ? '隐藏选中图形/图片（可撤销）' : '删除选中对象 (Del)'}</button>` : ''}
+        </div>`;
+      bindInspectActions();
+      positionSelbar(null);
+      return;
+    }
     if (!info) {
-      // Authored (in-flow) object selected: show real box + typography inspector.
       if (selectedAuthoredEl && selectedAuthoredEl.isConnected) {
         const el = selectedAuthoredEl;
         const cs = getComputedStyle(el);
@@ -1015,54 +1173,86 @@
         const curAlign = (cs.textAlign === 'start' || cs.textAlign === 'left') ? 'left' : cs.textAlign;
         const hasText = (el.textContent || '').trim().length > 0;
         const isCell = /^(TD|TH)$/.test(el.tagName);
-        const tagLabel = el.tagName === 'IMG' ? '图片' : (el.dataset.shape === '1' && !hasText ? '色块 / 形状'
-          : ({ H1: '一级标题', H2: '标题', H3: '小标题', H4: '小标题', P: '正文段落', LI: '列表项', TD: '表格单元格', TH: '表头单元格' }[el.tagName] || (hasText ? '文本块' : '形状')));
-        const snippet = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 36);
+        const isTable = el.tagName === 'TABLE';
+        const isImg = el.tagName === 'IMG';
+        const tagLabel = isImg ? '图片' : isTable ? '表格（整表）' : isCell ? (el.tagName === 'TH' ? '表头单元格' : '表格单元格')
+          : (el.dataset.shape === '1' && !hasText ? '色块 / 形状'
+            : ({ H1: '一级标题', H2: '标题', H3: '小标题', H4: '小标题', P: '正文段落', LI: '列表项' }[el.tagName] || (hasText ? '模板文本框' : '形状')));
+        const rawTxt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        const snippet = rawTxt.length > 18 ? rawTxt.slice(0, 18) + '…' : rawTxt;
         const asid = sidOf(el.closest('section.slide')), eid = el.dataset.eid || '';
-        const ag = (store.slides[asid] && store.slides[asid].geo && store.slides[asid].geo[eid]) || {};
-        const canPromote = !!el.dataset.pid && !el.closest('.promoted-hidden') && !isCell;
+        const ast = store.slides[asid] || {};
+        const ag = (ast.geo && ast.geo[eid]) || {};
+        const hasOffset = !!(ag.dx || ag.dy || ag.w || ag.h || (ast.tblCols && ast.tblCols[eid]));
+        const canPromote = !!el.dataset.pid && !el.closest('.promoted-hidden') && !isCell && !isTable;
+        const inTable = el.closest('table');
+        const curFont = Math.round(parseFloat(cs.fontSize) || 18);
+        // Column index & width for cell inspector
+        let colIdx = 0, curColW = 0;
+        if (isCell && inTable) {
+          colIdx = cellColIndex(el);
+          const widths = (ast.tblCols && ast.tblCols[inTable.dataset.eid]) || currentTableColWidths(inTable);
+          curColW = Math.round(widths[colIdx] || el.offsetWidth || 100);
+        }
         host.innerHTML = `
-          <div class="lcs-info-card">
-            <div class="lcs-inspect-row"><b>对象</b><span>${tagLabel}</span></div>
-            ${hasText ? `<div class="lcs-inspect-row"><b>内容</b><span title="${escapeHtml(el.textContent || '')}">${escapeHtml(snippet)}</span></div>` : ''}
-            <div class="lcs-inspect-row"><b>原始尺寸</b><span>${el.offsetWidth} × ${el.offsetHeight}</span></div>
+          <div class="lcs-info-card lcs-obj-head-card">
+            <div class="lcs-obj-head-row"><span class="lcs-chip">${tagLabel}</span><span class="lcs-obj-dim">${el.offsetWidth} × ${el.offsetHeight}</span></div>
+            ${hasText && !isTable ? `<div class="lcs-obj-snippet" title="${escapeHtml(rawTxt)}">${escapeHtml(snippet)}</div>` : (isTable ? '<div class="lcs-obj-snippet">拖左上 ⊞ 移动整表；拖粉色列线调列宽</div>' : '')}
           </div>
-          <div class="lcs-kicker" style="margin-top:10px">位置偏移与宽度（舞台像素）</div>
-          <div class="lcs-ageo-grid">
-            <label>ΔX<input class="lcs-num-input" type="number" step="5" value="${Math.round(ag.dx || 0)}" data-ageo="dx" title="水平位移 px（相对原位）"></label>
-            <label>ΔY<input class="lcs-num-input" type="number" step="5" value="${Math.round(ag.dy || 0)}" data-ageo="dy" title="垂直位移 px（相对原位）"></label>
-            ${!isCell ? `<label>宽<input class="lcs-num-input" type="number" min="20" value="${Math.round(ag.w || el.offsetWidth)}" data-ageo="w" title="宽度 px"></label>` : ''}
-          </div>
-          ${hasText ? `
-          <div class="lcs-prop-row">
-            <span class="lcs-prop-label">字号</span>
-            <input class="lcs-num-input" type="number" min="8" max="96" value="${Math.round(parseFloat(cs.fontSize) || 18)}" data-astyle-num="fontSize" title="字号 (px)">
-            <button class="lcs-btn sm ${isBold ? 'active' : ''}" data-astyle-toggle="fontWeight" title="加粗"><b>B</b></button>
-            <button class="lcs-btn sm ${isItalic ? 'active' : ''}" data-astyle-toggle="fontStyle" title="斜体"><i>I</i></button>
-            <label class="lcs-color-wrap" title="文字颜色"><input type="color" value="${rgbHex(cs.color)}" data-astyle-color="color"></label>
-          </div>
-          <div class="lcs-prop-row">
-            <span class="lcs-prop-label">对齐</span>
-            <button class="lcs-btn sm ${curAlign === 'left' ? 'active' : ''}" data-astyle-align="left" title="左对齐">左</button>
-            <button class="lcs-btn sm ${curAlign === 'center' ? 'active' : ''}" data-astyle-align="center" title="居中">中</button>
-            <button class="lcs-btn sm ${curAlign === 'right' ? 'active' : ''}" data-astyle-align="right" title="右对齐">右</button>
+          ${isCell ? `
+          <div class="lcs-kicker" style="margin-top:10px">列宽（舞台像素）</div>
+          <div class="lcs-cell-geom-row">
+            <label class="lcs-colw-label">第 ${colIdx + 1} 列 <input class="lcs-num-input" type="number" min="36" value="${curColW}" data-colw title="当前列宽 px，改后整表宽度同步调整"></label>
+            <button class="lcs-btn sm" data-authored-act="seltable" title="选中整张表后可整体移动或缩放">选中整张表</button>
+          </div>` : `
+          <div class="lcs-kicker" style="margin-top:10px">位置偏移与宽度</div>
+          <div class="lcs-ageo-grid ${isImg || isTable ? 'cols4' : ''}">
+            <label>ΔX<input class="lcs-num-input" type="number" step="5" value="${Math.round(ag.dx || 0)}" data-ageo="dx" title="水平位移 px（相对原始位置）"></label>
+            <label>ΔY<input class="lcs-num-input" type="number" step="5" value="${Math.round(ag.dy || 0)}" data-ageo="dy" title="垂直位移 px（相对原始位置）"></label>
+            <label>宽<input class="lcs-num-input" type="number" min="20" value="${Math.round(ag.w || el.offsetWidth)}" data-ageo="w" title="宽度 px"></label>
+            ${isImg ? `<label>高<input class="lcs-num-input" type="number" min="12" value="${Math.round(ag.h || el.offsetHeight)}" data-ageo="h" title="高度 px"></label>` : (isTable ? `<label class="lcs-dim-ro" title="表格高度随内容自适应">高<span>自适应</span></label>` : '')}
+          </div>`}
+          ${!isTable ? `
+          <div class="lcs-prop-card">
+            <div class="lcs-prop-row lcs-fs-row">
+              <span class="lcs-prop-label">字号</span>
+              <button class="lcs-btn sm" data-fs-step="-2" title="减小字号 (-2px)">−</button>
+              <input class="lcs-num-input" type="number" min="8" max="120" value="${curFont}" data-astyle-num="fontSize" title="字号 (px)">
+              <button class="lcs-btn sm" data-fs-step="2" title="增大字号 (+2px)">＋</button>
+              <button class="lcs-btn sm ${isBold ? 'active' : ''}" data-astyle-toggle="fontWeight" title="加粗 / 取消加粗 (B)"><b>B</b></button>
+              <button class="lcs-btn sm ${isItalic ? 'active' : ''}" data-astyle-toggle="fontStyle" title="斜体 (I)"><i>I</i></button>
+              <label class="lcs-color-wrap" title="文字颜色"><input type="color" value="${rgbHex(cs.color)}" data-astyle-color="color"></label>
+            </div>
+            <div class="lcs-align-row">
+              <span class="lcs-prop-label">对齐</span>
+              <div class="lcs-align-btns">
+                ${['left', 'center', 'right'].map((al) => `<button class="lcs-btn sm lcs-ico-btn ${curAlign === al ? 'active' : ''}" data-astyle-align="${al}" title="${al === 'left' ? '左对齐' : al === 'center' ? '居中对齐' : '右对齐'}">${alignIconSvg(al)}</button>`).join('')}
+              </div>
+              <button class="lcs-btn sm lcs-brush-btn ${typeof formatBrush !== 'undefined' && formatBrush ? 'active' : ''}" data-authored-act="paintfmt" title="格式刷：把此对象的字体格式刷到别的文字（按住 Alt 连续刷）">格式刷</button>
+            </div>
           </div>` : ''}
           <div class="lcs-inspect-actions">
-            ${(ag.dx || ag.dy || ag.w) ? '<button class="lcs-btn sm" data-authored-act="resetgeo" style="grid-column:1/-1">↺ 复位到原始位置</button>' : ''}
-            ${el.tagName === 'IMG' ? '<button class="lcs-btn sm" data-authored-act="replaceimg" style="grid-column:1/-1">▧ 更换图片…</button>' : ''}
-            ${canPromote ? '<button class="lcs-btn sm" data-authored-act="promote" style="grid-column:1/-1">转为自由块（任意拖动 / 缩放位置）</button>' : ''}
-            ${hasText ? '<button class="lcs-btn sm" data-authored-act="edit" style="grid-column:1/-1">编辑这段文字（或双击文字）</button>' : ''}
-          </div>
-          <p class="lcs-copy" style="margin-top:8px">提示：非表格对象可直接拖动移动；选中后方向键微调 1px（Shift 为 10px）；Esc 只取消选中，不退出编辑器。</p>`;
+            ${isImg ? '<button class="lcs-btn sm" data-authored-act="replaceimg">▧ 更换图片…</button>' : ''}
+            <button class="lcs-btn sm" data-authored-act="resetall" ${hasOffset ? '' : ''} title="恢复原始位置、宽度、高度与列宽">↺ 复位位置尺寸</button>
+            ${!isCell && !isTable ? `<button class="lcs-btn sm" data-authored-act="dup">复制一份</button>` : ''}
+            ${inTable && !isTable ? '<button class="lcs-btn sm" data-authored-act="seltable">选中整张表</button>' : ''}
+            ${canPromote ? '<button class="lcs-btn sm" data-authored-act="promote" title="转为画布自由层对象（非破坏原排版快照）">转为自由块</button>' : ''}
+          </div>`;
         bindInspectActions();
-        hideSelbar();
+        positionSelbar(currentSelTarget());
         return;
       }
-      const s = currentSlide();
-      host.innerHTML = `<div class="lcs-empty">未选中对象。单击卡片或文本框可选中并拖动；双击文字直接改写；单击自由块可调整位置与样式。</div>
-        <div class="lcs-inspect-actions"><button class="lcs-btn sm" data-authored-act="insert-md">＋ 插入文本框</button></div>`;
+      host.innerHTML = `<div class="lcs-empty-state">
+          <div class="lcs-empty-title">未选中画布对象</div>
+          <p class="lcs-mini-tip">单击对象选中并拖动；<b>双击</b>文字直接改字；在空白处按住拖出<b>框选矩形</b>批量选择；<b>Shift</b> 加选，<b>Tab</b> 依次切换。</p>
+        </div>
+        <div class="lcs-inspect-actions" style="margin-top:10px">
+          <button class="lcs-btn sm" data-authored-act="insert-md">＋ 插入文本框</button>
+          <button class="lcs-btn sm" data-authored-act="selall">全选本页对象 (⌘A)</button>
+          <button class="lcs-btn sm primary" data-authored-act="present" style="grid-column:1/-1">▶ 从本页开始演讲者放映</button>
+        </div>`;
       bindInspectActions();
-      hideSelbar();
+      positionSelbar(null);
       return;
     }
     const m = info.model;
@@ -1097,7 +1287,7 @@
         <button class="lcs-btn sm ${curAlign === 'right' ? 'active' : ''}" data-bstyle="align" data-val="right">右</button>
       </div>
       <div class="lcs-kicker" style="margin-top:12px">排列与分布（Shift 点击画布可多选）</div>
-      <div class="lcs-align-grid">${alignLabelBtns()}</div>
+      <div class="lcs-icon-grid lcs-align6">${alignLabelBtns()}</div>
       <div class="lcs-prop-row" style="margin-top:6px">
         <span class="lcs-prop-label">分布</span>
         <button class="lcs-btn sm" data-dist="h" ${multi < 3 ? 'disabled' : ''} title="水平等距（需选中 3 个以上）">水平等距</button>
@@ -1110,7 +1300,8 @@
         <button class="lcs-btn sm" data-sact="dup">复制</button>
         ${m.promoted != null ? '<button class="lcs-btn sm" data-sact="demote" style="grid-column:1/-1">收回流内（还原到原版面位置）</button>' : ''}
         ${m.type === 'image' ? '<button class="lcs-btn sm" data-sact="change-img" style="grid-column:1/-1">更换图片…</button>' : ''}
-        <button class="lcs-btn sm danger" data-sact="delete" style="grid-column:1/-1">删除选中块 (Delete)</button>
+        <button class="lcs-btn sm" data-sact="brush" title="格式刷：将此文本框的字体格式应用到其他文字">格式刷</button>
+        <button class="lcs-btn sm danger" data-sact="delete">删除选中块 (Del)</button>
       </div>`;
     // Align buttons with data-bstyle also carry data-val; bind explicitly here.
     host.querySelectorAll('[data-bstyle="align"]').forEach((b) => {
@@ -1122,25 +1313,16 @@
     });
     bindInspectActions();
     // Prevent generic data-bstyle change handler double-firing on align buttons (they are buttons, only 'change' bound on inputs so safe).
-    positionSelbar(info.el);
+    positionSelbar(currentSelTarget());
   }
 
   function buildSelectionBar() {
     selbar = el('div');
     selbar.id = 'lc-selbar';
     selbar.dataset.editorChrome = '1';
-    selbar.innerHTML = `
-      <button data-sb="fs-down" title="减小字号">A−</button>
-      <button data-sb="fs-up" title="增大字号">A＋</button>
-      <button data-sb="bold" title="加粗"><b>B</b></button>
-      <span class="sep"></span>
-      <button data-sb="front" title="置于顶层">置顶</button>
-      <button data-sb="back" title="置于底层">置底</button>
-      <button data-sb="lock" title="锁定/解锁">锁定</button>
-      <button data-sb="dup" title="复制一份 (Ctrl+D)">复制一份</button>
-      <span class="sep"></span>
-      <button data-sb="delete" class="danger" title="删除 (Del)">删除</button>`;
     document.body.appendChild(selbar);
+    // Keep text caret / text selection alive while clicking toolbar buttons
+    selbar.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
     selbar.addEventListener('click', (e) => {
       const b = e.target.closest('[data-sb]');
       if (!b) return;
@@ -1151,9 +1333,38 @@
 
   function positionSelbar(target) {
     if (!selbar) return;
-    if (!target || !target.isConnected) { hideSelbar(); return; }
-    const r = target.getBoundingClientRect();
+    if (!target || !target.isConnected || !editing) { hideSelbar(); return; }
+    let r = target.getBoundingClientRect();
+    let isMulti = false;
+    try {
+      const all = typeof allSelectedEls === 'function' ? allSelectedEls().filter((x) => x && x.isConnected) : [];
+      if (all.length > 1) {
+        isMulti = true;
+        const L = Math.min(...all.map((e) => e.getBoundingClientRect().left));
+        const R = Math.max(...all.map((e) => e.getBoundingClientRect().right));
+        const T = Math.min(...all.map((e) => e.getBoundingClientRect().top));
+        const B = Math.max(...all.map((e) => e.getBoundingClientRect().bottom));
+        r = { left: L, right: R, top: T, bottom: B, width: R - L, height: B - T };
+      }
+    } catch (_) {}
     if (r.width === 0 || r.height === 0) { hideSelbar(); return; }
+    const isAuth = !target.classList.contains('edit-block');
+    let html;
+    if (isMulti) {
+      html = `<button data-sb="align-left" title="左对齐">左对齐</button><button data-sb="align-center" title="水平居中">水平居中</button><button data-sb="align-right" title="右对齐">右对齐</button><span class="sep"></span><button data-sb="brush" title="格式刷">格式刷</button><button data-sb="dup" title="复制一份 (⌘D)">复制</button><button data-sb="menu" title="更多操作（右键菜单）">⋯</button>`;
+    } else if (isAuth) {
+      const isImg = target.tagName === 'IMG', isTbl = target.tagName === 'TABLE';
+      if (isTbl) {
+        html = `<button data-sb="menu" title="表格更多操作">表格操作 ▾</button>`;
+      } else if (isImg) {
+        html = `<button data-sb="reimg" title="从本地选择图片替换">更换图片</button><button data-sb="brush" title="格式刷">格式刷</button><span class="sep"></span><button data-sb="reset" title="恢复原始位置和尺寸">复位</button><button data-sb="menu" title="更多操作">⋯</button>`;
+      } else {
+        html = `<button data-sb="fs-down" title="减小字号">A−</button><button data-sb="fs-up" title="增大字号">A＋</button><button data-sb="bold" title="加粗"><b>B</b></button><button data-sb="italic" title="斜体"><i>I</i></button><span class="sep"></span><button data-sb="salign:left" title="左对齐">左</button><button data-sb="salign:center" title="居中">中</button><button data-sb="salign:right" title="右对齐">右</button><span class="sep"></span><button data-sb="brush" title="格式刷（把字体格式刷到其他文字）">格式刷</button><button data-sb="reset" title="恢复原始位置尺寸">复位</button><button data-sb="menu" title="更多操作（右键菜单）">⋯</button>`;
+      }
+    } else {
+      html = `<button data-sb="fs-down" title="减小字号">A−</button><button data-sb="fs-up" title="增大字号">A＋</button><button data-sb="bold" title="加粗"><b>B</b></button><span class="sep"></span><button data-sb="salign:left" title="左对齐">左</button><button data-sb="salign:center" title="居中">中</button><button data-sb="salign:right" title="右对齐">右</button><span class="sep"></span><button data-sb="brush" title="格式刷">格式刷</button><button data-sb="dup" title="复制一份 (⌘D)">复制</button><button data-sb="delete" class="danger" title="删除 (Del)">删除</button>`;
+    }
+    if (selbar.dataset.kind !== (isAuth ? 'a' : 'b') || selbar.innerHTML !== html) { selbar.innerHTML = html; selbar.dataset.kind = isAuth ? 'a' : 'b'; }
     selbar.classList.add('show');
     const w = selbar.offsetWidth || 340;
     const leftPanel = $('.lcs-left', shell);
@@ -1161,12 +1372,18 @@
     const minLeft = (leftPanel ? leftPanel.getBoundingClientRect().right : 0) + 8;
     const maxRight = (rightPanel && rightPanel.offsetParent ? rightPanel.getBoundingClientRect().left : window.innerWidth) - 8;
     const left = Math.max(minLeft, Math.min(Math.max(minLeft, maxRight - w), r.left + r.width / 2 - w / 2));
-    let top = r.top - 36;
-    if (top < 64) top = Math.min(window.innerHeight - 48, r.bottom + 8);  // below the block when above would hit top bar
+    const sbH = selbar.offsetHeight || 34;
+    let top = r.top - sbH - 10;
+    if (top < 64) top = Math.min(window.innerHeight - sbH - 8, r.bottom + 10);  // below object when above would hit top bar/handles
+    // Avoid covering the table ⊞ move handle positioned just left of a table corner.
+    const th = document.querySelector('#lcs-sel-layer .lcs-tbl-move');
+    if (th && th.style.display !== 'none') {
+      const hr = th.getBoundingClientRect();
+      const overlaps = !(left + w < hr.left || left > hr.right || top + sbH < hr.top || top > hr.bottom);
+      if (overlaps) top = Math.min(window.innerHeight - sbH - 8, Math.max(top, hr.bottom + 6));
+    }
     selbar.style.left = left + 'px';
     selbar.style.top = top + 'px';
-    const lock = selbar.querySelector('[data-sb="lock"]');
-    if (lock) lock.textContent = selectedInfo()?.model?.locked ? '解锁' : '锁定';
   }
 
   function hideSelbar() { if (selbar) selbar.classList.remove('show'); }
@@ -1317,61 +1534,52 @@
     window.addEventListener('scroll', closeCtxMenu, true);
     window.addEventListener('wheel', closeCtxMenu, true);
   }
-  function openCtxMenu(x, y, ctxEl) {
-    buildCtxMenu();
+  function openCtxMenu(x, y, ctxArg) {    buildCtxMenu();
     closeMenu();
     closePalette();
+    const ctx = typeof ctxArg === 'string' ? { kind: ctxArg, target: null } : (ctxArg || {});
+    const kind = ctx.kind || (selectedBlockEl ? 'block' : (selectedAuthoredEl ? 'authored' : 'canvas'));
+    const allEls = typeof allSelectedEls === 'function' ? allSelectedEls() : (selectedBlockEl ? [selectedBlockEl] : []);
+    const nSel = allEls.length || (ctx.kind === 'canvas' ? 0 : (selectedBlockEl ? 1 : 0));
+    const multi = nSel > 1;
+    const dist = nSel >= 3;
     const info = selectedInfo();
-    const multi = selectionEls().length > 1;
-    const dist = selectionEls().length >= 3;   // distribute needs 3+ selected blocks
+    const authT = selectedAuthoredEl;
+    const isImg = authT && authT.tagName === 'IMG';
+    const isTbl = authT && authT.tagName === 'TABLE';
+    const isCell = authT && /^(TD|TH)$/.test(authT.tagName);
+    const hasTxt = authT && (authT.textContent || '').trim().length > 0;
     const locked = info && info.model.locked;
-    const E = window.__lcDeckEditor;
     let items;
-    if (ctxEl && ctxEl.matches && ctxEl.matches('[data-pid]')) {
-      // right-click on an authored (promotable) element
+    if (kind === 'canvas' && !nSel) {
       items = [
-        { label: '⤴ 提升为自由块', run: () => E && E.promoteElement(ctxEl) },
+        { label: '全选本页对象', kbd: '⌘A', run: () => selectAllObjects() },
+        'sep',
+        { label: '插入文本框', kbd: '插入', run: () => insertElementByKind('markdown') },
+        { label: '插入图片…', run: () => insertElementByKind('image') },
+        { label: '粘贴', kbd: '⌘V', disabled: !canPaste(), run: () => pasteClipboard() },
+        'sep',
+        { label: '撤销', kbd: '⌘Z', disabled: !canUndo(), run: () => undo() },
+        { label: '重做', kbd: '⇧⌘Z', disabled: !canRedo(), run: () => redo() },
+        'sep',
+        { label: '复制当前页', kbd: '⌘D', run: () => duplicateSlide(editIdx) },
+        { label: '从本页放映', run: () => presentFromHere() },
         'sep',
         { label: '⇧ 全部提升本页（实验）', run: () => promoteAllOnSlide() },
       ];
-    } else if (!ctxEl) {
-      // right-click on empty stage
-      items = [
-        { label: '⇧ 全部提升本页（实验）', run: () => promoteAllOnSlide() },
-      ];
+    } else if (kind === 'canvas' && nSel) {
+      // right-clicked blank spot while selection exists: offer selection ops + clear
+      items = buildObjectCtxItems({ nSel, multi, dist, info, authT, isImg, isTbl, isCell, hasTxt, locked });
+      items.push('sep', { label: '取消选择 (Esc)', run: () => { clearSelection(); clearAuthoredSelection(); } });
     } else {
-      items = [
-        { label: '剪切', kbd: 'Ctrl+X', run: () => cutSelected(), disabled: !info },
-        { label: '复制', kbd: 'Ctrl+C', run: () => copySelected(), disabled: !info },
-        { label: '粘贴', kbd: 'Ctrl+V', run: () => pasteClipboard(), disabled: !canPaste() },
-        { label: '复制一份', kbd: 'Ctrl+D', run: () => duplicateSelected(), disabled: !info },
-        { label: '删除', kbd: 'Del', danger: true, run: () => deleteSelected(), disabled: !info },
-        'sep',
-        { label: '置于顶层', run: () => bumpLayer('front'), disabled: !info },
-        { label: '置于底层', run: () => bumpLayer('back'), disabled: !info },
-        { label: locked ? '解锁' : '锁定', run: () => toggleLock(), disabled: !info },
-        'sep',
-        { label: '左对齐', run: () => alignSelection('left') },
-        { label: '水平居中', run: () => alignSelection('hcen') },
-        { label: '右对齐', run: () => alignSelection('right') },
-        { label: '顶对齐', run: () => alignSelection('top') },
-        { label: '垂直居中', run: () => alignSelection('vcen') },
-        { label: '底对齐', run: () => alignSelection('bottom') },
-        'sep',
-        { label: '等宽', run: () => equalSize('w'), disabled: !multi },
-        { label: '等高', run: () => equalSize('h'), disabled: !multi },
-        'sep',
-        { label: '水平分布', run: () => distributeSelection('h'), disabled: !dist },
-        { label: '垂直分布', run: () => distributeSelection('v'), disabled: !dist },
-      ];
-    }
+      items = buildObjectCtxItems({ nSel, multi, dist, info, authT, isImg, isTbl, isCell, hasTxt, locked });    }
     ctxMenu.innerHTML = '';
     items.forEach((it) => {
       if (it === 'sep') { ctxMenu.appendChild(el('hr')); return; }
       const b = el('button');
       if (it.disabled) b.disabled = true;
       if (it.danger) b.classList.add('danger');
-      b.innerHTML = `<span>${escapeHtml(it.label)}</span>${it.kbd ? `<small>${it.kbd}</small>` : ''}`;
+      b.innerHTML = `<span>${escapeHtml(it.label)}</span>${it.kbd ? `<small>${escapeHtml(it.kbd)}</small>` : ''}`;
       b.addEventListener('click', () => {
         if (b.disabled) return;
         closeCtxMenu();
@@ -1387,28 +1595,77 @@
     ctxMenu.style.left = left + 'px';
     ctxMenu.style.top = top + 'px';
   }
+  function buildObjectCtxItems(o) {
+    const { nSel, multi, info, authT, isImg, isTbl, isCell, hasTxt, locked } = o;
+    const hasSel = nSel > 0 || info || authT;
+    const items = [];
+    if (isImg) items.push({ label: '更换图片…', run: () => chooseImageIntoBlock({ authoredEl: authT }) });
+    if (authT && !isTbl && hasTxt) items.push({ label: '编辑文字', kbd: '双击', run: () => beginTextEdit(authT) });
+    // Explicit promote entry (native authored element → free block with resize/layer/geom).
+    if (authT && !authT.closest('.promoted-hidden')) {
+      const pEl = authT.closest('[data-pid]');
+      if (pEl) items.push({ label: '⤴ 提升为自由块（可缩放/图层/几何输入）', run: () => window.__lcDeckEditor && window.__lcDeckEditor.promoteElement(pEl) });
+    }
+    if (authT && (isCell || (authT.closest && authT.closest('table') && !isTbl))) items.push({ label: '选中整张表', run: () => selectAuthored(authT.closest('table') || authT) });
+    if (info || (!isTbl && !isCell)) {
+      items.push({ label: '剪切', kbd: '⌘X', disabled: !info, run: () => cutSelected() });
+    }
+    items.push({ label: '复制', kbd: '⌘C', disabled: !hasSel, run: () => copySelected() });
+    items.push({ label: '粘贴', kbd: '⌘V', disabled: !canPaste(), run: () => pasteClipboard() });
+    items.push({ label: '复制一份（偏移放置）', kbd: '⌘D', disabled: !hasSel, run: () => duplicateAnySelected() });
+    items.push({ label: info ? '删除' : '隐藏图形/图片（可撤销）', kbd: 'Del', danger: true, disabled: !hasSel || (authT && !info && !(isImg || (authT.dataset.shape === '1' && !hasTxt)) && !(info)), run: () => deleteAnySelected() });
+    items.push('sep');
+    if (info) {
+      items.push({ label: '置于顶层', run: () => bumpLayer('front') });
+      items.push({ label: '置于底层', run: () => bumpLayer('back') });
+      items.push({ label: locked ? '解锁' : '锁定', run: () => toggleLock() });
+      items.push({ label: '格式刷', run: () => toggleFormatBrush() });
+    } else if (authT && !isTbl) {
+      items.push({ label: '格式刷', run: () => toggleFormatBrush() });
+      items.push({ label: '恢复原始位置、尺寸与列宽', run: () => resetSelectedAuthoredAll() });
+    }
+    items.push('sep');
+    items.push({ label: '左对齐', run: () => alignAnySelection('left') });
+    items.push({ label: '水平居中', run: () => alignAnySelection('hcen') });
+    items.push({ label: '右对齐', run: () => alignAnySelection('right') });
+    items.push({ label: '顶对齐', run: () => alignAnySelection('top') });
+    items.push({ label: '垂直居中', run: () => alignAnySelection('vcen') });
+    items.push({ label: '底对齐', run: () => alignAnySelection('bottom') });
+    items.push('sep');
+    items.push({ label: '等宽', disabled: !multi, run: () => equalSizeAny('w') });
+    items.push({ label: '等高', disabled: !multi, run: () => equalSizeAny('h') });
+    items.push({ label: '水平等距', disabled: nSel < 3, run: () => distributeAnySelection('h') });
+    items.push({ label: '垂直等距', disabled: nSel < 3, run: () => distributeAnySelection('v') });
+    return items;
+  }
   function closeCtxMenu() { if (ctxMenu) ctxMenu.classList.remove('show'); }
 
   document.addEventListener('contextmenu', (e) => {
     if (!document.documentElement.classList.contains('lc-studio-on')) return;
     const t = e.target;
     if (!t.closest) return;
-    // keep native menu over shell chrome and floating panels
-    if (t.closest('#lc-studio, #lc-selbar, #lcs-palette, .lcs-menu, .lcs-ctx-menu, #deck-blockedit, #deck-xray, #deck-note, #deck-knobs')) return;
-    const blk = t.closest('.edit-block');
-    const authored = t.closest('[data-pid]');
-    if (!blk && !authored) return;            // empty stage: leave the native menu alone
-    // free-block text bodies keep the native caret/menu; authored elements get the promote menu
-    if (blk && t.closest('.eb-body')?.isContentEditable) return;
+    if (t.closest('#lc-studio, #lc-selbar, #lcs-palette, .lcs-menu, .lcs-ctx-menu, #deck-blockedit, #deck-xray, #deck-note, #deck-knobs, #lcs-sel-layer')) return;
+    if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
+    const slide = t.closest('section.slide');
+    if (!slide) return;
     e.preventDefault();
+    const blk = t.closest('.edit-block');
+    let kind = 'canvas', target = null;
     if (blk) {
-      if (!blk.classList.contains('eb-selected')) { clearExtraSel(); selectBlock(blk); }
-      openCtxMenu(e.clientX, e.clientY, blk);
+      kind = 'block'; target = blk;
+      const already = (typeof allSelectedEls === 'function' ? allSelectedEls() : [selectedBlockEl]).indexOf(blk) >= 0;
+      if (!already) { clearAuthoredSelection(true); selectBlock(blk); }
     } else {
-      openCtxMenu(e.clientX, e.clientY, authored);
+      const cell = t.closest('td, th');
+      const ael = cell || t.closest('[data-eid]');
+      if (ael) {
+        kind = 'authored'; target = ael;
+        const already = (typeof allSelectedEls === 'function' ? allSelectedEls() : []).indexOf(ael) >= 0;
+        if (!already) selectAuthored(ael);
+      } else kind = 'canvas';
     }
-  }, true);
-
+    openCtxMenu(e.clientX, e.clientY, { kind, target });
+  });
   // -------------------------------------------------------------------------
   // stage zoom — updateStage() owns fit + scaling; these only nudge stageZoom
   // so zoom stays centred and survives slide changes without drifting.
@@ -1508,22 +1765,24 @@
         <section>
           <h4>页面与文件</h4>
           <dl>
-            <dt>← / →</dt><dd>无选中时上一页 / 下一页</dd>
-            <dt>⌘Z · ⇧⌘Z</dt><dd>撤销 / 重做（含删页、改字、拖动）</dd>
-            <dt>⌘K</dt><dd>命令面板（跳页、主题、版式）</dd>
-            <dt>⌘S</dt><dd>立即保存全部修改</dd>
-            <dt>E / Esc</dt><dd>E 退出编辑；Esc 只结束文字编辑或取消选中，<b>不会退出编辑器</b></dd>
+            <dt>← / →</dt><dd>无选中时翻页；选中对象时微调位置</dd>
+            <dt>⌘Z · ⇧⌘Z</dt><dd>撤销 / 重做（删页、改字、拖动、缩放、列宽）</dd>
+            <dt>⌘K</dt><dd>命令面板（跳页、主题、版式、插入）</dd>
+            <dt>⌘S · H</dt><dd>立即保存 / 打开本快捷键面板</dd>
+            <dt>E · Esc</dt><dd>E 退出编辑器；Esc 依次退出格式刷→结束改字→取消选中，<b>绝不退出编辑器</b></dd>
+            <dt>?edit=1</dt><dd>URL 加 ?edit=1 直接以编辑器模式打开本页</dd>
           </dl>
         </section>
         <section>
           <h4>画布编辑</h4>
           <dl>
-            <dt>双击文字</dt><dd>改写任意文字（含表格、标题、卡片）</dd>
-            <dt>单击 / 拖动</dt><dd>单击选中框；拖动卡片或文本框直接移动</dd>
-            <dt>⌘D / Delete</dt><dd>复制块（无选中时复制本页）/ 删除选中块</dd>
-            <dt>方向键</dt><dd>微调选中块 1px（Shift 为 10px）</dd>
-            <dt>Shift + 点击</dt><dd>多选自由块后对齐或等距分布</dd>
-            <dt>缩略图栏</dt><dd>顶部输入框筛选页码/标题；双击重命名；拖动排序</dd>
+            <dt>双击文字 / 图片</dt><dd>直接改写文字（含 td 单元格、标题、卡片）/ 更换图片</dd>
+            <dt>拖动 · 手柄</dt><dd>拖动移动并吸附参考线；8 向手柄缩放（图片默认锁比例）</dd>
+            <dt>方向键</dt><dd>微调全部选中对象 1px（Shift 10px，Alt 拖动临时关吸附）</dd>
+            <dt>框选 / Shift / Tab</dt><dd>空白处拖框批量选；Shift 点选加选；Tab 循环切换所有对象</dd>
+            <dt>⌘A · ⌘D · Del</dt><dd>全选对象 / 复制选中对象（无选中时复制页）/ 删块或隐藏图形</dd>
+            <dt>右键菜单</dt><dd>空白处与任意对象上均可右键：对齐、分布、等宽高、复位</dd>
+            <dt>表格 ⊞ 与列线</dt><dd>拖 ⊞ 移动整表 / 单击选中整表；拖列边界调列宽</dd>
           </dl>
         </section>
       </div>
@@ -1576,7 +1835,10 @@
     if (bl) bl.textContent = s ? layoutLabel : '—';
     const zl = $('#lcs-zoom-label', shell);
     if (zl) zl.textContent = stageZoom === 1 ? '适应' : Math.round(stageZoom * 100) + '%';
-    if (s) positionSelbar(selectedInfo()?.el);
+    const nSel = typeof allSelectedEls === 'function' ? allSelectedEls().length : 0;
+    const itab = shell.querySelector('#lcs-tabs [data-tab="inspect"]');
+    if (itab) itab.textContent = nSel > 1 ? `检查 (${nSel})` : '检查';
+    if (s) positionSelbar(currentSelTarget());
   }
 
   function setEditing(on) {
@@ -1593,6 +1855,7 @@
       if (shell) shell.style.display = 'none';
       if (thumbIO) { thumbIO.disconnect(); thumbIO = null; }
       hideSelbar();
+      closeCtxMenu();
       closePalette();
       closeMenu();
       closeHelp();
@@ -1601,7 +1864,12 @@
 
   function selectionChanged() {
     if (!shell || !document.documentElement.classList.contains('lc-studio-on')) return;
+    const nSel = typeof allSelectedEls === 'function' ? allSelectedEls().length : 0;
+    if ((selectedBlockEl || selectedAuthoredEl) && (activeTab === 'design' || activeTab === 'insert')) setTab('inspect');
+    const itab = shell.querySelector('#lcs-tabs [data-tab="inspect"]');
+    if (itab) itab.textContent = nSel > 1 ? `检查 (${nSel})` : '检查';
     updateInspect();
+    positionSelbar(currentSelTarget());
   }
 
   function historyChanged() {
@@ -1626,6 +1894,15 @@
       e.preventDefault(); e.stopPropagation();
       if (palette && palette.classList.contains('open')) closePalette(); else openPalette();
       return;
+    }
+    if (editing && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'h' || e.key === 'H')) {
+      const ht = e.target;
+      const hTyping = ht && ht.closest && ht.closest('input, textarea, [contenteditable="true"]');
+      if (!hTyping) {
+        e.preventDefault();
+        if (helpEl && helpEl.classList.contains('open')) closeHelp(); else openHelp();
+        return;
+      }
     }
     if (e.key === 'Escape') {
       if (helpEl && helpEl.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closeHelp(); return; }
