@@ -711,6 +711,9 @@ let editing = false;
 let editIdx = 0;
 let textEditEl = null;          // inline text-edit target (dblclick starts, Esc ends)
 let selectedAuthoredEl = null;  // in-flow object selected (not caret)                          // editor's own "current slide" pointer
+let extraAuthoredSel = [];       // additional Shift/marquee-selected authored objects
+var pristineColWidths = new Map();
+let specialDrag = null;          // non-null while grip/column/table-handle/marquee drag owns pointer
 let structureDirty = false;               // set when slide add/delete/dup/reorder happens
 const overlays = new Map();               // slide element -> overlay div
 
@@ -825,8 +828,8 @@ function attachDrag(el, slide, sid, model) {
   let group = [];
 
   bEl.addEventListener('pointerdown', (e) => {
-    if (!editing || model.locked || e.button !== 0) return;
-    if (e.target.closest('.eb-handle button, .eb-rs')) return;
+    if (!editing || specialDrag || model.locked || e.button !== 0) return;
+    if (e.target.closest('.eb-handle button, .eb-rs, #lcs-sel-layer')) return;
     if (textEditEl && textEditEl.contains(e.target)) {
       if (selectedBlockEl !== bEl) selectBlock(bEl);
       return;
@@ -835,10 +838,12 @@ function attachDrag(el, slide, sid, model) {
     sx = e.clientX; sy = e.clientY;
     scale = Math.max(0.05, bEl.getBoundingClientRect().width / Math.max(1, bEl.offsetWidth || 1));
     startX = model.x || 0; startY = model.y || 0;
-    group = selectionEls().filter((o) => o !== bEl).map((o) => {
-      const m = modelOfBlock(o);
-      return m && !m.locked ? { el: o, m, x: m.x || 0, y: m.y || 0 } : null;
-    }).filter(Boolean);
+    // Co-move all other selected objects (both free blocks and native authored boxes) by top-level containment.
+    group = [];
+    topLevelItems(allSelectedEls(), true).filter((o) => o !== bEl).forEach((o) => {
+      const b = captureMoveBase(o);
+      if (b) group.push(b);
+    });
   });
 
   window.addEventListener('pointermove', (e) => {
@@ -859,10 +864,8 @@ function attachDrag(el, slide, sid, model) {
     const mx = startX + dx + snap.dx - (startX + dx), my = startY + dy + snap.dy - (startY + dy);
     model.x = Math.round(startX + dx + mx); model.y = Math.round(startY + dy + my);
     bEl.style.transform = `translate(${model.x}px, ${model.y}px)`;
-    group.forEach((g) => {
-      g.m.x = Math.round(g.x + dx + mx); g.m.y = Math.round(g.y + dy + my);
-      g.el.style.transform = `translate(${g.m.x}px, ${g.m.y}px)`;
-    });
+    group.forEach((gb) => applyMoveBaseScreen(gb, (dx + mx) * scale, (dy + my) * scale));
+    paintSelLayer();
     drawGuides(slide, snap.guides);
     showBadge(el, `${model.x}, ${model.y} · ${el.offsetWidth}×${el.offsetHeight}`);
   });
@@ -878,8 +881,9 @@ function attachDrag(el, slide, sid, model) {
       saveNow();
       updateStage();
     } else if (e && e.type === 'pointerup') {
-      if (e.shiftKey && selectedBlockEl && selectedBlockEl !== bEl) { toggleExtraSel(bEl); updateStageHint(); }
+      if (e.shiftKey && (selectedBlockEl || allSelectedAuthored().length)) addBlockToSelection(bEl);
       else { clearExtraSel(); selectBlock(bEl); }
+      paintSelLayer();
     }
   };
   window.addEventListener('pointerup', finish);
@@ -1465,8 +1469,21 @@ function assignEids() {
       if (el.classList.contains('thu-fill')) el.dataset.shape = '1';
       el.dataset.eid = sid + ':' + (n++);
     });
+    // Pass 4: whole <table> objects (table-level move & column resize). Appended after
+    // Pass 1-3 with collision-safe numbering so previously stored eids never shift.
+    let maxEidN = 0;
+    slide.querySelectorAll('[data-eid]').forEach((el) => {
+      const m = /:(\d+)$/.exec(el.dataset.eid || '');
+      if (m) maxEidN = Math.max(maxEidN, parseInt(m[1], 10) + 1);
+    });
+    slide.querySelectorAll('table').forEach((el) => {
+      if (el.closest('.edit-overlay, aside.notes, [data-editor-chrome], .promoted-hidden')) return;
+      el.dataset.tblObj = '1';
+      if (!el.dataset.eid) el.dataset.eid = sid + ':' + (maxEidN++);
+    });
     slide.querySelectorAll('[data-eid]').forEach((el) => {
       if (!pristineInlineCss.has(el.dataset.eid)) pristineInlineCss.set(el.dataset.eid, el.getAttribute('style') || '');
+      if (el.tagName === 'TABLE' && !pristineColWidths.has(el.dataset.eid)) pristineColWidths.set(el.dataset.eid, currentTableColWidths(el));
     });
   });
 }
@@ -1476,11 +1493,15 @@ function baseTransformOf(baseCss) {
 }
 function applyGeoTransform(el, baseTf, g) {
   const parts = [];
-  if (baseTf && baseTf !== 'none') parts.push(baseTf);
+  // translate FIRST (outermost): guarantees exact screen-space slide-local dx/dy even when
+  // the template's own base transform includes scale() or rotate().
   if (g && (g.dx || g.dy)) parts.push('translate(' + Math.round(g.dx || 0) + 'px, ' + Math.round(g.dy || 0) + 'px)');
+  if (baseTf && baseTf !== 'none') parts.push(baseTf);
   if (parts.length) el.style.transform = parts.join(' ');
   else el.style.removeProperty('transform');
   if (g && g.w) el.style.width = Math.round(g.w) + 'px';
+  if (g && g.h) el.style.height = Math.round(g.h) + 'px';
+  if (g && g.hidden) el.style.visibility = 'hidden'; else el.style.visibility = '';
 }
 function applyTextStyles() {
   liveSlides().forEach((slide) => {
@@ -1497,6 +1518,7 @@ function applyTextStyles() {
       applyGeoTransform(el, baseTransformOf(base), g);
     });
   });
+  applyTableColStyles();
   applyImageOverrides();
 }
 const pristineImgSrc = new Map();
@@ -1514,7 +1536,7 @@ function applyImageOverrides() {
 }
 function nudgeAuthored(key, step) {
   const el = selectedAuthoredEl;
-  if (!el || !el.dataset.eid || /^(TD|TH)$/.test(el.tagName)) return false;
+  if (!el || !el.dataset.eid || /^(TD|TH)$/.test(el.tagName) || el.tagName === 'TABLE') return false;
   const slide = el.closest('section.slide'); if (!slide) return false;
   const sid = sidOf(slide), eid = el.dataset.eid;
   const st = slideStoreBySid(sid);
@@ -1554,21 +1576,39 @@ function isTypingTarget(t) {
   return !!(t.isContentEditable || (t.tagName && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)));
 }
 function clearAuthoredSelection(silent) {
-  if (selectedAuthoredEl) selectedAuthoredEl.classList.remove('lc-authored-sel');
+  allSelectedAuthored().forEach((el) => el.classList.remove('lc-authored-sel'));
   selectedAuthoredEl = null;
+  extraAuthoredSel = [];
+  paintSelLayer();
   if (!silent && typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
-function selectAuthored(el) {
+function selectAuthored(el, opts) {
   if (!el || !editing) return;
   if (textEditEl && textEditEl !== el) endTextEdit(true);
-  clearSelection(true);
-  selectedAuthoredEl = el;
-  el.classList.add('lc-authored-sel');
+  if (opts && opts.add) {
+    if (el === selectedAuthoredEl) {
+      el.classList.remove('lc-authored-sel');
+      selectedAuthoredEl = extraAuthoredSel.pop() || null;
+      if (selectedAuthoredEl) selectedAuthoredEl.classList.add('lc-authored-sel');
+    } else if (extraAuthoredSel.indexOf(el) >= 0) {
+      extraAuthoredSel = extraAuthoredSel.filter((x) => x !== el);
+      el.classList.remove('lc-authored-sel');
+    } else {
+      addAuthoredToSelection(el);
+    }
+  } else {
+    clearSelection(true);
+    clearAuthoredSelection(true);
+    selectedAuthoredEl = el;
+    el.classList.add('lc-authored-sel');
+  }
   updateStageHint();
-  if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+  paintSelLayer();
+  if (!(opts && opts.silent) && typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
 function beginTextEdit(target, x, y) {
   if (!target || !editing) return;
+  if (target.tagName === 'TABLE' || target.tagName === 'FIGURE') { selectAuthored(target); return; }
   if (textEditEl === target) { try { target.focus({ preventScroll: true }); } catch (_) {} return; }
   if (textEditEl) endTextEdit(true);
   const inBlock = target.classList.contains('eb-body');
@@ -1779,18 +1819,25 @@ function setStageZoom(z) {
 function resetStageZoom() { setStageZoom(1); }
 function contentNeed(slide) {
   let minTop = Infinity, maxBot = -Infinity;
+  const s = store.slides[sidOf(slide)];
+  const sc = 1; // caller clears slide zoom & transform to natural 1:1 layout before measuring
   slide.querySelectorAll('*').forEach((el) => {
     if (/^deck-/.test(el.id || '')) return;
     if (el.closest('aside.notes') || el.closest('.eb-handle') || el.classList.contains('notes-handle')) return;
-    if (el.classList.contains('eb-rs')) return;   // resize grips are edit-only chrome (like eb-handle) — don't let a promoted block's grips inflate the edit-fit measurement (would cause a tiny stage zoom-shift on promote)
-    if (el.classList.contains('edit-overlay')) return;   // the overlay is a full-slide (inset:0) chrome layer — measuring IT would peg need to the whole slide height; its .edit-block children (real content) are still measured
+    if (el.classList.contains('eb-rs')) return;
+    if (el.classList.contains('edit-overlay')) return;
     const r = el.getBoundingClientRect();
     if (r.height === 0 || r.width === 0) return;
-    if (r.top < minTop) minTop = r.top;
-    if (r.bottom > maxBot) maxBot = r.bottom;
+    // Neutralize drag/resize geo translate so dropping an object never changes stage fit/zoom.
+    const g = (el.dataset && el.dataset.eid && s && s.geo) ? s.geo[el.dataset.eid] : null;
+    const top = r.top - (g ? (g.dy || 0) * sc : 0);
+    const bot = r.bottom - (g ? (g.dy || 0) * sc : 0);
+    if (top < minTop) minTop = top;
+    if (bot > maxBot) maxBot = bot;
   });
   return isFinite(minTop) ? (maxBot - minTop) : 0;
 }
+
 function updateStage() {
   if (!editing) return;
   const live = liveSlides();
@@ -1858,6 +1905,7 @@ function updateStage() {
   const stageScale = w / vw;                 // scales the full-viewport box to the stage
   const tx = left / fit, ty = top / fit;     // compensate zoom's scaling of the offset
   slide.style.transform = `translate(${tx}px, ${ty}px) scale(${stageScale})`;
+  paintSelLayer();
 }
 
 window.addEventListener('resize', () => { if (editing) requestAnimationFrame(updateStage); });
@@ -2589,6 +2637,7 @@ window.addEventListener('resize', () => { if (editing) renderPins(); });
 // ===========================================================================
 function setEditing(on) {
   if (on && !editing) stageZoom = 1;
+  if (!on) { deactivateFormatBrush(); colHover = null; activeMarqueeRect = null; document.documentElement.style.cursor = ''; }
   editing = on;
   // The presenter console scales the live slide into its frame; the editor must
   // never inherit that transform (hit-testing / drag math assume 1:1 pixels).
@@ -2760,6 +2809,7 @@ function clearGuides(slide) {
 // turns "roughly there" into a number you can reproduce on the next slide.
 let badgeEl = null;
 function showBadge(el, text) {
+  try { const sb = document.getElementById('lc-selbar'); if (sb) sb.classList.remove('show'); } catch (_) {}
   if (!badgeEl) {
     badgeEl = document.createElement('div');
     badgeEl.id = 'deck-drag-badge';
@@ -2903,6 +2953,956 @@ function nudgeSelection(dx, dy) {
 }
 
 // ===========================================================================
+// 9b. UNIFIED OBJECT SELECTION, SNAPPING, RESIZE & TABLE GEOMETRY (WPS model)
+// ===========================================================================
+let selLayerEl = null, selTableHandle = null, selColLine = null, selMarquee = null;
+let selBoxPool = [], selGripList = [];
+let activeMarqueeRect = null;
+
+function overlayScale(slide) {
+  const ov = overlayFor(slide), r = ov.getBoundingClientRect();
+  return (r.width && ov.offsetWidth) ? (r.width / ov.offsetWidth) : 1;
+}
+function localBoxOf(slide, el) {
+  const ov = overlayFor(slide), ovR = ov.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const sc = (ovR.width && ov.offsetWidth) ? ovR.width / ov.offsetWidth : 1;
+  return { x: (r.left - ovR.left) / sc, y: (r.top - ovR.top) / sc, w: r.width / sc, h: r.height / sc };
+}
+function ensureAuthoredGeo(el) {
+  const slide = el && el.closest && el.closest('section.slide');
+  if (!slide || !el.dataset.eid) return { dx: 0, dy: 0 };
+  const st = slideStoreBySid(sidOf(slide));
+  st.geo ||= {};
+  st.geo[el.dataset.eid] ||= { dx: 0, dy: 0 };
+  return st.geo[el.dataset.eid];
+}
+function applyAuthoredGeoLive(el, g) {
+  if (!el) return;
+  const baseTf = baseTransformOf(pristineInlineCss.get(el.dataset.eid) || '');
+  applyGeoTransform(el, baseTf, g || ensureAuthoredGeo(el));
+}
+function allSelectedAuthored() {
+  const seen = new Set(), out = [];
+  [selectedAuthoredEl, ...extraAuthoredSel].forEach((el) => {
+    if (el && el.isConnected && !seen.has(el)) { seen.add(el); out.push(el); }
+  });
+  return out;
+}
+function allSelectedEls() {
+  const seen = new Set(), out = [];
+  [...selectionEls(), ...allSelectedAuthored()].forEach((el) => {
+    if (el && el.isConnected && !seen.has(el)) { seen.add(el); out.push(el); }
+  });
+  return out;
+}
+// Outermost selected elements (skip cells and descendants of selected parents so
+// multi-drag never moves a child twice via both its own offset and its parent's).
+function topLevelItems(els, forMove) {
+  const uniq = Array.from(new Set(els.filter(Boolean)));
+  return uniq.filter((el) => {
+    if (el.closest && el.closest('.promoted-hidden')) return false;
+    if (forMove && /^(TD|TH)$/.test(el.tagName)) return false;
+    return !uniq.some((o) => o !== el && o.contains(el));
+  });
+}
+function addBlockToSelection(blk) {
+  if (!blk) return;
+  if (!selectedBlockEl) { selectedBlockEl = blk; blk.classList.add('eb-selected'); }
+  else if (blk !== selectedBlockEl && extraSel.indexOf(blk) < 0) { extraSel.push(blk); blk.classList.add('eb-selected'); }
+  updateStageHint();
+  paintSelLayer();
+}
+function addAuthoredToSelection(el) {
+  if (!el) return;
+  if (el === selectedAuthoredEl || extraAuthoredSel.indexOf(el) >= 0) return;
+  if (selectedAuthoredEl) { extraAuthoredSel.push(selectedAuthoredEl); }
+  selectedAuthoredEl = el;
+  el.classList.add('lc-authored-sel');
+  updateStageHint();
+  paintSelLayer();
+}
+
+// --- selection visual layer (viewport-space blue outlines + 8 grips) ---------
+function ensureSelLayer() {
+  if (selLayerEl && selLayerEl.isConnected) return selLayerEl;
+  selLayerEl = document.createElement('div');
+  selLayerEl.id = 'lcs-sel-layer';
+  selLayerEl.dataset.editorChrome = '1';
+  selLayerEl.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:485;display:none;';
+  document.body.appendChild(selLayerEl);
+  selBoxPool = [];
+  selGripList = RS_DIRS.map((dir) => {
+    const g = document.createElement('div');
+    g.className = 'lcs-sel-grip lcs-sel-grip-' + dir;
+    g.dataset.dir = dir;
+    g.dataset.editorChrome = '1';
+    g.style.cssText = 'position:fixed;width:10px;height:10px;box-sizing:border-box;background:#fff;border:2px solid #3b82f6;border-radius:2px;pointer-events:auto;z-index:3;display:none;touch-action:none;';
+    g.style.cursor = ({ nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize' })[dir];
+    g.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.button !== 0 || !editing || !selectedAuthoredEl) return;
+      startAuthoredResize(selectedAuthoredEl, dir, e);
+    });
+    selLayerEl.appendChild(g);
+    return g;
+  });
+  selTableHandle = document.createElement('div');
+  selTableHandle.className = 'lcs-tbl-move';
+  selTableHandle.dataset.editorChrome = '1';
+  selTableHandle.title = '拖动移动整张表 · 单击选中整张表';
+  selTableHandle.textContent = '⊞';
+  selTableHandle.style.cssText = 'position:fixed;width:24px;height:24px;line-height:20px;text-align:center;box-sizing:border-box;background:#1d4ed8;color:#fff;border:1.5px solid #fff;border-radius:5px;font-size:15px;font-weight:700;cursor:grab;pointer-events:auto;z-index:4;display:none;user-select:none;box-shadow:0 3px 10px rgba(0,0,0,.3);';
+  selTableHandle.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (e.button !== 0 || !editing || !selTableHandle._table) return;
+    startTableHandleDrag(selTableHandle._table, e);
+  });
+  selLayerEl.appendChild(selTableHandle);
+  selColLine = document.createElement('div');
+  selColLine.className = 'lcs-col-line';
+  selColLine.dataset.editorChrome = '1';
+  selColLine.style.cssText = 'position:fixed;width:0;border-left:2px dashed #ec4899;pointer-events:none;z-index:5;display:none;';
+  selLayerEl.appendChild(selColLine);
+  selMarquee = document.createElement('div');
+  selMarquee.className = 'lcs-marquee';
+  selMarquee.dataset.editorChrome = '1';
+  selMarquee.style.cssText = 'position:fixed;border:1.5px solid #3b82f6;background:rgba(59,130,246,.14);pointer-events:none;z-index:2;display:none;';
+  selLayerEl.appendChild(selMarquee);
+  return selLayerEl;
+}
+
+function paintSelLayer() {
+  if (!editing || !document.documentElement.classList.contains('editing')) {
+    if (selLayerEl) selLayerEl.style.display = 'none';
+    return;
+  }
+  ensureSelLayer();
+  const activeSlide = liveSlides()[editIdx];
+  const targets = allSelectedEls().filter((el) => el.closest('section.slide') === activeSlide && !(textEditEl && el === textEditEl));
+  selLayerEl.style.display = 'block';
+  const boxes = [];
+  targets.forEach((el) => {
+    const isBlk = el.classList.contains('edit-block');
+    // Free blocks already draw their own amber outline + grips; only draw layer boxes for authored objects.
+    if (isBlk) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return;
+    boxes.push({ x: r.left - 2, y: r.top - 2, w: r.width + 4, h: r.height + 4 });
+  });
+  while (selBoxPool.length < boxes.length) {
+    const b = document.createElement('div');
+    b.className = 'lcs-sel-box';
+    b.style.cssText = 'position:fixed;border:2px solid #3b82f6;border-radius:3px;box-shadow:0 0 0 1px rgba(255,255,255,.35);pointer-events:none;z-index:1;';
+    selLayerEl.appendChild(b);
+    selBoxPool.push(b);
+  }
+  selBoxPool.forEach((b, i) => {
+    if (i >= boxes.length) { b.style.display = 'none'; return; }
+    const r = boxes[i];
+    b.style.display = 'block';
+    b.style.left = Math.round(r.x) + 'px'; b.style.top = Math.round(r.y) + 'px';
+    b.style.width = Math.round(r.w) + 'px'; b.style.height = Math.round(r.h) + 'px';
+  });
+  // 8 resize grips on single selected non-cell authored object (or single free block handled natively)
+  const primary = selectedAuthoredEl && allSelectedAuthored().length === 1 && !allSelectedEls().some((e) => e.classList.contains('edit-block')) ? selectedAuthoredEl : null;
+  const showGrips = !!(primary && !primary.isContentEditable && !/^(TD|TH)$/.test(primary.tagName) && primary.dataset.eid);
+  let pr = null;
+  if (showGrips) {
+    pr = primary.getBoundingClientRect();
+    if (pr.width < 6 || pr.height < 6) pr = null;
+  }
+  selGripList.forEach((g) => {
+    if (!pr) { g.style.display = 'none'; return; }
+    const d = g.dataset.dir;
+    const x = d.indexOf('w') >= 0 ? pr.left - 5 : (d.indexOf('e') >= 0 ? pr.right - 5 : pr.left + pr.width / 2 - 5);
+    const y = d.indexOf('n') >= 0 ? pr.top - 5 : (d.indexOf('s') >= 0 ? pr.bottom - 5 : pr.top + pr.height / 2 - 5);
+    g.style.left = Math.round(x) + 'px'; g.style.top = Math.round(y) + 'px';
+    g.style.display = 'block';
+  });
+  // Table move handle (⊞): shown when a table or one of its cells is selected.
+  let tbl = null;
+  if (selectedAuthoredEl) tbl = selectedAuthoredEl.tagName === 'TABLE' ? selectedAuthoredEl : selectedAuthoredEl.closest('table');
+  if (tbl && tbl.isConnected && tbl.closest('section.slide') === activeSlide && !textEditEl) {
+    const tr = tbl.getBoundingClientRect();
+    selTableHandle._table = tbl;
+    const leftPanelEl = document.querySelector('#lc-studio .lcs-left');
+    const minX = (leftPanelEl ? leftPanelEl.getBoundingClientRect().right : 0) + 6;
+    let hx = Math.round(tr.left - 30), hy = Math.round(tr.top - 10);
+    if (hx < minX) { hx = Math.max(minX, Math.round(tr.left + 4)); hy = Math.round(tr.top - 34); }
+    selTableHandle.style.left = Math.max(minX, hx) + 'px';
+    selTableHandle.style.top = Math.max(66, hy) + 'px';
+    selTableHandle.style.display = 'block';
+  } else selTableHandle.style.display = 'none';
+  // Column boundary hover guide
+  if (colHover && colHover.table && colHover.table.isConnected && !specialDrag) {
+    selColLine.style.left = Math.round(colHover.screenX) + 'px';
+    selColLine.style.top = Math.round(colHover.top) + 'px';
+    selColLine.style.height = Math.round(colHover.bottom - colHover.top) + 'px';
+    selColLine.style.display = 'block';
+  } else if (colDragState && colDragState.guideScreenX != null) {
+    selColLine.style.left = Math.round(colDragState.guideScreenX) + 'px';
+    selColLine.style.top = Math.round(colDragState.tableTop) + 'px';
+    selColLine.style.height = Math.round(colDragState.tableBottom - colDragState.tableTop) + 'px';
+    selColLine.style.display = 'block';
+  } else selColLine.style.display = 'none';
+  if (activeMarqueeRect) {
+    selMarquee.style.left = Math.round(activeMarqueeRect.left) + 'px';
+    selMarquee.style.top = Math.round(activeMarqueeRect.top) + 'px';
+    selMarquee.style.width = Math.round(activeMarqueeRect.width) + 'px';
+    selMarquee.style.height = Math.round(activeMarqueeRect.height) + 'px';
+    selMarquee.style.display = 'block';
+  } else selMarquee.style.display = 'none';
+}
+window.addEventListener('resize', () => { if (editing) paintSelLayer(); });
+
+// --- snap targets including native authored objects ---------------------------
+// --- screen-space geometry kernel (immune to nested scale/zoom/rotate transforms) ---
+function screenRectOf(el) {
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+}
+function slideCanvasScreenRect(slide) {
+  const stage = slide && (slide.querySelector('.stage-canvas') || slide.querySelector('.thu-stage'));
+  const target = (stage && stage.getBoundingClientRect().width > 20) ? stage : slide;
+  return screenRectOf(target);
+}
+// Measures exact screen displacement per unit of local `translate(Lx,Ly)` px prepended to baseTf.
+// Synchronous style writes + layout reads never paint intermediate frames, and restore immediately.
+function measureTranslateJac(el, baseTf) {
+  const saved = el.style.transform;
+  const bt = (baseTf && baseTf !== 'none') ? ' ' + baseTf : '';
+  el.style.transform = 'translate(0px, 0px)' + bt;
+  const r0 = el.getBoundingClientRect();
+  el.style.transform = 'translate(120px, 0px)' + bt;
+  const rx = el.getBoundingClientRect();
+  el.style.transform = 'translate(0px, 120px)' + bt;
+  const ry = el.getBoundingClientRect();
+  el.style.transform = saved;
+  const xx = (rx.left - r0.left) / 120, xy = (rx.top - r0.top) / 120;
+  const yx = (ry.left - r0.left) / 120, yy = (ry.top - r0.top) / 120;
+  const det = xx * yy - xy * yx;
+  const safeDet = Math.abs(det) > 1e-6 ? det : 1;
+  return {
+    xx, xy, yx, yy,
+    ixx: yy / safeDet, ixy: -yx / safeDet, iyx: -xy / safeDet, iyy: xx / safeDet,
+  };
+}
+function localDeltaFromJac(jac, sx, sy) {
+  return { x: jac.ixx * sx + jac.ixy * sy, y: jac.iyx * sx + jac.iyy * sy };
+}
+
+// Snap targets in VIEWPORT screen px (works uniformly for blocks and authored boxes).
+function buildMoveSnapTargets(slide, excludeEls) {
+  const sr = slideCanvasScreenRect(slide);
+  const vT = [sr.x, sr.x + sr.w / 2, sr.x + sr.w];
+  const hT = [sr.y, sr.y + sr.h / 2, sr.y + sr.h];
+  const ex = excludeEls || [];
+  const pushScreen = (r) => {
+    vT.push(r.left, r.left + r.width / 2, r.right);
+    hT.push(r.top, r.top + r.height / 2, r.bottom);
+  };
+  slide.querySelectorAll('.edit-overlay .edit-block').forEach((bEl) => {
+    if (ex.some((e) => e === bEl || (e && e.contains && e.contains(bEl)))) return;
+    pushScreen(bEl.getBoundingClientRect());
+  });
+  let count = 0;
+  slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (count > 220 || el.closest('.edit-overlay, aside.notes, .promoted-hidden') || el.classList.contains('promoted-hidden')) return;
+    if (/^(TD|TH)$/.test(el.tagName)) return;
+    if (ex.some((e) => e === el || (e && (e.contains(el) || el.contains(e))))) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 6) return;
+    pushScreen(r);
+    count++;
+  });
+  return { screen: true, W: sr.w, H: sr.h, vT, hT };
+}
+function computeAuthoredSnap(targets, boxScreen, edges) {
+  const { vT, hT } = targets;
+  const wantV = edges ? (edges.west ? [boxScreen.x] : []).concat(edges.east ? [boxScreen.x + boxScreen.w] : []) : [boxScreen.x, boxScreen.x + boxScreen.w / 2, boxScreen.x + boxScreen.w];
+  const wantH = edges ? (edges.north ? [boxScreen.y] : []).concat(edges.south ? [boxScreen.y + boxScreen.h] : []) : [boxScreen.y, boxScreen.y + boxScreen.h / 2, boxScreen.y + boxScreen.h];
+  const best = (wants, tlist) => {
+    let d = 0, at = null, min = SNAP_TOL + 1;
+    wants.forEach((wv) => tlist.forEach((tv) => {
+      const diff = tv - wv;
+      if (Math.abs(diff) < Math.abs(min)) { min = diff; d = diff; at = tv; }
+    }));
+    return Math.abs(min) <= SNAP_TOL ? { d, at } : { d: 0, at: null };
+  };
+  const bv = best(wantV, vT), bh = best(wantH, hT);
+  const guides = [];
+  if (bv.at != null) guides.push({ axis: 'v', at: bv.at });
+  if (bh.at != null) guides.push({ axis: 'h', at: bh.at });
+  return { dx: bv.d, dy: bh.d, guides }; // screen px
+}
+// Convert screen guide lines into overlay-local positions for crisp rendering via existing drawGuides.
+function drawAuthoredGuides(slide, guidesScreen) {
+  if (!guidesScreen || !guidesScreen.length) { clearGuides(slide); return; }
+  const ov = overlayFor(slide), ovR = ov.getBoundingClientRect();
+  const sc = overlayScale(slide) || 1;
+  drawGuides(slide, guidesScreen.map((g) => ({
+    axis: g.axis,
+    at: g.axis === 'v' ? (g.at - ovR.left) / sc : (g.at - ovR.top) / sc,
+  })));
+}
+
+// --- unified multi-move / nudge / align / distribute -------------------------------
+function captureMoveBase(el) {
+  if (!el || !el.isConnected) return null;
+  if (el.classList.contains('edit-block')) {
+    const m = modelOfBlock(el);
+    if (!m) return null;
+    return { kind: 'block', el, m, x0: m.x || 0, y0: m.y || 0, w0: m.w || el.offsetWidth, h0: m.h || el.offsetHeight, jac: measureTranslateJac(el, ''), r0: screenRectOf(el) };
+  }
+  const slide = el.closest('section.slide');
+  if (!slide || !el.dataset.eid || /^(TD|TH)$/.test(el.tagName)) return null;
+  const g = ensureAuthoredGeo(el);
+  const baseTf = baseTransformOf(pristineInlineCss.get(el.dataset.eid) || '');
+  return { kind: 'authored', el, slide, g, dx0: g.dx || 0, dy0: g.dy || 0, w0: g.w || el.offsetWidth, h0: g.h || el.offsetHeight, baseTf, jac: measureTranslateJac(el, baseTf), r0: screenRectOf(el) };
+}
+function applyMoveBaseScreen(b, sx, sy) {
+  if (!b || !b.el.isConnected) return;
+  const l = localDeltaFromJac(b.jac, sx, sy);
+  if (b.kind === 'block') {
+    if (b.m.locked) return;
+    b.m.x = Math.round(b.x0 + l.x); b.m.y = Math.round(b.y0 + l.y);
+    b.el.style.transform = `translate(${b.m.x}px, ${b.m.y}px)`;
+  } else {
+    b.g.dx = Math.round(b.dx0 + l.x); b.g.dy = Math.round(b.dy0 + l.y);
+    applyAuthoredGeoLive(b.el, b.g);
+  }
+}
+function movableSelectionBases(onlyEl) {
+  const list = onlyEl ? [onlyEl] : topLevelItems(allSelectedEls(), true);
+  return list.map(captureMoveBase).filter(Boolean);
+}
+function nudgeAnySelection(dx, dy) {
+  const bases = movableSelectionBases(null);
+  if (!bases.length) return false;
+  bases.forEach((b) => applyMoveBaseScreen(b, dx, dy));
+  save();
+  paintSelLayer();
+  if (window.__lcDeckStudio && typeof window.__lcDeckStudio.refreshAuthoredPos === 'function') window.__lcDeckStudio.refreshAuthoredPos();
+  return true;
+}
+function geometryItems() {
+  return movableSelectionBases(null).map((b) => {
+    const r = screenRectOf(b.el);
+    return { b, el: b.el, x: r.x, y: r.y, w: r.w, h: r.h };
+  });
+}
+function alignAnySelection(how) {
+  const items = geometryItems();
+  if (!items.length) return false;
+  const slide = items[0].el.closest('section.slide');
+  const scr = slideCanvasScreenRect(slide);
+  let L = scr.x, T = scr.y, R = scr.x + scr.w, B = scr.y + scr.h;
+  if (items.length > 1) {
+    L = Math.min(...items.map((i) => i.x));
+    T = Math.min(...items.map((i) => i.y));
+    R = Math.max(...items.map((i) => i.x + i.w));
+    B = Math.max(...items.map((i) => i.y + i.h));
+  }
+  items.forEach((it) => {
+    let nx = it.x, ny = it.y;
+    if (how === 'left') nx = L; if (how === 'hcen') nx = (L + R) / 2 - it.w / 2; if (how === 'right') nx = R - it.w;
+    if (how === 'top') ny = T; if (how === 'vcen') ny = (T + B) / 2 - it.h / 2; if (how === 'bottom') ny = B - it.h;
+    applyMoveBaseScreen(it.b, nx - it.x, ny - it.y);
+  });
+  saveNow(); paintSelLayer();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function distributeAnySelection(axis) {
+  const items = geometryItems();
+  if (items.length < 3) return false;
+  items.sort((a, b) => axis === 'h' ? (a.x - b.x) : (a.y - b.y));
+  const first = items[0], last = items[items.length - 1];
+  const startC = (axis === 'h' ? first.x + first.w / 2 : first.y + first.h / 2);
+  const endC = (axis === 'h' ? last.x + last.w / 2 : last.y + last.h / 2);
+  const step = (endC - startC) / (items.length - 1);
+  items.forEach((it, idx) => {
+    if (idx === 0 || idx === items.length - 1) return;
+    const c = startC + step * idx;
+    if (axis === 'h') applyMoveBaseScreen(it.b, (c - it.w / 2) - it.x, 0);
+    else applyMoveBaseScreen(it.b, 0, (c - it.h / 2) - it.y);
+  });
+  saveNow(); paintSelLayer();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function equalSizeAny(mode) {
+  const items = geometryItems();
+  if (items.length < 2) return false;
+  const primEl = selectedBlockEl || selectedAuthoredEl;
+  const prim = items.find((i) => i.el === primEl) || items[0];
+  items.forEach((it) => {
+    if (it === prim || (it.b.kind === 'block' && it.m.locked)) return;
+    if (mode === 'w') {
+      const ratio = prim.w / Math.max(1, it.w);
+      if (it.b.kind === 'block') { it.m.w = Math.max(MIN_W, Math.round(it.b.w0 * ratio)); it.el.style.width = it.m.w + 'px'; }
+      else { const g = ensureAuthoredGeo(it.el); g.w = Math.max(20, Math.round(it.b.w0 * ratio)); applyAuthoredGeoLive(it.el, g); }
+    } else if (mode === 'h') {
+      const ratio = prim.h / Math.max(1, it.h);
+      if (it.b.kind === 'block') { it.m.h = Math.max(MIN_H, Math.round(it.b.h0 * ratio)); it.el.style.height = it.m.h + 'px'; }
+      else { const g = ensureAuthoredGeo(it.el); g.h = Math.max(16, Math.round(it.b.h0 * ratio)); applyAuthoredGeoLive(it.el, g); }
+    }
+  });
+  saveNow(); paintSelLayer();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function selectableObjectsOnActiveSlide() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return [];
+  const out = [];
+  slide.querySelectorAll('.edit-overlay .edit-block').forEach((el) => out.push(el));
+  slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (el.closest('.edit-overlay, aside.notes, .promoted-hidden') || el.classList.contains('promoted-hidden')) return;
+    if (/^(TD|TH)$/.test(el.tagName)) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 4) return;
+    if (el.dataset.shape === '1' && !(el.textContent || '').trim() && !(el.dataset.tblObj)) { out.push(el); return; }
+    if (el.tagName === 'IMG' || el.tagName === 'TABLE' || (el.textContent || '').trim().length > 0) out.push(el);
+  });
+  return out;
+}
+function selectAllObjects() {
+  const els = selectableObjectsOnActiveSlide();
+  const top = topLevelItems(els, false);
+  if (!top.length) return false;
+  applySelectionSets(top.filter((e) => e.classList.contains('edit-block')), top.filter((e) => !e.classList.contains('edit-block')));
+  updateStageHint(); paintSelLayer();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function applySelectionSets(blocks, authoreds) {
+  clearExtraSel(); clearExtraAuthoredSel();
+  if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
+  selectedBlockEl = blocks[0] || null;
+  if (selectedBlockEl) selectedBlockEl.classList.add('eb-selected');
+  blocks.slice(1).forEach((b) => { extraSel.push(b); b.classList.add('eb-selected'); });
+  selectedAuthoredEl = authoreds[authoreds.length - 1] || null;
+  extraAuthoredSel = authoreds.slice(0, -1);
+  allSelectedAuthored().forEach((el) => el.classList.add('lc-authored-sel'));
+  hideBadge();
+}
+function cycleAnySelection(dir) {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return false;
+  const els = selectableObjectsOnActiveSlide();
+  if (!els.length) return false;
+  const cur = selectedBlockEl || selectedAuthoredEl;
+  const i = cur ? els.indexOf(cur) : -1;
+  const next = els[((i < 0 ? (dir > 0 ? -1 : 0) : i) + dir + els.length) % els.length];
+  if (next.classList.contains('edit-block')) selectBlock(next);
+  else selectAuthored(next);
+  return true;
+}
+function clearExtraAuthoredSel() {
+  extraAuthoredSel.forEach((el) => { if (el !== selectedAuthoredEl) el.classList.remove('lc-authored-sel'); });
+  extraAuthoredSel = [];
+}
+
+// --- table column widths -------------------------------------------------------
+let colHover = null, colHoverTs = 0, colDragState = null, colHoverRaf = 0;
+function tableColElements(tbl) {
+  let cg = tbl.querySelector(':scope > colgroup');
+  const firstRow = tbl.querySelector('tr');
+  const n = firstRow ? firstRow.children.length : 0;
+  if (!cg && n > 0) {
+    cg = document.createElement('colgroup');
+    for (let i = 0; i < n; i++) cg.appendChild(document.createElement('col'));
+    tbl.insertBefore(cg, tbl.firstChild);
+  }
+  return cg ? Array.from(cg.children) : [];
+}
+function currentTableColWidths(tbl) {
+  const cols = tableColElements(tbl);
+  return cols.map((c, i) => {
+    const w = parseFloat(c.style.width);
+    if (w > 0) return w;
+    const firstRow = tbl.querySelector('tr');
+    const cell = firstRow && firstRow.children[i];
+    return cell ? (parseFloat(getComputedStyle(cell).width) || cell.offsetWidth || 100) : 100;
+  });
+}
+function applyTableColStylesFor(tbl, widths) {
+  if (!tbl || !widths || !widths.length) return;
+  const cols = tableColElements(tbl);
+  if (cols.length !== widths.length) return;
+  const sum = widths.reduce((a, b) => a + b, 0);
+  cols.forEach((c, i) => { c.style.width = Math.round(widths[i]) + 'px'; });
+  tbl.style.width = Math.round(sum) + 'px';
+  tbl.style.tableLayout = 'fixed';
+}
+function applyTableColStyles() {
+  liveSlides().forEach((slide) => {
+    const s = store.slides[sidOf(slide)];
+    slide.querySelectorAll('table[data-eid]').forEach((tbl) => {
+      if (tbl.closest('.edit-overlay')) return;
+      const widths = s && s.tblCols && s.tblCols[tbl.dataset.eid];
+      if (Array.isArray(widths) && widths.length) applyTableColStylesFor(tbl, widths);
+    });
+  });
+}
+function findColBoundaryAt(clientX, clientY) {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return null;
+  const el = document.elementFromPoint(clientX, clientY);
+  const tbl = el && el.closest ? el.closest('table') : null;
+  if (!tbl || tbl.closest('#lc-studio, .edit-overlay, aside.notes')) return null;
+  const r = tbl.getBoundingClientRect();
+  if (clientY < r.top - 6 || clientY > r.bottom + 6) return null;
+  const row = tbl.querySelector('tr');
+  if (!row) return null;
+  const cells = Array.from(row.children);
+  for (let i = 0; i < cells.length - 1; i++) {
+    const cr = cells[i].getBoundingClientRect();
+    if (Math.abs(clientX - cr.right) <= 5) return { table: tbl, colIdx: i, screenX: cr.right, top: r.top, bottom: r.bottom };
+  }
+  return null;
+}
+function startColResize(hit, e) {
+  const tbl = hit.table, slide = tbl.closest('section.slide');
+  const eid = tbl.dataset.eid;
+  if (!eid || !slide) return;
+  const st = slideStoreBySid(sidOf(slide));
+  st.tblCols ||= {};
+  const startCols = currentTableColWidths(tbl);
+  if (!startCols.length) return;
+  st.tblCols[eid] = startCols.slice();
+  const startScreenX = e.clientX;
+  const colPxScale = (() => { const cr = tbl.getBoundingClientRect(); const cwLocal = parseFloat(getComputedStyle(tbl).width) || tbl.offsetWidth || cr.width || 1; return cr.width / Math.max(1, cwLocal) || 1; })();
+  colDragState = { table: tbl, colIdx: hit.colIdx, guideScreenX: hit.screenX, tableTop: hit.top, tableBottom: hit.bottom };
+  specialDrag = 'col';
+  colHover = null;
+  document.documentElement.style.cursor = 'col-resize';
+  const onMove = (me) => {
+    if (!colDragState) return;
+    me.preventDefault();
+    const dxLocal = (me.clientX - startScreenX) / colPxScale;
+    const next = startCols.slice();
+    next[colDragState.colIdx] = Math.max(36, Math.round(startCols[colDragState.colIdx] + dxLocal));
+    applyTableColStylesFor(tbl, next);
+    st.tblCols[eid] = next;
+    colDragState.guideScreenX = startScreenX + (next[colDragState.colIdx] - startCols[colDragState.colIdx]) * colPxScale;
+    showBadge(tbl, `列宽 ${Math.round(next[colDragState.colIdx])} px`);
+    paintSelLayer();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    colDragState = null; specialDrag = null;
+    document.documentElement.style.cursor = '';
+    hideBadge();
+    saveNow(); updateStage(); paintSelLayer();
+    if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  };
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+  e.preventDefault();
+}
+// Hover tracker for col-resize affordance (rAF-throttled, passive).
+window.addEventListener('pointermove', (e) => {
+  if (!editing || specialDrag || textEditEl) {
+    if (colHover) { colHover = null; if (document.documentElement.style.cursor === 'col-resize') document.documentElement.style.cursor = ''; paintSelLayer(); }
+    return;
+  }
+  if (colHoverRaf) return;
+  const cx = e.clientX, cy = e.clientY, tgt = e.target;
+  colHoverRaf = requestAnimationFrame(() => {
+    colHoverRaf = 0;
+    if (!editing || specialDrag || textEditEl) return;
+    if (tgt && tgt.closest && tgt.closest('#lc-studio, [data-editor-chrome], aside.notes, #lcs-sel-layer')) {
+      if (colHover) { colHover = null; if (document.documentElement.style.cursor === 'col-resize') document.documentElement.style.cursor = ''; paintSelLayer(); }
+      return;
+    }
+    const hit = findColBoundaryAt(cx, cy);
+    const prev = colHover;
+    colHover = hit; colHoverTs = performance.now();
+    if (hit) document.documentElement.style.cursor = 'col-resize';
+    else if (document.documentElement.style.cursor === 'col-resize') document.documentElement.style.cursor = '';
+    if (hit || prev) paintSelLayer();
+  });
+}, { passive: true });
+
+function startTableHandleDrag(tbl, e) {
+  const slide = tbl.closest('section.slide');
+  if (!slide) return;
+  const sx = e.clientX, sy = e.clientY;
+  const g = ensureAuthoredGeo(tbl);
+  const dx0 = g.dx || 0, dy0 = g.dy || 0;
+  const r0 = screenRectOf(tbl);
+  const baseTf = baseTransformOf(pristineInlineCss.get(tbl.dataset.eid || '') || '');
+  const jac = measureTranslateJac(tbl, baseTf);
+  const targets = buildMoveSnapTargets(slide, [tbl]);
+  let moved = false;
+  specialDrag = 'tablemove';
+  const onMove = (me) => {
+    me.preventDefault();
+    if (!moved && Math.hypot(me.clientX - sx, me.clientY - sy) < 4) return;
+    moved = true;
+    const dxRaw = me.clientX - sx, dyRaw = me.clientY - sy;
+    const snap = me.altKey ? { dx: 0, dy: 0, guides: [] } : computeAuthoredSnap(targets, { x: r0.x + dxRaw, y: r0.y + dyRaw, w: r0.w, h: r0.h });
+    const sxTotal = dxRaw + snap.dx, syTotal = dyRaw + snap.dy;
+    const l = localDeltaFromJac(jac, sxTotal, syTotal);
+    g.dx = Math.round(dx0 + l.x); g.dy = Math.round(dy0 + l.y);
+    applyAuthoredGeoLive(tbl, g);
+    drawAuthoredGuides(slide, snap.guides);
+    showBadge(tbl, `ΔX ${Math.round(sxTotal)}  ΔY ${Math.round(syTotal)}`);
+    paintSelLayer();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    specialDrag = null;
+    clearGuides(slide); hideBadge();
+    if (moved) {
+      saveNow(); paintSelLayer();
+      if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+    } else selectAuthored(tbl);
+  };
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+}
+
+// --- 8-grip resize on native authored objects ---------------------------------
+function startAuthoredResize(el, dir, ev) {
+  if (!el || !el.dataset.eid || !editing) return;
+  const slide = el.closest('section.slide'); if (!slide) return;
+  const sid = sidOf(slide), eid = el.dataset.eid, st = slideStoreBySid(sid);
+  const sx = ev.clientX, sy = ev.clientY;
+  const r0 = screenRectOf(el);
+  const cs0 = getComputedStyle(el);
+  const baseCssW = parseFloat(cs0.width) || el.offsetWidth || r0.w || 100;
+  const baseCssH = parseFloat(cs0.height) || el.offsetHeight || r0.h || 40;
+  const cssScaleX = r0.w / Math.max(1, baseCssW) || 1;
+  const cssScaleY = r0.h / Math.max(1, baseCssH) || 1;
+  const baseTf = baseTransformOf(pristineInlineCss.get(eid) || '');
+  const jac = measureTranslateJac(el, baseTf);
+  const g = Object.assign({}, ensureAuthoredGeo(el));
+  const dx0 = g.dx || 0, dy0 = g.dy || 0;
+  const isImg = el.tagName === 'IMG', isTable = el.tagName === 'TABLE';
+  const hasText = ((el.textContent || '').trim().length > 0);
+  const isTextBox = !isImg && !isTable && hasText;
+  const baseFont = parseFloat(cs0.fontSize) || 18;
+  const baseCols = isTable ? currentTableColWidths(el) : null;
+  const targets = buildMoveSnapTargets(slide, [el]);
+  const west = dir.indexOf('w') >= 0, east = dir.indexOf('e') >= 0, north = dir.indexOf('n') >= 0, south = dir.indexOf('s') >= 0;
+  const corner = (west || east) && (north || south);
+  specialDrag = 'grip';
+  el.classList.add('dragging');
+
+  const onMove = (me) => {
+    me.preventDefault();
+    const dxS = me.clientX - sx, dyS = me.clientY - sy;
+    let wS = r0.w, hS = r0.h, xS = r0.x, yS = r0.y;
+    if (east) wS = Math.max(36, r0.w + dxS);
+    if (west) { const d = Math.min(dxS, r0.w - 36); wS = r0.w - d; xS = r0.x + d; }
+    if (south) hS = Math.max(14, r0.h + dyS);
+    if (north) { const d = Math.min(dyS, r0.h - 14); hS = r0.h - d; yS = r0.y + d; }
+    const lockAspect = isImg && corner && !me.shiftKey;
+    if (lockAspect) {
+      const ratio = r0.w / Math.max(1, r0.h);
+      hS = wS / ratio;
+      if (north) yS = r0.y + (r0.h - hS);
+    }
+    const pureTextW = isTextBox && (dir === 'e' || dir === 'w');
+    const textVFont = isTextBox && !corner && (north || south);
+    let guides = [];
+    if (!me.altKey && !textVFont) {
+      const sn = computeAuthoredSnap(targets, { x: xS, y: yS, w: wS, h: hS }, { east: east && !west, west, north: north && !lockAspect, south: south && !lockAspect });
+      if (east) wS = Math.max(36, wS + sn.dx);
+      if (west) { xS += sn.dx; wS = Math.max(36, wS - sn.dx); }
+      if (south && !lockAspect) hS = Math.max(14, hS + sn.dy);
+      if (north && !lockAspect) { yS += sn.dy; hS = Math.max(14, hS - sn.dy); }
+      if (lockAspect) { hS = wS / (r0.w / Math.max(1, r0.h)); if (north) yS = r0.y + (r0.h - hS); }
+      guides = sn.guides;
+    }
+    if (textVFont) {
+      const newFont = Math.max(8, Math.min(160, baseFont * (hS / Math.max(1, r0.h))));
+      el.style.fontSize = newFont.toFixed(1) + 'px';
+      const curR = screenRectOf(el);
+      const needSy = north ? ((r0.y + r0.h) - (curR.y + curR.h)) : (r0.y - curR.y);
+      const ladj = localDeltaFromJac(jac, 0, needSy);
+      g.dy = Math.round(dy0 + ladj.y);
+      g.dx = Math.round(dx0 + ladj.x);
+    } else {
+      if (!isTextBox || pureTextW || corner) {
+        const lpos = localDeltaFromJac(jac, xS - r0.x, yS - r0.y);
+        g.dx = Math.round(dx0 + lpos.x);
+        g.dy = Math.round(dy0 + lpos.y);
+      }
+      g.w = Math.max(20, Math.round(wS / cssScaleX));
+      if (isImg || isTable || (!isTextBox && (north || south))) g.h = Math.max(12, Math.round(hS / cssScaleY));
+      if (isTextBox && corner) {
+        const newFont = Math.max(8, Math.min(160, baseFont * (wS / Math.max(1, r0.w))));
+        el.style.fontSize = newFont.toFixed(1) + 'px';
+      }
+    }
+    st.geo[eid] = g;
+    applyGeoTransform(el, baseTf, g);
+    if (isTable && baseCols) {
+      const ratio = wS / Math.max(1, r0.w);
+      const newCols = baseCols.map((c) => Math.max(24, Math.round(c * ratio)));
+      st.tblCols ||= {}; st.tblCols[eid] = newCols;
+      applyTableColStylesFor(el, newCols);
+    }
+    drawAuthoredGuides(slide, guides);
+    const fsNow = parseFloat(el.style.fontSize) || parseFloat(getComputedStyle(el).fontSize);
+    const nowR = screenRectOf(el);
+    showBadge(el, (textVFont || (isTextBox && corner)) ? `字号 ${fsNow.toFixed(1)}` : `${Math.round(nowR.w)} × ${Math.round(nowR.h)}`);
+    paintSelLayer();
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    el.classList.remove('dragging');
+    specialDrag = null;
+    clearGuides(slide); hideBadge();
+    if (el.style.fontSize) {
+      st.styles ||= {};
+      st.styles[eid] = Object.assign({}, st.styles[eid] || {}, { fontSize: el.style.fontSize });
+    }
+    saveNow(); paintSelLayer();
+    if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  };
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+  ev.preventDefault();
+}
+
+// --- marquee candidates & helpers ----------------------------------------------
+function marqueeCandidates(slide) {
+  const els = [];
+  slide.querySelectorAll('.edit-overlay .edit-block').forEach((el) => els.push(el));
+  slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (el.closest('.edit-overlay, aside.notes, .promoted-hidden') || el.classList.contains('promoted-hidden')) return;
+    if (/^(TD|TH)$/.test(el.tagName)) return;
+    const r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 6) return;
+    els.push(el);
+  });
+  return topLevelItems(els, false).map((el) => ({ el, r: el.getBoundingClientRect() }));
+}
+function rectHits(a, b) {
+  return (Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left)) > 2 &&
+         (Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top)) > 2;
+}
+function setMarqueeSelection(matching) {
+  const blocks = matching.filter((e) => e.classList.contains('edit-block'));
+  const authored = matching.filter((e) => !e.classList.contains('edit-block'));
+  applySelectionSets(blocks, authored);
+  paintSelLayer();
+}
+
+// --- authored duplicate / copy / hide helpers ----------------------------------
+function duplicateAuthoredAsBlocks() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return false;
+  const items = topLevelItems(allSelectedAuthored(), true);
+  if (!items.length) return false;
+  clearExtraSel();
+  let firstBlock = null;
+  const sid = sidOf(slide);
+  items.forEach((el) => {
+    const r = localBoxOf(slide, el);
+    const w = Math.max(120, Math.round(el.offsetWidth || r.w));
+    if (el.tagName === 'IMG') {
+      const b = insertStudioBlock('image', { x: Math.round(r.x) + 24, y: Math.round(r.y) + 24, w, src: el.currentSrc || el.src });
+      if (!firstBlock) firstBlock = b;
+    } else {
+      const txt = (el.textContent || '').trim();
+      const fs = Math.round(parseFloat(getComputedStyle(el).fontSize) || 20);
+      const html = `<div style="font-size:${fs}px;line-height:1.4;padding:8px 12px;">${el.innerHTML}</div>`;
+      const b = insertStudioBlock('html', { x: Math.round(r.x) + 24, y: Math.round(r.y) + 24, w, content: html });
+      if (!firstBlock) firstBlock = b;
+    }
+  });
+  if (firstBlock) selectBlock(firstBlock);
+  saveNow(); updateStage();
+  return true;
+}
+function authoredCopyPayload() {
+  const slide = liveSlides()[editIdx];
+  const items = topLevelItems(allSelectedAuthored(), true);
+  if (!slide || !items.length) return null;
+  return {
+    __lcAuthoredFree: true,
+    items: items.map((el) => {
+      const r = localBoxOf(slide, el);
+      const fs = Math.round(parseFloat(getComputedStyle(el).fontSize) || 20);
+      return { isImg: el.tagName === 'IMG', src: el.currentSrc || el.src || '', html: `<div style="font-size:${fs}px;line-height:1.4;padding:8px 12px;">${el.innerHTML}</div>`, x: Math.round(r.x), y: Math.round(r.y), w: Math.max(120, Math.round(el.offsetWidth || r.w)) };
+    }),
+  };
+}
+function resetSelectedAuthoredAll() {
+  const targets = allSelectedAuthored();
+  if (!targets.length) return false;
+  targets.forEach((el) => {
+    const slide = el.closest('section.slide'); if (!slide || !el.dataset.eid) return;
+    const st = slideStoreBySid(sidOf(slide));
+    if (st.geo) delete st.geo[el.dataset.eid];
+    if (st.tblCols) delete st.tblCols[el.dataset.eid];
+    el.style.visibility = '';
+  });
+  applyTextStyles(); saveNow(); updateStage(); paintSelLayer(); applyTableColStyles();
+  if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
+  return true;
+}
+function toggleHiddenAuthoredSelected() {
+  const items = allSelectedAuthored().filter((el) => el.dataset.eid && (el.tagName === 'IMG' || el.dataset.shape === '1') && !/^(TD|TH|TABLE)$/.test(el.tagName));
+  if (!items.length) return false;
+  items.forEach((el) => {
+    const g = ensureAuthoredGeo(el);
+    g.hidden = !g.hidden;
+    applyAuthoredGeoLive(el, g);
+  });
+  saveNow(); paintSelLayer();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function deleteAnySelected() {
+  const blocks = selectionEls().filter((el) => el.isConnected);
+  const hideables = allSelectedAuthored().filter((el) => el.dataset.eid && !/^(TD|TH|TABLE)$/.test(el.tagName) && (el.tagName === 'IMG' || (el.dataset.shape === '1' && !(el.textContent || '').trim())));
+  if (!blocks.length && !hideables.length) return false;
+  blocks.forEach((el) => {
+    const slide = el.closest('section.slide'); if (!slide) return;
+    const s = slideStoreBySid(sidOf(slide));
+    const m = modelOfBlock(el);
+    if (m && m.promoted != null && s.promoted) {
+      delete s.promoted[m.promoted];
+      const orig = slide.querySelector(`[data-pid="${CSS.escape(String(m.promoted))}"]`);
+      if (orig) orig.classList.remove('promoted-hidden');
+    }
+    s.blocks = s.blocks.filter((b) => b.id !== el.dataset.bid);
+    el.remove();
+  });
+  hideables.forEach((el) => { const g = ensureAuthoredGeo(el); g.hidden = true; applyAuthoredGeoLive(el, g); });
+  clearSelection(true);
+  saveNow(); paintSelLayer();
+  if (hideables.length && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已隐藏 ${hideables.length} 个图形/图片对象`, { label: '撤销', run: undo });
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+function duplicateAnySelected() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return false;
+  const items = topLevelItems(allSelectedEls(), true);
+  if (!items.length) return false;
+  const sid = sidOf(slide), st = slideStoreBySid(sid);
+  const newEls = [];
+  const prevSup = suppressHistory;
+  suppressHistory = true;
+  try {
+    items.forEach((el) => {
+      if (el.classList.contains('edit-block')) {
+        const m = modelOfBlock(el);
+        if (!m || m.locked) return;
+        const copy = JSON.parse(JSON.stringify(m));
+        delete copy.id; delete copy.promoted;
+        copy.id = nextId(); copy.x = (m.x || 0) + 24; copy.y = (m.y || 0) + 24;
+        st.blocks.push(copy);
+        const nel = renderBlock(slide, sid, copy);
+        if (nel) newEls.push(nel);
+      } else if (el.dataset.eid) {
+        const r = localBoxOf(slide, el);
+        const w = Math.max(120, Math.round(el.offsetWidth || r.w));
+        let model = null;
+        if (el.tagName === 'IMG') {
+          model = { id: nextId(), type: 'image', content: '', x: Math.round(r.x) + 24, y: Math.round(r.y) + 24, w, src: el.currentSrc || el.src };
+        } else if (el.tagName === 'TABLE') {
+          const tblClone = el.cloneNode(true);
+          tblClone.removeAttribute('data-eid');
+          tblClone.querySelectorAll('[data-eid]').forEach((n) => n.removeAttribute('data-eid'));
+          model = { id: nextId(), type: 'html', content: `<div style="padding:4px">${tblClone.outerHTML}</div>`, x: Math.round(r.x) + 24, y: Math.round(r.y) + 24, w: Math.max(200, w) };
+        } else {
+          const txt = (el.textContent || '').trim();
+          if (!txt && !(el.dataset.shape === '1')) return;
+          const fs = Math.round(parseFloat(getComputedStyle(el).fontSize) || 20);
+          const col = getComputedStyle(el).color;
+          const html = `<div style="font-size:${fs}px;color:${col};line-height:1.4;padding:8px 12px;">${txt ? el.innerHTML : ''}</div>`;
+          model = { id: nextId(), type: 'html', content: html, x: Math.round(r.x) + 24, y: Math.round(r.y) + 24, w };
+        }
+        if (model) { st.blocks.push(model); const nel = renderBlock(slide, sid, model); if (nel) newEls.push(nel); }
+      }
+    });
+  } finally {
+    suppressHistory = prevSup;
+  }
+  if (!newEls.length) return false;
+  applySelectionSets(newEls, []);
+  hidePromoteBtn();
+  saveNow();
+  paintSelLayer(); updateStageHint();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+  return true;
+}
+
+// --- typography format painter (格式刷) ----------------------------------------
+let formatBrush = null;
+function deactivateFormatBrush() {
+  formatBrush = null;
+  document.documentElement.classList.remove('lc-format-brush');
+}
+function toggleFormatBrush() {
+  if (formatBrush) {
+    deactivateFormatBrush();
+    if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('已退出格式刷');
+    return false;
+  }
+  const stEl = selectedAuthoredEl;
+  let aStyles = null, bProps = null;
+  if (stEl) {
+    const cs = getComputedStyle(stEl);
+    aStyles = { fontFamily: cs.fontFamily, fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontStyle: cs.fontStyle, color: cs.color, textAlign: cs.textAlign };
+  } else if (selectedBlockEl) {
+    const m = modelOfBlock(selectedBlockEl), body = selectedBlockEl.querySelector('.eb-body');
+    const cs = body ? getComputedStyle(body) : getComputedStyle(selectedBlockEl);
+    const fsPx = m.fontSize ? (m.fontSize + 'px') : cs.fontSize;
+    aStyles = { fontFamily: cs.fontFamily, fontSize: fsPx, fontWeight: m.bold ? '700' : cs.fontWeight, fontStyle: cs.fontStyle, color: m.color || cs.color, textAlign: m.align || cs.textAlign };
+    bProps = { fontSize: parseFloat(fsPx) || 18, color: aStyles.color, bold: aStyles.fontWeight === '700' || parseInt(aStyles.fontWeight, 10) >= 600, align: aStyles.textAlign };
+  }
+  if (!aStyles) {
+    if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('请先选中一个文字对象再点格式刷');
+    return false;
+  }
+  if (!bProps) bProps = { fontSize: parseFloat(aStyles.fontSize) || 18, color: aStyles.color, bold: parseInt(aStyles.fontWeight, 10) >= 600, align: aStyles.textAlign === 'start' ? 'left' : aStyles.textAlign };
+  formatBrush = { aStyles, bProps };
+  document.documentElement.classList.add('lc-format-brush');
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('格式刷已开启：点击目标文字框应用格式（按住 Alt 连续刷，Esc 退出）');
+  return true;
+}
+function applyFormatBrushAt(target, keepBrush) {
+  if (!formatBrush) return false;
+  const blk = target.closest && target.closest('.edit-block');
+  if (blk) {
+    const slide = blk.closest('section.slide'), m = modelOfBlock(blk);
+    if (slide && m) {
+      Object.assign(m, formatBrush.bProps);
+      renderBlock(slide, sidOf(slide), m);
+      saveNow(); updateStage(); selectBlock(blk);
+    }
+  } else {
+    const cell = target.closest && target.closest('td, th');
+    const el = (cell && cell.dataset.eid ? cell : null) || (target.closest && target.closest('[data-eid]'));
+    if (!el || el.closest('.edit-overlay') || el.tagName === 'TABLE') return false;
+    const slide = el.closest('section.slide'); if (!slide) return false;
+    const st = slideStoreBySid(sidOf(slide));
+    st.styles ||= {};
+    const cur = Object.assign({}, st.styles[el.dataset.eid] || {}, formatBrush.aStyles);
+    st.styles[el.dataset.eid] = cur;
+    Object.entries(formatBrush.aStyles).forEach(([k, v]) => { el.style[k] = v; });
+    saveNow();
+    selectAuthored(el);
+  }
+  if (!keepBrush) deactivateFormatBrush();
+  return true;
+}
+
+// ===========================================================================
 // 9c. PER-SLIDE KNOB CONSOLE (absorbed from dashi-ppt-skill)
 //
 // The idea worth stealing: a generated slide should ship with the DIALS the
@@ -3026,10 +4026,14 @@ function updateStageHint() {
   try {
     const h = document.querySelector('#lc-studio .lcs-stage-hint');
     if (!h) return;
-    if (textEditEl) h.textContent = '正在编辑文字 · Esc 完成编辑（不退出编辑器）';
-    else if (selectedBlockEl) h.textContent = '拖动移动 · 拖边角缩放 · 方向键微调 · Esc 取消选中';
-    else if (selectedAuthoredEl) h.textContent = '双击改字 · 方向键微调 1px (Shift 10px) · 右侧检查面板调位置/字号 · Esc 取消选中';
-    else h.textContent = '单击选中对象 · 双击文字直接改写 · 拖动对象直接移动';
+    const nSel = allSelectedEls().length;
+    if (formatBrush) h.textContent = '格式刷：点击目标文字应用格式 · Alt 连续刷 · Esc 退出格式刷';
+    else if (textEditEl) h.textContent = '正在改字 · 选中文字可用上方浮动栏或右侧调格式 · Esc 完成改字';
+    else if (nSel > 1) h.textContent = `已选中 ${nSel} 个对象 · 一起拖动/方向键微调 · 右侧或右键对齐分布 · Esc 取消选择`;
+    else if (selectedAuthoredEl && selectedAuthoredEl.tagName === 'TABLE') h.textContent = '已选整张表 · 拖 ⊞ 移动整表 · 拖列线调列宽 · 拖手柄等比缩放 · 方向键微调';
+    else if (selectedAuthoredEl && /^(TD|TH)$/.test(selectedAuthoredEl.tagName)) h.textContent = '已选单元格 · 双击改字 · 拖列线调列宽 · 左上 ⊞ 选中/移动整表 · Shift 多选设格式';
+    else if (selectedAuthoredEl || selectedBlockEl) h.textContent = '拖动移动（磁吸参考线） · 拖手柄缩放 · 方向键微调 1px (Shift 10px) · 双击改字';
+    else h.textContent = '单击选中 · 双击改字 · 空白处拖框选 · Shift 多选 · Tab 切换对象 · Ctrl+A 全选';
   } catch (_) {}
 }
 function clearSelection(silent) {
@@ -3037,6 +4041,7 @@ function clearSelection(silent) {
   if (selectedBlockEl) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = null;
   clearExtraSel();
+  paintSelLayer();
   if (!silent) {
     updateStageHint();
     if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
@@ -3045,7 +4050,8 @@ function clearSelection(silent) {
 function selectBlock(el) {
   if (!el) return;
   if (textEditEl && !el.contains(textEditEl)) endTextEdit(false);
-  if (selectedAuthoredEl) clearAuthoredSelection(true);
+  clearExtraSel();
+  if (selectedAuthoredEl || extraAuthoredSel.length) clearAuthoredSelection(true);
   if (selectedBlockEl && selectedBlockEl !== el) selectedBlockEl.classList.remove('eb-selected');
   selectedBlockEl = el;
   el.classList.add('eb-selected');
@@ -3068,50 +4074,78 @@ function selectedInfo() {
 // drag, which (per the Pointer Events spec) suppresses the compatibility mousedown —
 // a mousedown listener would never fire for real mouse/touch presses.
 document.addEventListener('pointerdown', (e) => {
-  if (!editing) return;
+  if (!editing || specialDrag || formatBrush) return;
+  if (e.target.closest && e.target.closest('#lcs-sel-layer')) return;
   const blk = e.target.closest && e.target.closest('.edit-block');
   if (blk) {
     const body = e.target.closest('.eb-body');
     if (body && body.getAttribute('contenteditable') === 'true') return; // typing in block text
     // Shift-click extends the selection (align/distribute/nudge then act on all).
-    if (e.shiftKey && selectedBlockEl && blk !== selectedBlockEl) { toggleExtraSel(blk); return; }
+    if (e.shiftKey && (selectedBlockEl || allSelectedAuthored().length) && blk !== selectedBlockEl) { addBlockToSelection(blk); if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged(); return; }
     if (!e.shiftKey) clearExtraSel();
     selectBlock(blk);
     return;
   }
   if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes, #lc-studio, #lc-selbar, #lcs-palette, .lcs-ctx-menu, .lcs-menu, #deck-knobs, #deck-xray, #deck-note')) return;
-  clearSelection();
+  if (e.target.closest && e.target.closest('section.slide')) return;  // blank stage click/marquee handled by authored controller on pointerup
+  clearSelection(); clearAuthoredSelection(true);
 }, true);
 
-// Authored-object selection, double-click inline edit, and drag-to-promote controller.
-// Free blocks handle their own pointer drag in attachDrag; this controller handles
-// authored (in-flow) boxes/cells and empty slide background.
+// Window-capture pre-controller for modal tools that must win before any block/cell handler:
+// format brush painting and table column-border resizing.
+window.addEventListener('pointerdown', (e) => {
+  if (!editing || e.button !== 0 || specialDrag) return;
+  const tgt = e.target;
+  const inUiChrome = tgt && tgt.closest && tgt.closest('#lc-studio, #lc-selbar, #lcs-sel-layer, #lcs-palette, #lcs-help, #deck-toolbar, aside.notes, .lcs-ctx-menu, .lcs-menu, button, a');
+  if (formatBrush) {
+    if (inUiChrome) return;
+    if (tgt && tgt.closest && tgt.closest('section.slide')) {
+      if (applyFormatBrushAt(tgt, e.altKey)) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+    }
+    deactivateFormatBrush();
+    return;
+  }
+  if (inUiChrome) return;
+  const hit = findColBoundaryAt(e.clientX, e.clientY);
+  if (hit) { startColResize(hit, e); e.stopImmediatePropagation(); }
+}, true);
+
 (function authoredPointerController() {
   let pend = null;
 
   function inChrome(t) {
-    return !t || !t.closest || !!t.closest('#lc-studio, #lc-selbar, #lcs-help, #lcdeck-palette, #deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, #deck-xray, #deck-note, aside.notes, button, a, .cite-evidence') || !!(t.closest('[data-editor-chrome]') && !t.closest('.edit-overlay, .edit-block, .eb-handle') || t.closest('.eb-btn')); 
+    return !t || !t.closest || !!t.closest('#lc-studio, #lc-selbar, #lcs-sel-layer, #lcs-help, #lcdeck-palette, #lcs-palette, #deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, #deck-xray, #deck-note, aside.notes, button, a, .cite-evidence, .lcs-ctx-menu') || !!(t.closest('[data-editor-chrome]') && !t.closest('.edit-overlay, .edit-block, .eb-handle') || t.closest('.eb-btn'));
   }
 
   document.addEventListener('pointerdown', (e) => {
-    if (!editing || e.button !== 0 || pickMode || inChrome(e.target)) { pend = null; return; }
+    if (!editing || specialDrag || formatBrush || e.button !== 0 || pickMode || inChrome(e.target)) { pend = null; return; }
     if (e.target.closest('.edit-block')) { pend = null; return; }
     if (textEditEl && textEditEl.contains(e.target)) return;
     if (textEditEl) endTextEdit(false);
     const slide = e.target.closest('section.slide');
-    const eidEl = e.target.closest('[data-eid]');
-    const isCell = !!(e.target.closest('td, th') || (eidEl && /^(TD|TH)$/.test(eidEl.tagName)));
-    const selTarget = eidEl || (e.target.closest('table, figure') || null);
-    // Dragging moves non-cell authored boxes/shapes/images directly (transform offset, never cloned).
-    const dragEl = (!isCell && selTarget && selTarget.dataset.eid && !selTarget.closest('table')) ? selTarget : null;
+    if (!slide || slide !== liveSlides()[editIdx]) { pend = null; return; }
+    const cellEl = e.target.closest('td, th');
+    const eidEl = cellEl || e.target.closest('[data-eid]');
+    const isCell = !!(cellEl || (eidEl && /^(TD|TH)$/.test(eidEl.tagName)));
+    const selTarget = eidEl || null;
+    // Non-cell authored text boxes, shapes and images drag directly (transform offset, never cloned).
+    // Tables move via their ⊞ handle (or Inspector inputs) so dragging on a table never tears layout by accident.
+    const dragEl = (!isCell && selTarget && selTarget.dataset.eid && selTarget.tagName !== 'TABLE' && !selTarget.closest('table')) ? selTarget : null;
+    // Marquee starts from empty slide background / full-bleed background shapes (no eid).
+    const canMarquee = !selTarget && !dragEl;
     pend = {
-      x: e.clientX, y: e.clientY, moved: false, slide, selTarget, dragEl,
+      x: e.clientX, y: e.clientY, shift: e.shiftKey, moved: false, slide, selTarget, dragEl, isCell, canMarquee,
       eid: dragEl ? dragEl.dataset.eid : null, sid: slide ? sidOf(slide) : null,
       scale: 1, baseTf: '', dirtyGeo: false, sx0: 0, sy0: 0, origDx: 0, origDy: 0,
+      marquee: false, geoActive: false, moveGroup: [], dragBase: null, snapTargets: null, marqueeTargets: null,
     };
+    if (selTarget && !e.shiftKey && !isCell && dragEl && allSelectedEls().indexOf(selTarget) < 0) {
+      selectAuthored(selTarget, { silent: false });
+    }
   }, true);
 
   window.addEventListener('pointermove', (e) => {
+    if (specialDrag && specialDrag !== 'marquee' && specialDrag !== 'authoredmove') { pend = null; return; }
     if (!pend || !editing) return;
     const dxRaw = e.clientX - pend.x, dyRaw = e.clientY - pend.y;
     if (!pend.moved) {
@@ -3119,52 +4153,84 @@ document.addEventListener('pointerdown', (e) => {
       pend.moved = true;
       try { window.getSelection().removeAllRanges(); } catch (_) {}
       if (pend.dragEl && pend.dragEl.isConnected) {
-        const ref = pend.dragEl.offsetParent || pend.slide || pend.dragEl;
-        pend.scale = Math.max(0.05, ref.getBoundingClientRect().width / Math.max(1, ref.offsetWidth || 1));
-        pend.baseTf = baseTransformOf(pristineInlineCss.get(pend.eid) || '');
-        const st = slideStoreBySid(pend.sid);
-        st.geo ||= {};
-        const curG = st.geo[pend.eid] || {};
-        pend.origDx = curG.dx || 0; pend.origDy = curG.dy || 0;
-        pend.sx0 = e.clientX; pend.sy0 = e.clientY;
+        // Only select the dragged element if it isn't already part of the multi-selection.
+        if (allSelectedEls().indexOf(pend.dragEl) < 0) {
+          if (!e.shiftKey) selectAuthored(pend.dragEl, { silent: true });
+        }
+        pend.dragBase = captureMoveBase(pend.dragEl);
+        if (!pend.dragBase) { pend.moved = false; return; }
+        pend.moveGroup = topLevelItems(allSelectedEls(), true).filter((o) => o !== pend.dragEl).map(captureMoveBase).filter(Boolean);
+        pend.snapTargets = buildMoveSnapTargets(pend.slide, [pend.dragEl, ...pend.moveGroup.map((b) => b.el)]);
+        pend.startBox = pend.dragBase.r0;
         pend.geoActive = true;
-        selectAuthored(pend.dragEl);
+        pend.dirtyGeo = true;
+        specialDrag = 'authoredmove';
+        e.preventDefault();
+      } else if (pend.canMarquee) {
+        pend.marquee = true;
+        specialDrag = 'marquee';
+        pend.baseBlocks = pend.shift ? selectionEls().slice() : [];
+        pend.baseAuthored = pend.shift ? allSelectedAuthored().slice() : [];
+        applySelectionSets(pend.baseBlocks, pend.baseAuthored);
+        pend.marqueeTargets = marqueeCandidates(pend.slide);
+        activeMarqueeRect = { left: pend.x, top: pend.y, width: 0, height: 0 };
+        paintSelLayer();
         e.preventDefault();
       }
     }
-    if (pend.geoActive && pend.dragEl && pend.dragEl.isConnected) {
+    if (pend.geoActive && pend.dragBase && pend.dragBase.el.isConnected) {
       e.preventDefault();
-      const sc = pend.scale || 1;
-      const g = {
-        dx: Math.round(pend.origDx + (e.clientX - pend.sx0) / sc),
-        dy: Math.round(pend.origDy + (e.clientY - pend.sy0) / sc),
-      };
-      const st = slideStoreBySid(pend.sid);
-      st.geo ||= {};
-      if (st.geo[pend.eid] && st.geo[pend.eid].w) g.w = st.geo[pend.eid].w;
-      st.geo[pend.eid] = g;
-      applyGeoTransform(pend.dragEl, pend.baseTf, g);
-      pend.dirtyGeo = true;
+      const sb = pend.startBox;
+      const box = { x: sb.x + dxRaw, y: sb.y + dyRaw, w: sb.w, h: sb.h };
+      const sn = e.altKey ? { dx: 0, dy: 0, guides: [] } : computeAuthoredSnap(pend.snapTargets, box, null);
+      const mx = dxRaw + sn.dx, my = dyRaw + sn.dy;
+      applyMoveBaseScreen(pend.dragBase, mx, my);
+      pend.moveGroup.forEach((gb) => applyMoveBaseScreen(gb, mx, my));
+      drawAuthoredGuides(pend.slide, sn.guides);
+      showBadge(pend.dragEl, `ΔX ${Math.round(mx)}  ΔY ${Math.round(my)}${pend.moveGroup.length ? '（共 ' + (1 + pend.moveGroup.length) + ' 个）' : ''}`);
+      paintSelLayer();
+    } else if (pend.marquee) {
+      e.preventDefault();
+      const left = Math.min(pend.x, e.clientX), top = Math.min(pend.y, e.clientY);
+      const width = Math.abs(e.clientX - pend.x), height = Math.abs(e.clientY - pend.y);
+      activeMarqueeRect = { left, top, width, height };
+      const rect = { left, top, width, height };
+      const hits = pend.marqueeTargets.filter((c) => rectHits(c.r, rect)).map((c) => c.el);
+      setMarqueeSelection(Array.from(new Set([...(pend.baseBlocks || []), ...(pend.baseAuthored || []), ...hits])));
     }
   }, { passive: false });
 
   window.addEventListener('pointerup', (e) => {
+    if (specialDrag === 'authoredmove' || specialDrag === 'marquee') {
+      const sp = specialDrag;
+      specialDrag = null;
+      if (sp === 'marquee') activeMarqueeRect = null;
+      if (sp === 'authoredmove') { hideBadge(); }
+    }
     if (!pend) return;
     const p = pend; pend = null;
     if (p.geoActive && p.dirtyGeo) {
       try { window.getSelection().removeAllRanges(); } catch (_) {}
-      saveNow();
+      clearGuides(p.slide); hideBadge();
+      saveNow(); paintSelLayer();
       if (window.__lcDeckStudio && typeof window.__lcDeckStudio.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
       return;
     }
-    if (p.moved) {
+    if (p.marquee) {
       try { window.getSelection().removeAllRanges(); } catch (_) {}
-      if (p.selTarget) selectAuthored(p.selTarget);
+      activeMarqueeRect = null;
+      paintSelLayer(); updateStageHint();
+      if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
       return;
     }
     if (inChrome(e.target) || e.target.closest('.edit-block')) return;
+    if (p.moved) {
+      try { window.getSelection().removeAllRanges(); } catch (_) {}
+      if (p.selTarget && p.selTarget.isConnected) selectAuthored(p.selTarget);
+      return;
+    }
     const sel = p.selTarget;
-    if (sel && sel.isConnected) selectAuthored(sel);
+    if (sel && sel.isConnected) selectAuthored(sel, { add: e.shiftKey });
     else { clearSelection(); clearAuthoredSelection(); }
   }, true);
 
@@ -3187,7 +4253,13 @@ document.addEventListener('pointerdown', (e) => {
       }
       return;
     }
-    let target = e.target.closest('[data-eid]');
+    if (e.target.closest('table') && !e.target.closest('td, th')) {
+      // Double-clicking a table's non-cell border/frame area selects the whole table object.
+      const tbl = e.target.closest('table');
+      if (tbl && tbl.dataset.eid) { e.preventDefault(); selectAuthored(tbl); }
+      return;
+    }
+    let target = e.target.closest('td, th') || e.target.closest('[data-eid]');
     if (target && target.dataset.shape === '1' && !(target.textContent || '').trim()) return;
     if (!target) {
       const probe = e.target.closest('td,th,p,li,h1,h2,h3,h4,h5,h6,blockquote,figcaption,div,span');
@@ -3213,7 +4285,13 @@ document.addEventListener('pointerdown', (e) => {
 let clipboardModel = null;
 function copySelected() {
   const info = selectedInfo();
-  if (!info) return false;
+  if (!info) {
+    const payload = authoredCopyPayload();
+    if (!payload) return false;
+    clipboardModel = payload;
+    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(JSON.stringify(payload)).catch(() => {}); } catch (_) {}
+    return true;
+  }
   clipboardModel = JSON.parse(JSON.stringify(info.model));
   delete clipboardModel.id;            // paste always mints a fresh id
   delete clipboardModel.promoted;      // a pasted copy is a plain block (no origin binding)
@@ -3224,6 +4302,7 @@ function copySelected() {
   return true;
 }
 function deleteSelected() {
+  if (selectedAuthoredEl || allSelectedAuthored().length > 0) return deleteAnySelected();
   const info = selectedInfo();
   if (!info) return false;
   const s = slideStoreBySid(info.sid);
@@ -3245,6 +4324,22 @@ function cutSelected() {
 }
 function pasteClipboard() {
   if (!clipboardModel) return false;
+  if (clipboardModel.__lcAuthoredFree) {
+    const slide = liveSlides()[editIdx]; if (!slide) return false;
+    const sid = sidOf(slide), st = slideStoreBySid(sid), made = [];
+    clipboardModel.items.forEach((it) => {
+      const model = it.isImg
+        ? { id: nextId(), type: 'image', src: it.src, x: it.x + 24, y: it.y + 24, w: it.w || 320 }
+        : { id: nextId(), type: 'html', content: it.html, x: it.x + 24, y: it.y + 24, w: it.w || 360 };
+      st.blocks.push(model);
+      made.push(renderBlock(slide, sid, model));
+    });
+    clearExtraSel(); clearAuthoredSelection(true);
+    if (made.length) { selectedBlockEl = made[0]; made[0].classList.add('eb-selected'); made.slice(1).forEach((el) => { extraSel.push(el); el.classList.add('eb-selected'); }); }
+    saveNow(); updateStage(); paintSelLayer();
+    if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
+    return made.length > 0;
+  }
   const slide = liveSlides()[editIdx];  // paste onto whichever slide is active (cross-slide OK)
   if (!slide) return false;
   const sid = sidOf(slide);
@@ -3279,17 +4374,18 @@ function duplicateSelected() {
     return { src: el, model: copy };
   }).filter(Boolean);
   if (!clones.length) return false;
-  clearExtraSel();
-  let first = null;
+  const dupEls = [];
   clones.forEach(({ model }) => {
     model.id = nextId();
     s.blocks.push(model);
     const el = renderBlock(slide, sid, model);
-    if (!first) first = el; else toggleExtraSel(el);
+    if (el) dupEls.push(el);
   });
-  if (first) selectBlock(first);
+  if (!dupEls.length) return false;
+  applySelectionSets(dupEls, []);
   saveNow();
-  updateStage();
+  paintSelLayer(); updateStageHint();
+  if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
   return true;
 }
 // Every free block on the active slide (DOM order).
@@ -3472,15 +4568,24 @@ function restoreSnapshot(snapJSON) {
   updateStage();
   if (typeof window.__lcDeckStudio?.sync === 'function') window.__lcDeckStudio.sync();
 }
+function flushPendingHistorySave() {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer); saveTimer = null;
+  if (normSnap(JSON.stringify(store)) !== normSnap(history[histIdx] || '')) saveNow();
+}
 function undo() {
-  if (!editing || histIdx <= 0) return;
+  if (!editing) return;
+  flushPendingHistorySave();
+  if (histIdx <= 0) return;
   histIdx--;
   restoreSnapshot(history[histIdx]);
   persistHistory();
   if (typeof window.__lcDeckStudio?.historyChanged === 'function') window.__lcDeckStudio.historyChanged();
 }
 function redo() {
-  if (!editing || histIdx >= history.length - 1) return;
+  if (!editing) return;
+  flushPendingHistorySave();
+  if (histIdx >= history.length - 1) return;
   histIdx++;
   restoreSnapshot(history[histIdx]);
   persistHistory();
@@ -3508,36 +4613,33 @@ document.addEventListener('keydown', (e) => {
     const k = (e.key || '').toLowerCase();
     if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); undo(); return; }
     if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); redo(); return; }
-    if (k === 'd') { e.preventDefault(); e.stopImmediatePropagation(); if (selectedBlockEl) { duplicateSelected(); } else { duplicateSlide(editIdx); if (window.__lcDeckStudio) window.__lcDeckStudio.sync(); } return; }
-    if (k === 'c' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
+    if (k === 'd') { e.preventDefault(); e.stopImmediatePropagation(); if (selectedBlockEl || allSelectedAuthored().length) duplicateAnySelected(); else { duplicateSlide(editIdx); if (window.__lcDeckStudio) window.__lcDeckStudio.sync(); } return; }
+    if (k === 'c' && (selectedBlockEl || allSelectedAuthored().length)) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
     if (k === 'x' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); cutSelected(); return; }
     if (k === 'v' && clipboardModel) { e.preventDefault(); e.stopPropagation(); pasteClipboard(); return; }
-    if (k === 'd' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); duplicateSelected(); return; }
-    if (k === 'a') { e.preventDefault(); e.stopPropagation(); selectAllBlocks(); return; }
+    if (k === 'a') { e.preventDefault(); e.stopPropagation(); selectAllObjects(); return; }
   }
-  // Tab / Shift+Tab cycles the primary selection between blocks on this slide.
-  if (editing && !typing && !meta && e.key === 'Tab' && selectionEls().length) {
+  // Tab / Shift+Tab cycles all selectable objects on the slide (native + free blocks),
+  // keeping focus on canvas objects instead of letting the browser tab into UI chrome.
+  if (editing && !typing && !meta && e.key === 'Tab') {
     e.preventDefault(); e.stopPropagation();
-    cycleBlockSelection(e.shiftKey ? -1 : 1);
+    cycleAnySelection(e.shiftKey ? -1 : 1);
     return;
   }
-  if (editing && !typing && !meta && (e.key === 'Delete' || e.key === 'Backspace') && selectedBlockEl) {
-    e.preventDefault(); e.stopPropagation(); deleteSelected(); return;
+  if (editing && !typing && !meta && (e.key === 'Delete' || e.key === 'Backspace') && (selectedBlockEl || allSelectedAuthored().length)) {
+    e.preventDefault(); e.stopPropagation(); deleteAnySelected(); return;
   }
-  if (editing && !typing && !meta && selectedAuthoredEl && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
-    if (nudgeAuthored(e.key, e.shiftKey ? 10 : 1)) { e.preventDefault(); e.stopPropagation(); return; }
-  }
-  // Arrow-key nudge of the SELECTED block(s): 1px, Shift = 10px. Must come before
-  // the slide-navigation arrows below, otherwise ←/→ would flip the page instead.
-  if (editing && !typing && !meta && selectionEls().length &&
-      /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
+  // Arrow-key nudge of ALL selected objects (native + free blocks): 1px, Shift = 10px.
+  // Never flips slides while at least one movable object is selected.
+  if (editing && !typing && !meta && /^Arrow(Left|Right|Up|Down)$/.test(e.key)) {
     const step = e.shiftKey ? 10 : 1;
     const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
     const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
-    if (nudgeSelection(dx, dy)) { e.preventDefault(); e.stopPropagation(); return; }
+    if (nudgeAnySelection(dx, dy)) { e.preventDefault(); e.stopPropagation(); return; }
   }
   if (e.key === 'Escape' && editing) {
     e.preventDefault(); e.stopImmediatePropagation();
+    if (formatBrush) { deactivateFormatBrush(); updateStageHint(); if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('已退出格式刷'); return; }
     if (pickMode) { setPickMode(pickMode); return; }
     if (textEditEl) { endTextEdit(true); return; }
     if (blockEditPanel && blockEditPanel.style.display !== 'none') { blockEditPanel.style.display = 'none'; return; }
@@ -3593,13 +4695,17 @@ window.__lcDeckEditor = {
   copySelected, cutSelected, pasteClipboard, duplicateSelected, deleteSelected,
   bumpLayer, toggleLock, alignSelection, distributeSelection, equalSize,
   selectAllBlocks, cycleBlockSelection, setBlockGeom,
+  allSelectedEls, allSelectedAuthored, alignAnySelection, distributeAnySelection, equalSizeAny,
+  selectAllObjects, cycleAnySelection, deleteAnySelected, duplicateAnySelected,
+  toggleFormatBrush, resetSelectedAuthoredAll, toggleHiddenAuthoredSelected, localBoxOf, overlayScale,
+  selectAuthored, selectBlock, paintSelLayer,
   canUndo, canRedo, canPaste, undo, redo, addBlock,
   showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
   refreshNoteChips,
   get store() { return store; }, get editIdx() { return editIdx; },
 };
 
-if (sessionStorage.getItem(RESUME_KEY) === '1') {  // resume edit mode after import reload
+if (sessionStorage.getItem(RESUME_KEY) === '1' || new URLSearchParams(location.search).has('edit')) {  // resume or ?edit=1 deep link
   sessionStorage.removeItem(RESUME_KEY);
   // deck.js boots after us and sets .active from the hash; enter edit on next tick.
   setTimeout(enterEdit, 0);
@@ -3637,13 +4743,18 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
     t('snap pulls a near-flush edge into line', snap.dx === -3, `dx=${snap.dx}`);
     t('snap emits a guide for the matched axis', snap.guides.some((g) => g.axis === 'v'),
       JSON.stringify(snap.guides));
-    // 717/717+200 lines up with nothing on the x axis (the y axis is left out of
-    // the claim on purpose: whether 613 happens to sit near a horizontal target
-    // depends on the deck's viewport height, which a unit claim must not assume).
-    const far = computeSnap(slide, sid, { x: 717, y: 613, w: 200, h: 100 }, b.m.id);
+    // Pick a box position provably clear of every vertical target on this viewport
+    // (hardcoded 717 accidentally sits 3px from slide centre when viewport width is 1440).
+    const ovw = overlayBox(slide).w || 1280;
+    const vCheck = [0, ovw / 2, ovw, a.m.x, a.m.x + 100, a.m.x + 200];
+    let farX = null;
+    for (let c = 30; c <= ovw - 230; c += 3) {
+      if ([c, c + 100, c + 200].every((p) => vCheck.every((tv) => Math.abs(tv - p) > SNAP_TOL + 1))) { farX = c; break; }
+    }
+    const far = computeSnap(slide, sid, { x: farX == null ? 40 : farX, y: 613, w: 200, h: 100 }, b.m.id);
     t('snap stays off beyond the tolerance on the unmatched axis',
-      far.dx === 0 && !far.guides.some((g) => g.axis === 'v'),
-      `dx=${far.dx} guides=${JSON.stringify(far.guides)}`);
+      farX != null && far.dx === 0 && !far.guides.some((g) => g.axis === 'v'),
+      `farX=${farX} dx=${far.dx} guides=${JSON.stringify(far.guides)}`);
 
     selectBlock(a.el); toggleExtraSel(b.el);
     t('shift-click builds a multi-selection', selectionEls().length === 2,
@@ -3702,6 +4813,21 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
       t('note card starts collapsed', !note.classList.contains('notes-open'));
       if (chip) { chip.click(); t('chip click opens the card', note.classList.contains('notes-open')); chip.click(); t('second chip click collapses it', !note.classList.contains('notes-open')); }
     } else t('note chip (no note aside in this deck)', true, 'skipped');
+
+    // --- round-3 unified selection / snap / geo invariants ---
+    const snapT = { W: 1280, H: 720, vT: [0, 640, 1280], hT: [0, 360, 720] };
+    const snapNear = computeAuthoredSnap(snapT, { x: 637, y: 100, w: 100, h: 50 });
+    t('authored snap aligns right edge to slide centre within tolerance', snapNear.dx === 3, `dx=${snapNear.dx}`);
+    const outerD = document.createElement('div'), innerD = document.createElement('div');
+    outerD.appendChild(innerD);
+    const topOnly = topLevelItems([outerD, innerD], true);
+    t('multi-move ignores nested child already moved by parent', topOnly.length === 1 && topOnly[0] === outerD, String(topOnly.length));
+    clearExtraSel(); clearAuthoredSelection(true);
+    selectAllObjects();
+    t('selectAllObjects selects objects across selection model', allSelectedEls().length > 0, String(allSelectedEls().length));
+    const tabOk = cycleAnySelection(1);
+    t('Tab cycles across all object types', tabOk && allSelectedEls().length === 1, String(allSelectedEls().length));
+    clearSelection(true); clearAuthoredSelection(true); updateStageHint(); if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
 
     t('history can undo after a mutation', canUndo(), `histIdx=${histIdx}`);
     const beforeUndo = histIdx;
