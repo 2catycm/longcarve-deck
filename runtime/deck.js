@@ -2333,6 +2333,7 @@ function togglePresenter(force) {
 // editor.js calls __lcDeckExitPresenter() before entering edit mode so the
 // editor never inherits the console's scaled stage.
 window.__lcDeckExitPresenter = () => togglePresenter(false);
+window.__lcDeckTogglePresenter = togglePresenter;
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && presenterOpen && document.body.dataset.edit !== '1') {
     e.preventDefault(); e.stopPropagation(); togglePresenter(false);
