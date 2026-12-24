@@ -1,0 +1,219 @@
+/* ============================================================
+   清华 · 顶边白底（THU-PPT-Theme v3 replica）— 16:9 固定舞台主题
+   A pixel-faithful HTML replica of atomiechen/THU-PPT-Theme
+   「顶边白底 16:9」: 紫色页眉带 + 白底正文 + 紫色底栏 + 右上校徽。
+   Toggle: document.documentElement.dataset.theme = 'thu-ppt'
+   All rules scoped under [data-theme="thu-ppt"].
+
+   Unlike the flowing themes, this one is authored on a fixed 1280×720
+   coordinate system: each slide is a `.stage-frame[data-stage-w=1280]` +
+   `.stage-canvas` (runtime/x-stage.css), scaled to fit by deck.js §17.
+   The deck's own slide furniture (页眉带 / 校徽 / 出处 / 页码) is part of
+   the 1280×720 artwork, so the runtime progress bar and help pill are
+   hidden here — the page number lives in the slide itself.
+   ============================================================ */
+
+/* ---------- palette ---------- */
+:root[data-theme="thu-ppt"] {
+  --bg:        #ffffff;
+  --bg-2:      #ffffff;
+  --bg-3:      #f4eef6;
+  --ink:       #302838;
+  --ink-dim:   #595565;
+  --ink-faint: #81788a;
+  --line:      #dfd8e2;
+  --accent:    #660874;
+  --accent-2:  #116b68;
+  --accent-3:  #116b68;
+  --danger:    #b3261e;
+  --ink-strong: #302838;
+  --chrome-scrim: rgba(255,255,255,.86);
+  --font-body: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+               "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  --font-sans: var(--font-body);
+  --font-serif: var(--font-body);
+  --thu-purple: #660874;
+  --thu-teal:   #116b68;
+  --thu-ink:    #302838;
+  --thu-body:   #44374a;
+  --thu-muted:  #595565;
+  --thu-rule:   #dfd8e2;
+}
+
+/* ---------- page + slide shell ---------- */
+html[data-theme="thu-ppt"],
+html[data-theme="thu-ppt"] body { background: #fff; color: var(--thu-ink); }
+
+html[data-theme="thu-ppt"] .slide {
+  padding: 0;
+  background: #ffffff;
+  color: var(--thu-ink);
+  font-family: var(--font-body);
+  font-size: 24px;
+  line-height: 1.2;
+  letter-spacing: 0;
+  justify-content: flex-start;
+  text-align: left;
+}
+html[data-theme="thu-ppt"] .slide.thu-slide { overflow: hidden; }
+
+/* ---------- the 1280×720 stage ---------- */
+html[data-theme="thu-ppt"] .thu-stage {
+  background: #ffffff;
+  color: var(--thu-ink);
+  font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+               "Noto Sans SC", "Source Han Sans SC", sans-serif;
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: 0;
+  text-align: left;
+  -webkit-font-smoothing: antialiased;
+}
+html[data-theme="thu-ppt"] .thu-stage * { box-sizing: border-box; }
+
+/* ---------- positioned primitives (coords/font-size come inline from the pptx) ---------- */
+html[data-theme="thu-ppt"] .thu-fill { position: absolute; display: block; }
+html[data-theme="thu-ppt"] .thu-pic {
+  position: absolute;
+  display: block;
+  margin: 0;
+  padding: 0;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* a text box: absolutely placed, vertically centred block of nowrap lines */
+html[data-theme="thu-ppt"] .thu-t {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  white-space: nowrap;
+  color: inherit;
+  font-weight: 400;
+  line-height: 1.2;
+}
+html[data-theme="thu-ppt"] .thu-t > p {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  white-space: inherit;
+  text-align: inherit;
+}
+/* slide titles are h2 semantically; neutralise the base theme's heading chrome */
+html[data-theme="thu-ppt"] .slide h2.thu-t {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  letter-spacing: 0;
+  position: absolute;
+}
+html[data-theme="thu-ppt"] .slide h2.thu-t::after { content: none; display: none; }
+
+/* source line behaves like a long-form citation: no mono / .62em shrink */
+html[data-theme="thu-ppt"] .thu-cite,
+html[data-theme="thu-ppt"] .cite {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  opacity: 1;
+  white-space: inherit;
+  vertical-align: baseline;
+}
+
+/* ---------- tables (pptx a:tbl replica) ---------- */
+html[data-theme="thu-ppt"] .thu-table {
+  position: absolute;
+  table-layout: fixed;
+  border-collapse: collapse;
+  border-spacing: 0;
+  margin: 0;
+  width: auto;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.2;
+}
+html[data-theme="thu-ppt"] .thu-table tr { background: transparent; }
+html[data-theme="thu-ppt"] .thu-table td,
+html[data-theme="thu-ppt"] .thu-table th {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+  text-align: left;
+  vertical-align: middle;
+  line-height: 1.2;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+html[data-theme="thu-ppt"] .thu-table tbody tr:nth-child(even),
+html[data-theme="thu-ppt"] .thu-table tbody tr:hover { background: transparent; }
+html[data-theme="thu-ppt"] .thu-table td p { margin: 0; padding: 0; font: inherit; color: inherit; line-height: inherit; }
+html[data-theme="thu-ppt"] .thu-table td strong { color: inherit; }
+
+/* ---------- native charts rendered as inline SVG ---------- */
+html[data-theme="thu-ppt"] .thu-chartbox { position: absolute; display: block; }
+html[data-theme="thu-ppt"] .thu-chartbox > svg { display: block; width: 100%; height: 100%; overflow: visible; }
+html[data-theme="thu-ppt"] .thu-chartbox text {
+  font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+               "Noto Sans SC", "Source Han Sans SC", sans-serif;
+}
+
+/* ---------- chrome: this theme's page furniture is drawn on the slide ---------- */
+html[data-theme="thu-ppt"] #deck-progress,
+html[data-theme="thu-ppt"] #deck-counter,
+html[data-theme="thu-ppt"] #deck-help-hint { display: none; }
+
+/* ---------- fallback cover (only used if a deck has no custom title section) ---------- */
+html[data-theme="thu-ppt"] .slide.title { align-items: stretch; text-align: center; }
+html[data-theme="thu-ppt"] .slide.title::before {
+  content: "";
+  position: absolute; left: 0; top: 22.06%; width: 100%; height: 37.35%;
+  background: var(--thu-purple);
+}
+html[data-theme="thu-ppt"] .slide.title h1 {
+  position: relative;
+  font-family: var(--font-body);
+  font-size: clamp(26px, 3.33vw, 64px);
+  font-weight: 700;
+  letter-spacing: 0;
+  color: #fff;
+  max-width: none;
+  padding: 0 3.75vw;
+}
+html[data-theme="thu-ppt"] .slide.title h1::after { content: none; display: none; }
+html[data-theme="thu-ppt"] .slide.title .subtitle {
+  position: relative;
+  margin-top: 1.2em;
+  font-size: clamp(16px, 2.19vw, 42px);
+  color: #fff;
+  opacity: 1;
+  max-width: none;
+}
+html[data-theme="thu-ppt"] .slide.title .author {
+  position: relative;
+  margin-top: 2.6em;
+  font-family: var(--font-body);
+  font-size: clamp(14px, 1.98vw, 38px);
+  letter-spacing: 0;
+  color: var(--thu-purple);
+}
+html[data-theme="thu-ppt"] .slide.title .kicker { display: none; }

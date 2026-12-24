@@ -85,8 +85,10 @@ kicker = ""               # small line above the title
 subtitle = ""             # line under the title
 author = ""               # optional smaller line under subtitle (speaker · affiliation · email)
 notes = ""                # opening speaker notes (audience never sees these)
-theme = "atlas"           # 新讲稿默认 Atlas 纸本; 其他: longcarve | longcarve2 | thu | thu-dark | minimal
+theme = "atlas"           # 新讲稿默认 Atlas 纸本; 其他: longcarve | longcarve2 | thu | thu-dark | minimal | thu-ppt
                           # 整行删掉 = 雕龍 longcarve（兼容旧稿）; 写 "" = Dark-Tech 基础主题
+title_section = ""        # optional path (relative to deck dir) to a hand-authored cover
+                          # section that replaces the generated title slide
 doc_title = ""            # browser tab title; defaults to a tag-stripped `title`
 """
 
@@ -105,7 +107,7 @@ def load_config(deck_dir: Path) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", cfg["id"]):
         print(f"ERROR: deck.id must match [A-Za-z0-9._-]+ (got {cfg['id']!r})")
         raise SystemExit(2)
-    themes = ("atlas", "thu", "thu-dark", "minimal", "longcarve", "longcarve2")
+    themes = ("atlas", "thu", "thu-dark", "minimal", "thu-ppt", "longcarve", "longcarve2")
     if cfg.get("theme") and cfg["theme"] not in themes:
         print(f"WARNING: unknown deck.theme {cfg['theme']!r}; expect one of " + "/".join(themes))
     # House default: 雕龍 longcarve (best-practices/README.md §0). A deck that never
@@ -201,7 +203,7 @@ def inline_hljs_css() -> str:
     out = ["/* ---- highlight.js: github-dark (default) ---- */", dark]
     if light:
         out.append("/* ---- highlight.js: github (light themes override) ---- */")
-        out.append('html[data-theme="thu"], html[data-theme="minimal"] {\n' + light + "\n}")
+        out.append('html[data-theme="thu"], html[data-theme="thu-ppt"], html[data-theme="minimal"] {\n' + light + "\n}")
     return "\n".join(out)
 
 
@@ -571,8 +573,26 @@ def build(deck_dir: Path) -> int:
     if not print_css:
         print("WARNING: runtime/print.css missing — File→Print will not paginate cleanly")
 
-    body = [title_slide(cfg)]
+    # deck.title_section = "cover.html" — optional hand-authored title slide
+    # (used by fixed-stage replica themes: the auto-generated title slide has a
+    # fixed shape, while a stage cover needs the same .stage-frame wrapper as
+    # every other slide). The named file replaces the generated title slide and
+    # is skipped by the sections/*.html glob if it happens to live there.
+    title_file = None
+    if cfg.get("title_section"):
+        cand = (deck_dir / cfg["title_section"]).resolve()
+        if cand.is_file() and deck_dir in cand.parents:
+            title_file = cand
+        else:
+            print(f"WARNING: deck.title_section {cfg['title_section']!r} not found — using generated title slide")
+    if title_file:
+        body = [f"<!-- {title_file.name} (title section) -->\n" + read(title_file)]
+        print(f"inlined title section: {title_file.relative_to(deck_dir)}")
+    else:
+        body = [title_slide(cfg)]
     fragments = sorted((deck_dir / "sections").glob("*.html"))
+    if title_file:
+        fragments = [f for f in fragments if f.resolve() != title_file]
     for f in fragments:
         body.append(f"<!-- {f.name} -->\n" + read(f))
         print(f"inlined section: sections/{f.name}")

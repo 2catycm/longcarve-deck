@@ -341,7 +341,7 @@ window.__deckEnhance = enhance;
 let mermaidReady = false, mermaidSeq = 0;
 function mermaidTheme() {
   const t = document.documentElement.dataset.theme || '';
-  return (t === 'thu' || t === 'minimal') ? 'default' : 'dark';
+  return (t === 'thu' || t === 'thu-ppt' || t === 'minimal') ? 'default' : 'dark';
 }
 function initMermaid() {
   if (mermaidReady || !window.mermaid) return;
@@ -2933,25 +2933,40 @@ if (new URLSearchParams(location.search).has('audit')) auditWhenSettled(() => {
 });
 
 // ===========================================================================
-// 17. dashi 版式舞台的等比缩放
+// 17. 固定尺寸舞台（.stage-frame）与 dashi 版式舞台的等比缩放
 //
 // 吸收进来的 dashi 版式（tools/dashi-absorb.mjs 构建期渲染，见 x-dashi.css）是
-// 一块固定 1920x1080 的绝对定位舞台，必须缩进 .dashi-frame 里。这一步只能由 JS
-// 做，理由有两层：
-//   (a) scale() 需要无单位数，而 CSS 里 calc(100cqw / 1920) 得到的仍是长度，
+// 一块固定 1920x1080 的绝对定位舞台，必须缩进 .dashi-frame 里。通用容器
+// .stage-frame（见 x-stage.css）沿用同一思路：舞台尺寸写在 data-stage-w /
+// data-stage-h 上（默认 1280x720），子元素用固定像素坐标排好，由这里整体缩放
+// 并居中。这一步只能由 JS 做，理由有两层：
+//   (a) scale() 需要无单位数，而 CSS 里 calc(100cqw / 1280) 得到的仍是长度，
 //       不是比例 —— 那样写是无效值，缩放完全不生效，舞台会把页面撑爆。
-//   (b) 比例要取 min(w/1920, h/1080)：frame 的宽由页面给定、高是标题之后的剩余
+//   (b) 比例要取 min(w/W, h/H)：frame 的宽由页面给定、高是标题之后的剩余
 //       空间，只按宽算会在竖直方向溢出（?audit=1 会以 escapes the stage 报出来）。
 //       CSS 没有 min() 跨两个「实测尺寸」的写法。
 //
 // 用 ResizeObserver 而不是 resize 事件：投影切分辨率、进出编辑模式、以及
 // ?export=1 改窗口大小都会改变 frame 尺寸，但不一定伴随 window resize。
 if (typeof ResizeObserver === 'function') {
-  const frames = document.querySelectorAll('.dashi-frame');
+  const frames = document.querySelectorAll('.dashi-frame, .stage-frame');
   if (frames.length) {
     const fit = (frame) => {
       const w = frame.clientWidth, h = frame.clientHeight;
-      if (w && h) frame.style.setProperty('--dashi-scale', String(Math.min(w / 1920, h / 1080)));
+      if (!w || !h) return;
+      const isDashi = frame.classList.contains('dashi-frame');
+      const W = parseFloat(frame.dataset.stageW) || (isDashi ? 1920 : 1280);
+      const H = parseFloat(frame.dataset.stageH) || (isDashi ? 1080 : 720);
+      const s = Math.min(w / W, h / H);
+      frame.style.setProperty('--stage-scale', String(s));
+      frame.style.setProperty('--stage-w', `${W}px`);
+      frame.style.setProperty('--stage-h', `${H}px`);
+      if (isDashi) frame.style.setProperty('--dashi-scale', String(s));
+      // 通用舞台在 frame 里居中（非 16:9 窗口两侧/上下留白），dashi 保持左上对齐
+      if (!isDashi) {
+        frame.style.setProperty('--stage-x', `${(w - s * W) / 2}px`);
+        frame.style.setProperty('--stage-y', `${(h - s * H) / 2}px`);
+      }
     };
     const ro = new ResizeObserver((entries) => entries.forEach((e) => fit(e.target)));
     frames.forEach((f) => { fit(f); ro.observe(f); });

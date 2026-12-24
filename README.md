@@ -94,7 +94,7 @@ python3 serve.py example --host 127.0.0.1     # 只想本机可见时显式收�
 `?selftest=1` 会改动 store 并在结束时清掉本 deck 的 localStorage，**不要对着有价值的
 编辑跑它**。
 
-`deck.toml` 必填 `deck.id` 与 `deck.title`，其余（`kicker` / `subtitle` / `notes` / `deco` / `theme`）可选：
+`deck.toml` 必填 `deck.id` 与 `deck.title`，其余（`kicker` / `subtitle` / `notes` / `deco` / `theme` / `title_section`）可选：
 
 ```toml
 [deck]
@@ -106,7 +106,8 @@ notes = "标题页的讲者备注"
 deco = """
 $ make pdfs
   0 warnings"""              # 标题页左下的等宽装饰块；不写就不画
-theme = ""                    # "" | atlas | longcarve | longcarve2 | thu | thu-dark | minimal
+theme = ""                    # "" | atlas | longcarve | longcarve2 | thu | thu-dark | thu-ppt | minimal
+title_section = ""            # 可选：相对 deck 目录的封面片段，替换自动生成的标题页（复刻型主题用）
 ```
 
 > **`deco` 缺省是空的，这是故意的。** 它曾经在 `build.py` 里写死成一段
@@ -282,7 +283,7 @@ theme = ""                    # "" | atlas | longcarve | longcarve2 | thu | thu-
 | `◀` / `▶` | 上一页 / 下一页（编辑内导航） |
 | `▤` | 显示 / 隐藏左侧缩略图栏 |
 | 布局下拉 | 设置**当前页**的命名语义布局（见 §5.7） |
-| 主题下拉 | 切换主题（Dark-Tech / 雕龍 LongCarve / 清华紫 THU / 清华紫·夜 / Minimal，与 `T` 同步） |
+| 主题下拉 | 切换主题（Dark-Tech / 雕龍 LongCarve / 清华紫 THU / 清华紫·夜 / 清华·顶边白底 / Minimal，与 `T` 同步） |
 | `导出 HTML` | 导出独立的**仅演示** `.html`（烘焙编辑、剥离编辑 chrome，见 §7） |
 | `导出 JSON` | 导出编辑补丁 JSON（`store`，见 §8） |
 | `导入 JSON` | 导入补丁 JSON（覆盖 `store` 后重载并回到编辑模式） |
@@ -527,24 +528,34 @@ flowchart LR
 
 ## 5. 主题
 
-内置 5 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
+内置 7 套，`T` 循环、编辑器主题下拉、观众窗口跟随同步。`data-theme` 值与顺序：
 
 | `data-theme` | 名称 | 文件 |
 |--------------|------|------|
 | `""`（空） | Dark-Tech（默认） | `runtime/theme.css`（基础主题，始终存在） |
-| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色）**← 家族默认** | `runtime/theme-longcarve.css` |
+| `atlas` | Atlas 纸本（浅色）**← 新讲稿默认** | `runtime/theme-atlas.css` |
+| `longcarve` | 雕龍 LongCarve（墨石朱丹，深色） | `runtime/theme-longcarve.css` |
 | `longcarve2` | 雕龍 2.0 金石留白（宣纸亮底，日间版） | `runtime/theme-longcarve2.css` |
 | `thu` | 清华紫 THU（浅色） | `runtime/theme-thu.css` |
 | `thu-dark` | 清华紫·夜 | `runtime/theme-thu-dark.css` |
+| `thu-ppt` | 清华·顶边白底（固定舞台复刻，浅色） | `runtime/theme-thu-ppt.css` |
 | `minimal` | Minimal（浅色） | `runtime/theme-minimal.css` |
 
-循环顺序：`'' → longcarve → longcarve2 → thu → thu-dark → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
+循环顺序：`'' → atlas → longcarve → longcarve2 → thu → thu-dark → thu-ppt → minimal`（`editor.js` 里的 `THEMES`）。主题选择持久化在 `store.theme`。
 
-**默认值语义**（`build.py: load_config`）：`deck.toml` 里**没有** `theme` 这一行 → 用家族默认 `longcarve`；写成 `theme = ""` → 明确选择 Dark-Tech 基础主题。两者不等价：老讲稿写的是显式 `""`，不会被默认值悄悄改掉长相。
+**默认值语义**（`build.py: load_config`）：`deck.toml` 里**没有** `theme` 这一行 → 用作者默认 `atlas`；要旧家族气质写 `theme = "longcarve"`，写成 `theme = ""` → 明确选择 Dark-Tech 基础主题。两者不等价：老讲稿写的是显式 `""`，不会被默认值悄悄改掉长相。
 
 `longcarve2`（雕龍 2.0 · 金石留白）是同一气质的**日间版**：宣纸米白底 + 墨黑正文，朱砂（`#b8321f`）只落在印章、界线与收口，石青（`#2f5f6e`）作次色；阴影一律 inset（字压进纸里而不是浮在上面），标题左侧悬挂朱砂印方块、下方界线故意向左越出版心，封面右下一枚旋转 3.5° 的空心大印。适用场合是**亮房间的大教室、偏亮的投影仪、以及打印讲义**——深色底在这些场景会糊成一片。字体只用系统必然有的思源宋 / 宋体族，单文件离线是硬约束，不允许任何 webfont 外链。
 
 `longcarve` 是本引擎的自家主题：碑石墨底 + 朱红（`#c8482f`）主色 + 鎏金（`#d9a441`）副色，界格纹理、阴刻（inset）面板、印章式 `.badge`、裱框式配图。编辑界面工具栏最左侧的**雕龍印章 logo**（inline SVG，见 §3.1）与它同源。
+
+`thu-ppt`（清华·顶边白底）是**固定舞台复刻型主题**，用来原样复刻 THU-PPT-Theme v3「顶边白底 16:9」的 pptx（紫页眉带 + 右上校徽 + 紫色底栏 + 出处与页码）。它与其它主题的写法不同：
+
+- 每页是一个固定 1280×720 的绝对定位舞台：`<div class="stage-frame" data-stage-w="1280" data-stage-h="720"><div class="stage-canvas thu-stage">…</div></div>`；`runtime/x-stage.css` 给容器，`deck.js §17` 用 ResizeObserver 量出可用区域并写 `--stage-scale / --stage-x / --stage-y`（等比缩放 + 居中）。
+- 元素 class 只有几个：`.thu-fill`（纯色块）、`.thu-pic`（图片）、`.thu-t`（文本框，`<h2 class="thu-t thu-title">` 可作页标题）、`.thu-table`（pptx 表格）、`.thu-chartbox`（内联 SVG 图表）。坐标 / 字号 / 颜色全写在内联 style 上，主题只负责归零基础主题的干扰样式。
+- 该主题隐藏 runtime 自带的进度条 / 页码，页码是幻灯片自己的 `.thu-pagenum`。
+- 通常配 `deck.title_section = "cover.html"`：自动标题页的形状和舞台封面不同，用一段手写封面替换它（`build.py` 的 `title_section`，若该文件放在 `sections/` 里也会被排除出 glob）。
+- **从 pptx 生成**：`python3 tools/pptx_to_thu_ppt.py 答辩.pptx --out <deck-dir> [--id ID] [--title T]`。读版式里的静态装饰与占位符定义、幻灯片的占位符 / 文本框 / 表格 / 图表（柱状、折线）与 notesSlide，逐页写成上述结构；重建时清空 `sections/*.html` 与旧 `assets/`。
 
 **加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项；深浅色还要在 `build.py` 的 hljs 亮色 scope 与 `deck.js` 的 mermaid 明暗映射里登记（浅色主题才需要）。
 
@@ -557,11 +568,11 @@ flowchart LR
 `python3 build.py --deck <dir>` 生成 `<dir>/index.html`：
 
 1. 读 `<dir>/deck.toml`（缺失或缺 `id`/`title` 直接报错退出 2，并打印最小模板）。
-2. 读 `runtime/theme.css`（基础）+ 所有 `runtime/theme-*.css`（备用主题）+ 所有 `runtime/x-*.css`（drawing / layouts / codestep 等特性）。
+2. 读 `runtime/theme.css`（基础）+ 所有 `runtime/theme-*.css`（备用主题）+ 所有 `runtime/x-*.css`（drawing / layouts / codestep / stage 等特性）。
 3. 内联 KaTeX CSS（把 `fonts/*.woff2` 全部 base64 成 data-URL，删掉 woff/ttf 回退，保证离线）+ KaTeX JS。
 4. 内联 highlight.js（github-dark 为全局默认，github 亮色 scope 到 `thu`/`minimal`）+ JS，以及 mermaid JS。
 5. 内联 `print.css`（`@media print` 一页一张）。
-6. 由 `deck.toml` 生成标题页，按文件名顺序拼入 `<dir>/sections/*.html`。
+6. 由 `deck.toml` 生成标题页（若配了 `deck.title_section` 且文件存在，则改用该片段作为第 1 页），按文件名顺序拼入 `<dir>/sections/*.html`。
 7. `<dir>/edits.json` 若存在且是合法 JSON，烘焙成 `<script type="application/json" id="deck-baked-edits">`（非法 JSON 只告警、不阻断）。
 8. 组装：`<html lang="zh" data-deck-id="<deck.id>">`、`<head>` 里各 `<style>`，`<body>` 里全部 slide + 脚本——**先 KaTeX/hljs/mermaid（classic script 定义全局），再 `editor.js`，最后 `deck.js`**（编辑器先重建结构，deck.js 再捕获最终 slide 集）。
 
@@ -590,6 +601,7 @@ deck/                         # ← 引擎（本仓）
 │                             #   /api/deck/storage + /api/deck/assets/* → 文件/Board 数据面/索引卡
 ├── deck_store.py             # 三种存储后端：file（默认）/ plugin-data / board-card
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
+├── tools/pptx_to_thu_ppt.py  # pptx → thu-ppt 固定舞台 deck 的逐页复刻转换器（标准库）
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
 ├── best-practices/           # ← 制作风格总纲（做新讲稿前先读这里）
@@ -604,6 +616,8 @@ deck/                         # ← 引擎（本仓）
 │   ├── theme-longcarve.css   # 家族默认（雕龍 · 墨石朱丹，深色）
 │   ├── theme-longcarve2.css  # 雕龍 2.0 · 金石留白（宣纸亮底，日间版）
 │   ├── theme-thu.css / theme-thu-dark.css / theme-minimal.css  # 其余备用主题
+│   ├── theme-thu-ppt.css     # 清华·顶边白底：固定 1280×720 舞台复刻主题
+│   ├── x-stage.css           # 固定舞台容器 .stage-frame / .stage-canvas（配合 deck.js §17）
 │   ├── x-layouts.css / x-codestep.css / x-draw.css             # 特性样式（自动内联）
 │   ├── x-feel.css        # 翻页快进 + 激光笔滑行的手感层（见 §2.1 与 best-practices/NAVIGATION.md）
 │   ├── x-knobs.css       # 每页控制台的版式钩子（必须内联，见 §3.8）
@@ -637,7 +651,7 @@ deck/                         # ← 引擎（本仓）
   "version": 2,
   "deckId": "<deck.toml 的 deck.id —— 稳定命名空间>",
   "deckTitle": "<标题页 h1 文本，仅供显示/老版本兼容>",
-  "theme": "" | "longcarve" | "thu" | "thu-dark" | "minimal",
+  "theme": "" | "longcarve" | "longcarve2" | "thu" | "thu-dark" | "thu-ppt" | "minimal",
   "order": ["<sid>", …] | undefined,        // 完整页序；undefined = 自然顺序
   "created": { "<sid>": "<outerHTML>" },     // 仅新建/复制的页保存 HTML
   "slides": {

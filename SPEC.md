@@ -8,7 +8,7 @@
 
 ```
 talks/<date>-<topic>/
-├── deck.toml        # 唯一的自我命名处：deck.id / title / kicker / subtitle / notes / deco / theme
+├── deck.toml        # 唯一的自我命名处：deck.id / title / kicker / subtitle / notes / deco / theme / title_section
 ├── BRIEF.md         # 本场目标、受众、时长、什么算讲成功
 ├── OUTLINE.md       # 问题驱动的大纲（先列研究问题，再填论据）
 ├── SOURCES.md       # 一手论文（citekey）、图表 ↔ 文件名映射、本场引用缩写
@@ -45,6 +45,35 @@ talks/<date>-<topic>/
 ```
 
 `data-title` 供页码标题、总览网格、`/` 搜索使用。
+
+## 复刻型固定舞台（`theme = "thu-ppt"`）
+
+要逐页复刻一份「清华 · 顶边白底」版式的 pptx（或其它定尺寸稿）时，不用上面那套语义
+class，而是走固定舞台：`python3 tools/pptx_to_thu_ppt.py source.pptx --out <deck-dir>`
+生成 `deck.toml`（`theme = "thu-ppt"`、`title_section = "cover.html"`）、`cover.html`、
+`sections/NN-*.html` 与 `assets/`。每页形状固定：
+
+```html
+<section class="slide thu-slide" data-title="页标题">
+  <div class="stage-frame" data-stage-w="1280" data-stage-h="720">
+    <div class="stage-canvas thu-stage">
+      <div class="thu-fill" style="left:0;top:0;width:1280px;height:124.86px;background:#660874"></div>
+      <img class="thu-pic" src="assets/image2.png" alt="" style="left:1162.43px;top:9.29px;width:106.64px;height:106.88px">
+      <h2 class="thu-t thu-title" style="left:40px;top:11px;width:1115px;height:102px;font-size:37.33px;color:#FFFFFF;font-weight:700;text-align:left">…</h2>
+      <div class="thu-t" style="…">…</div>
+      <table class="thu-table" style="left:…;top:…;width:…px">…</table>
+      <div class="thu-chartbox" style="…"><svg viewBox="0 0 W H">…</svg></div>
+    </div>
+  </div>
+  <aside class="notes"><p>讲稿</p><p class="src">来源行</p></aside>
+</section>
+```
+
+- 所有坐标是 1280×720 画布上的 px（= pptx EMU ÷ 9525），由 `x-stage.css` + `deck.js §17` 整体等比缩放并居中；窗口不是 16:9 时两侧 / 上下留白。
+- 版式层的静态装饰（页眉带、底栏、校徽、校名、页码）在转换时抄进每一页；页码里的 `slidenum` 域换成当前页序。
+- 出处行带 `class="cite thu-t"`，满足「每页至少一条在文引用」；主题已把 `.cite` 的等宽 `.62em` 外观改回继承，纯作来源标注用。
+- 文字框不换行（对应 pptx 的 `wrap="none"`）；一个文本框多段 → 多个 `<p>`，段内混排 → `<span>` 覆盖。表格与图表都由转换器写成静态 HTML / SVG，不依赖运行时脚本。
+- 该主题是复刻用途：内容改动请改 pptx 后重跑转换器，或在生成的 HTML 上直接改内联坐标；不要指望 autofit 或命名布局接管。
 
 ## 硬规则一：每页至少一条在文引用
 

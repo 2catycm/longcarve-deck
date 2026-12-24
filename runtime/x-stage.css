@@ -1,0 +1,28 @@
+/* x-stage.css — 固定尺寸舞台的通用外壳（供 theme-thu-ppt 等复刻型主题使用）。
+ *
+ * 用法：在 section.slide 里放
+ *   <div class="stage-frame" data-stage-w="1280" data-stage-h="720">
+ *     <div class="stage-canvas">…绝对定位的 1280×720 内容…</div>
+ *   </div>
+ * 舞台尺寸由 data-stage-w / data-stage-h 声明（默认 1280×720）；deck.js §17 用
+ * ResizeObserver 量出 frame 的实测宽高，取 min(w/W, h/H) 写进 --stage-scale，
+ * 并把居中留白写进 --stage-x / --stage-y。这里只负责把它套上去。
+ * 与 .dashi-frame 的区别：dashi 舞台保持左上对齐（x-dashi.css 自管），这里居中。
+ */
+.stage-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.stage-canvas {
+  position: absolute;
+  left: var(--stage-x, 0px);
+  top: var(--stage-y, 0px);
+  width: var(--stage-w, 1280px);
+  height: var(--stage-h, 720px);
+  transform-origin: top left;
+  transform: scale(var(--stage-scale, 0.5));
+}
