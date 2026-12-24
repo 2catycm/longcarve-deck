@@ -1789,41 +1789,21 @@ document.addEventListener('input', (e) => {
   save();
 });
 
-// Paste: image -> data-URL block; markdown-looking text -> markdown block.
+// Cross-app paste: PowerPoint / WPS / browser / longcarve payload, unified through system clipboard.
 document.addEventListener('paste', (e) => {
   if (!editing) return;
+  const tgt = e.target;
+  const typing = textEditEl || (tgt && tgt.closest && tgt.closest('[contenteditable="true"], [contenteditable=""], textarea, input'));
+  if (typing) return; // native text paste when editing text
   const dt = e.clipboardData;
   if (!dt) return;
-  const slide = liveSlides()[editIdx];
-  const sid = slide ? sidOf(slide) : null;
-  if (!sid) return;
-  const imgItem = Array.from(dt.items || []).find((it) => it.type.startsWith('image/'));
-  if (imgItem) {
-    const file = imgItem.getAsFile();
-    if (file) {
-      e.preventDefault();
-      const reader = new FileReader();
-      reader.onload = () => {
-        const model = { id: nextId(), type: 'image', src: reader.result, x: 100, y: 140, w: 420 };
-        slideStoreBySid(sid).blocks.push(model);
-        renderBlock(slide, sid, model); save();
-      };
-      reader.readAsDataURL(file);
-      return;
-    }
-  }
-  // markdown text paste into empty space (not while editing inline text / a block textarea)
-  if (!e.target.closest('[data-eid][contenteditable]') && !e.target.closest('.eb-body') &&
-      e.target.tagName !== 'TEXTAREA') {
-    const text = dt.getData('text/plain');
-    if (text && /[#*\-\[`]/.test(text)) {
-      e.preventDefault();
-      const model = { id: nextId(), type: 'markdown', content: text, x: 90, y: 130, w: 520 };
-      slideStoreBySid(sid).blocks.push(model);
-      renderBlock(slide, sid, model); save();
-    }
-  }
-});
+  const parts = readClipboardPartsSync(dt);
+  // Only intercept when there is something meaningful on the clipboard (or internal model fallback).
+  if (!parts.html && !parts.plain.trim() && !parts.imgBlob && !clipboardModel) return;
+  e.preventDefault();
+  e.stopPropagation();
+  doPasteParts(parts);
+}, true);
 
 // ===========================================================================
 // 7. Slide navigation in edit mode (deck.js is dormant while editing)
@@ -4331,24 +4311,320 @@ window.addEventListener('pointerdown', (e) => {
 
 // --- clipboard (block-level, internal model + best-effort system clipboard) ---
 let clipboardModel = null;
-function copySelected() {
-  const info = selectedInfo();
-  if (!info) {
-    const payload = authoredCopyPayload();
-    if (!payload) return false;
-    clipboardModel = payload;
-    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(JSON.stringify(payload)).catch(() => {}); } catch (_) {}
-    return true;
-  }
-  clipboardModel = JSON.parse(JSON.stringify(info.model));
-  delete clipboardModel.id;            // paste always mints a fresh id
-  delete clipboardModel.promoted;      // a pasted copy is a plain block (no origin binding)
+// ===== CLIP_BRIDGE_V1: PowerPoint/WPS <-> longcarve cross-app clipboard bridge =====
+function b64EncodeUtf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function b64DecodeUtf8(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+function parseLcClipMarker(html) {
+  if (!html || html.indexOf('lcdeck-clip:') < 0) return null;
+  const m = /<!--\s*lcdeck-clip:([A-Za-z0-9+/=]+)\s*-->/.exec(html);
+  if (!m) return null;
   try {
-    if (navigator.clipboard && navigator.clipboard.writeText)
-      navigator.clipboard.writeText(JSON.stringify({ __lcDeckBlock: true, model: clipboardModel })).catch(() => {});
+    const p = JSON.parse(b64DecodeUtf8(m[1]));
+    return (p && p.__lcDeckClipboard === 1 && Array.isArray(p.items) && p.items.length) ? p : null;
+  } catch (_) { return null; }
+}
+const CLIP_STYLE_PROPS = new Set(['color', 'background-color', 'font-weight', 'font-style', 'font-family', 'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-align']);
+function cleanInlineCss(styleText, keepFontSize) {
+  if (!styleText) return '';
+  const out = [];
+  String(styleText).split(';').forEach((decl) => {
+    const idx = decl.indexOf(':');
+    if (idx < 0) return;
+    const k = decl.slice(0, idx).trim().toLowerCase();
+    let v = decl.slice(idx + 1).trim();
+    if (!v || /expression\(|url\(\s*['"]?javascript/i.test(v)) return;
+    if (k === 'font-size' && keepFontSize) {
+      if (/pt$/i.test(v)) { const px = Math.round(parseFloat(v) * 4 / 3 * 10) / 10; if (px >= 8 && px <= 96) v = px + 'px'; else return; }
+      else if (/px$/i.test(v)) { const px = parseFloat(v); if (px < 8 || px > 96) return; }
+      else if (/^(xx-small|x-small|small|medium|large|x-large|smaller|larger)$/i.test(v)) { /* keep */ }
+      else return;
+      out.push(k + ':' + v);
+    } else if (CLIP_STYLE_PROPS.has(k)) {
+      out.push(k + ':' + v);
+    }
+  });
+  return out.join(';');
+}
+// Cleans Office/PowerPoint HTML: strips mso styles, absolute positioning, XML tags, empty nbsp paragraphs;
+// normalizes to clean <p>/<table>/<ul>/<li> blocks that paste cleanly both here and into PowerPoint.
+function cleanHtmlFragmentForPaste(rawHtml, baseFontPx) {
+  const doc = new DOMParser().parseFromString(String(rawHtml || ''), 'text/html');
+  const strip = doc.querySelectorAll('style,script,meta,link,title,xml,svg,object,applet');
+  strip.forEach((n) => n.remove());
+  // Remove all comment nodes (Office conditional comments <!--[if ...]>...<![endif]-->)
+  const cw = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_COMMENT);
+  const comments = [];
+  while (cw.nextNode()) comments.push(cw.currentNode);
+  comments.forEach((c) => c.parentNode && c.parentNode.removeChild(c));
+  const isBlockTag = (el) => /^(P|DIV|TABLE|UL|OL|LI|H[1-6]|BLOCKQUOTE)$/i.test(el.tagName);
+  function extractBlocks(parent) {
+    const out = [];
+    Array.from(parent.childNodes).forEach((node) => {
+      if (node.nodeType === 3) {
+        const txt = node.textContent.replace(/\u00a0/g, ' ').trim();
+        if (txt) out.push({ kind: 'text', html: escapeHtml(node.textContent.replace(/\u00a0/g, ' ')).replace(/\s*\n\s*/g, ' '), text: txt });
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node;
+      const tag = el.tagName.toUpperCase();
+      if (tag.includes(':')) {
+        // Office namespace tags like <o:p>, <v:shape>, <w:...>
+        if (tag === 'O:P' && (el.textContent || '').trim()) out.push({ kind: 'text', html: cleanInlineChildren(el), text: el.textContent.trim() });
+        else out.push(...extractBlocks(el));
+        return;
+      }
+      if (tag === 'TABLE') {
+        const tHtml = cleanTableHtml(el, baseFontPx);
+        if (tHtml) out.push({ kind: 'table', html: tHtml, text: (el.innerText || el.textContent || '').trim() });
+        return;
+      }
+      if (tag === 'BR') return;
+      if (tag === 'IMG') {
+        const src = el.getAttribute('src') || '';
+        if (/^(https?:|data:image\/|file:)/i.test(src)) out.push({ kind: 'img', src, text: '' });
+        return;
+      }
+      const hasBlockChild = !!el.querySelector('p,div,table,ul,ol,li,h1,h2,h3,h4,h5,h6') || isBlockTag(el) && tag === 'DIV' && el.children.length > 0 && Array.from(el.children).some(isBlockTag);
+      if ((tag === 'DIV' && hasBlockChild) || tag === 'BODY' || tag === 'HTML' || tag === 'UL' || tag === 'OL' || tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4' || tag === 'BLOCKQUOTE') {
+        const inner = tag === 'UL' || tag === 'OL' ? cleanListHtml(el) : null;
+        if (inner) out.push({ kind: 'list', html: inner, text: (el.textContent || '').trim() });
+        else out.push(...extractBlocks(el));
+        return;
+      }
+      const inline = cleanInlineChildren(el, true);
+      const txt = (el.textContent || '').replace(/\u00a0/g, ' ').trim();
+      if (txt || el.querySelector('img')) {
+        const align = (cleanInlineCss(el.getAttribute('style') || '', false).match(/text-align:[^;]+/) || [''])[0];
+        const ownStyle = cleanInlineCss(el.getAttribute('style') || '', true);
+        const pStyle = ownStyle || align;
+        out.push({ kind: 'text', html: `<p style="margin:0 0 4px 0;${pStyle}">${inline}</p>`, text: txt });
+      }
+    });
+    return out;
+  }
+  function cleanInlineChildren(el, keepFs) {
+    const parts = [];
+    el.childNodes.forEach((n) => {
+      if (n.nodeType === 3) parts.push(escapeHtml(n.textContent).replace(/\u00a0/g, ' '));
+      else if (n.nodeType === 1) {
+        const tg = n.tagName.toUpperCase();
+        if (tg === 'BR') { parts.push('<br>'); return; }
+        if (tg === 'IMG') {
+          const src = n.getAttribute('src') || '';
+          if (/^(https?:|data:image\/)/i.test(src)) parts.push(`<img src="${escapeHtml(src)}" style="max-width:520px;height:auto;">`);
+          return;
+        }
+        const inner = cleanInlineChildren(n, keepFs);
+        if (!inner) return;
+        if (tg === 'B' || tg === 'STRONG') parts.push(`<b>${inner}</b>`);
+        else if (tg === 'I' || tg === 'EM') parts.push(`<i>${inner}</i>`);
+        else if (tg === 'U') parts.push(`<u>${inner}</u>`);
+        else if (tg.includes(':')) parts.push(inner);
+        else {
+          let st = cleanInlineCss(n.getAttribute('style') || '', keepFs);
+          const col = n.getAttribute('color'); if (col && tg === 'FONT') st += (st ? ';' : '') + 'color:' + col;
+          parts.push(`<span${st ? ' style="' + st + '"' : ''}>${inner}</span>`);
+        }
+      }
+    });
+    return parts.join('');
+  }
+  function cleanTableHtml(tbl, baseFontPx) {
+    const rows = [];
+    Array.from(tbl.querySelectorAll('tr')).forEach((tr) => {
+      const cells = [];
+      Array.from(tr.children).forEach((td) => {
+        if (!/^(TD|TH)$/i.test(td.tagName)) return;
+        const cs = cleanInlineCss(td.getAttribute('style') || '', true);
+        const span = td.getAttribute('colspan') ? ` colspan="${parseInt(td.getAttribute('colspan'), 10)}"` : '';
+        const rspan = td.getAttribute('rowspan') ? ` rowspan="${parseInt(td.getAttribute('rowspan'), 10)}"` : '';
+        const tag = td.tagName === 'TH' ? 'th' : 'td';
+        const extra = (td.tagName === 'TH' && !/font-weight/.test(cs)) ? 'font-weight:700;' : '';
+        cells.push(`<${tag}${span}${rspan} style="border:1px solid #c2c8d0;padding:4px 8px;vertical-align:middle;${extra}${cs}">${cleanInlineChildren(td, true) || ' '}</${tag}>`);
+      });
+      if (cells.length) rows.push('<tr>' + cells.join('') + '</tr>');
+    });
+    if (!rows.length) return '';
+    const tfs = baseFontPx ? Math.max(12, Math.round(baseFontPx * 0.88)) : 20; return `<table style="border-collapse:collapse;table-layout:auto;width:100%;font-size:${tfs}px;line-height:1.35;">${rows.join('')}</table>`;
+  }
+  function cleanListHtml(list) {
+    const items = [];
+    Array.from(list.children).forEach((li) => {
+      if (li.tagName !== 'LI') return;
+      const txt = cleanInlineChildren(li, true);
+      if (txt.trim()) items.push(`<li style="margin:0 0 3px 0;">${txt}</li>`);
+    });
+    if (!items.length) return '';
+    const tg = list.tagName.toLowerCase();
+    return `<${tg} style="margin:0 0 6px 0;padding-left:22px;">${items.join('')}</${tg}>`;
+  }
+  const blocks = extractBlocks(doc.body);
+  const html = blocks.map((b) => b.kind === 'text' ? b.html : b.kind === 'img' ? `<p><img src="${escapeHtml(b.src)}" style="max-width:520px;height:auto;"></p>` : b.html).join('');
+  const plainText = blocks.filter((b) => b.kind !== 'img').map((b) => b.text).filter(Boolean).join('\n');
+  const hasTable = blocks.some((b) => b.kind === 'table');
+  const firstImg = blocks.find((b) => b.kind === 'img');
+  return { html, plain: plainText, hasTable, firstImgSrc: firstImg ? firstImg.src : '' };
+}
+function nativeTableToCleanHtml(tbl) {
+  const clone = tbl.cloneNode(true);
+  clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
+  const cs0 = getComputedStyle(tbl);
+  const fsPt = Math.max(8, Math.min(36, Math.round((parseFloat(cs0.fontSize) || 16) * 0.75)));
+  Array.from(clone.querySelectorAll('tr')).forEach((tr) => {
+    Array.from(tr.children).forEach((td) => {
+      if (!/^(TD|TH)$/i.test(td.tagName)) return;
+      const scs = getComputedStyle(td);
+      let st = `border:1px solid #c2c8d0;padding:5px 9px;font-size:${fsPt}pt;line-height:1.3;color:${scs.color};`;
+      if (td.tagName === 'TH' || scs.fontWeight >= 600 || parseInt(scs.fontWeight, 10) >= 600) st += 'font-weight:700;';
+      if (scs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(scs.backgroundColor)) st += `background-color:${scs.backgroundColor};`;
+      td.setAttribute('style', st);
+      td.innerHTML = cleanInlineCssHtml(td.innerHTML);
+    });
+  });
+  return `<table style="border-collapse:collapse;font-size:${fsPt}pt;line-height:1.3;">${clone.innerHTML}</table>`;
+}
+function cleanInlineCssHtml(innerHtml) {
+  try {
+    const d = new DOMParser().parseFromString(`<div>${innerHtml}</div>`, 'text/html');
+    d.querySelectorAll('*').forEach((el) => {
+      const st = cleanInlineCss(el.getAttribute('style') || '', false);
+      if (st) el.setAttribute('style', st); else el.removeAttribute('style');
+      Array.from(el.attributes).forEach((a) => { if (a.name.startsWith('data-') || a.name === 'id' || a.name === 'class') el.removeAttribute(a.name); });
+    });
+    return d.body.firstChild.innerHTML;
+  } catch (_) { return innerHtml; }
+}
+function computeTextPlainAndHtml(model) {
+  if (model.type === 'image') return { plain: '', html: `<p><img src="${model.src || ''}"></p>`, isImg: true, src: model.src || '' };
+  const tmp = document.createElement('div');
+  tmp.innerHTML = model.content || (model.type === 'markdown' ? renderMarkdown(model.content || '') : '');
+  const plain = (tmp.innerText || tmp.textContent || '').trim();
+  let st = 'line-height:1.35;';
+  if (model.fontSize) st += `font-size:${Math.round(model.fontSize * 0.75)}pt;`;
+  if (model.color) st += `color:${model.color};`;
+  if (model.bold) st += 'font-weight:700;';
+  if (model.align) st += `text-align:${model.align};`;
+  return { plain, html: `<div style="${st}">${tmp.innerHTML}</div>`, isImg: false };
+}
+function collectSelectionClipboardPayload() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return null;
+  const itemsEls = topLevelItems(allSelectedEls(), false);
+  if (!itemsEls.length) return null;
+  const outItems = [];
+  itemsEls.forEach((el) => {
+    if (el.classList.contains('edit-block')) {
+      const m = modelOfBlock(el);
+      if (!m) return;
+      const copy = JSON.parse(JSON.stringify(m));
+      delete copy.id; delete copy.promoted;
+      const info = computeTextPlainAndHtml(m);
+      outItems.push({ kind: 'block', model: copy, isImg: !!info.isImg, src: info.src || '', html: info.html, plain: info.plain, style: '', x: m.x || 0, y: m.y || 0, w: m.w || 360 });
+    } else {
+      const box = localBoxOf(slide, el);
+      let html = '', plain = '', isImg = false, src = '', style = '';
+      if (el.tagName === 'IMG') {
+        isImg = true; src = el.currentSrc || el.src || '';
+        html = `<p><img src="${src}"></p>`;
+      } else if (el.tagName === 'TABLE') {
+        html = nativeTableToCleanHtml(el);
+        plain = Array.from(el.querySelectorAll('tr')).map((tr) => Array.from(tr.querySelectorAll('td,th')).map((c) => (c.innerText || c.textContent || '').trim()).join('\t')).join('\n');
+      } else {
+        const cs = getComputedStyle(el);
+        const fsPt = Math.max(9, Math.round((parseFloat(cs.fontSize) || 20) * 0.75));
+        style = `font-size:${fsPt}pt;font-family:${cs.fontFamily};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:1.3;`;
+        html = `<div style="${style}">${cleanInlineCssHtml(el.innerHTML)}</div>`;
+        plain = (el.innerText || el.textContent || '').trim();
+      }
+      outItems.push({ kind: 'authored', isImg, src, html, plain, style, x: Math.round(box.x), y: Math.round(box.y), w: Math.max(80, Math.round(box.w)) });
+    }
+  });
+  return outItems.length ? { __lcDeckClipboard: 1, items: outItems } : null;
+}
+function imgSrcToPngBlob(src) {
+  return new Promise((resolve) => {
+    if (!src) return resolve(null);
+    if (src.startsWith('data:image/png')) {
+      fetch(src).then((r) => r.blob()).then(resolve).catch(() => resolve(null));
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 640, h = img.naturalHeight || 480;
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        c.toBlob((b) => resolve(b), 'image/png');
+      } catch (_) { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+async function writeClipboardToSystem(payload) {
+  if (!payload || !navigator.clipboard) return false;
+  const { html: fullHtml, plain } = copyPayloadStrings(payload);
+  try {
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+      const map = {
+        'text/html': new Blob([fullHtml], { type: 'text/html' }),
+        'text/plain': new Blob([plain], { type: 'text/plain' }),
+      };
+      // Single image copy: write pure image/png ONLY so PowerPoint receives a native Picture
+      // (Chrome drops image/png if mixed with text/html in one ClipboardItem on macOS).
+      if (payload.items.length === 1 && payload.items[0].isImg && payload.items[0].src) {
+        const png = await imgSrcToPngBlob(payload.items[0].src);
+        if (png && png.type === 'image/png') {
+          try { await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]); return true; } catch (_) {}
+        }
+      }
+      await navigator.clipboard.write([new ClipboardItem(map)]);
+      return true;
+    }
   } catch (_) {}
+  try { if (plain.trim() && navigator.clipboard.writeText) await navigator.clipboard.writeText(plain); return true; } catch (_) { return false; }
+}
+function copyPayloadStrings(payload) {
+  const bodyHtml = payload.items.map((it) => it.html).join('');
+  const plain = payload.items.map((it) => it.plain || '').filter(Boolean).join('\n\n') || ' ';
+  const marker = '<!--lcdeck-clip:' + b64EncodeUtf8(JSON.stringify(payload)) + '-->';
+  return { html: marker + '<div data-lc-clip="1">' + bodyHtml + '</div>', plain };
+}
+function copySelected() {
+  const payload = collectSelectionClipboardPayload();
+  if (!payload) return false;
+  clipboardModel = payload;
+  writeClipboardToSystem(payload);
   return true;
 }
+// Native keyboard Ctrl/Cmd+C fires the 'copy' event: synchronous clipboardData.setData needs NO async
+// clipboard permission, never triggers permission prompts, and always writes text/html to OS pasteboard.
+document.addEventListener('copy', (e) => {
+  if (!editing || !e.clipboardData) return;
+  const tgt = e.target;
+  const typing = textEditEl || (tgt && tgt.closest && tgt.closest('[contenteditable="true"], [contenteditable=""], textarea, input'));
+  if (typing) return; // preserve native text selection copy
+  const payload = collectSelectionClipboardPayload();
+  if (!payload) return;
+  const s = copyPayloadStrings(payload);
+  e.preventDefault();
+  try {
+    e.clipboardData.setData('text/html', s.html);
+    e.clipboardData.setData('text/plain', s.plain);
+    clipboardModel = payload;
+  } catch (_) {}
+});
 function deleteSelected() {
   if (selectedAuthoredEl || allSelectedAuthored().length > 0) return deleteAnySelected();
   const info = selectedInfo();
@@ -4368,40 +4644,217 @@ function deleteSelected() {
 }
 function cutSelected() {
   if (!copySelected()) return false;
+  // For native objects cut only hides/deletes via unified path when safe, else just copies
+  if (selectedBlockEl && allSelectedAuthored().length === 0) return deleteSelected();
+  if (allSelectedAuthored().length) {
+    const blocks = selectionEls().filter((el) => el.isConnected);
+    if (!blocks.length) return true; // copied native objects; don't hide text boxes on cut
+    return deleteAnySelected();
+  }
   return deleteSelected();
 }
-function pasteClipboard() {
-  if (!clipboardModel) return false;
-  if (clipboardModel.__lcAuthoredFree) {
-    const slide = liveSlides()[editIdx]; if (!slide) return false;
-    const sid = sidOf(slide), st = slideStoreBySid(sid), made = [];
-    clipboardModel.items.forEach((it) => {
-      const model = it.isImg
-        ? { id: nextId(), type: 'image', src: it.src, x: it.x + 24, y: it.y + 24, w: it.w || 320 }
-        : { id: nextId(), type: 'html', content: it.html, x: it.x + 24, y: it.y + 24, w: it.w || 360 };
-      st.blocks.push(model);
-      made.push(renderBlock(slide, sid, model));
-    });
-    clearExtraSel(); clearAuthoredSelection(true);
-    if (made.length) { selectedBlockEl = made[0]; made[0].classList.add('eb-selected'); made.slice(1).forEach((el) => { extraSel.push(el); el.classList.add('eb-selected'); }); }
-    saveNow(); updateStage(); paintSelLayer();
-    if (window.__lcDeckStudio?.selectionChanged) window.__lcDeckStudio.selectionChanged();
-    return made.length > 0;
-  }
-  const slide = liveSlides()[editIdx];  // paste onto whichever slide is active (cross-slide OK)
-  if (!slide) return false;
-  const sid = sidOf(slide);
-  const model = JSON.parse(JSON.stringify(clipboardModel));
-  model.id = nextId();
-  delete model.promoted;
-  model.x = (model.x || 0) + 24;
-  model.y = (model.y || 0) + 24;
-  slideStoreBySid(sid).blocks.push(model);
+function slideLocalScale(slide) {
+  const ov = overlayFor(slide), r = ov.getBoundingClientRect();
+  return (r.width && ov.offsetWidth) ? r.width / ov.offsetWidth : 1;
+}
+// Places a block model so its rendered screen center hits (txScreen, tyScreen) and its screen width is screenWTarget.
+function placeModelAtScreen(slide, sid, model, screenWTarget, txScreen, tyScreen, byTopLeft) {
+  const st = slideStoreBySid(sid);
+  model.x = 0; model.y = 0;
+  st.blocks.push(model);
   const el = renderBlock(slide, sid, model);
-  saveNow();                            // records history
-  selectBlock(el);
-  updateStage();
-  return true;
+  if (!el) return null;
+  if (screenWTarget && model.w) {
+    const r0 = screenRectOf(el);
+    if (r0.w > 4) {
+      model.w = Math.max(40, Math.round(model.w * (screenWTarget / r0.w)));
+      el.style.width = model.w + 'px';
+    }
+  }
+  const jac = measureTranslateJac(el);
+  const r = screenRectOf(el);
+  const l = byTopLeft ? localDeltaFromJac(jac, txScreen - r.x, tyScreen - r.y) : localDeltaFromJac(jac, txScreen - (r.x + r.w / 2), tyScreen - (r.y + r.h / 2));
+  model.x = Math.round(l.x); model.y = Math.round(l.y);
+  el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+  return el;
+}
+function groupTargetScreenCenter(slide) {
+  const sr = slideCanvasScreenRect(slide);
+  const k = (pasteCascade++ % 6);
+  return { x: sr.x + sr.w / 2 + k * 20, y: sr.y + sr.h / 2 + k * 20, scale: slideLocalScale(slide) };
+}
+let pasteCascade = 0;
+function selectPastedEls(newEls) {
+  if (!newEls || !newEls.length) return;
+  if (typeof applySelectionSets === 'function') applySelectionSets(newEls, []);
+  else { clearSelection(true); selectBlock(newEls[0]); }
+  paintSelLayer();
+  if (window.__lcDeckStudio) {
+    if (window.__lcDeckStudio.selectionChanged) window.__lcDeckStudio.selectionChanged();
+    if (window.__lcDeckStudio.toast && newEls.length > 1) window.__lcDeckStudio.toast(`已粘贴 ${newEls.length} 个对象`, { label: '撤销', run: undo });
+  }
+}
+// Core async paste from extracted parts: { html, plain, imgBlob, payload }
+async function doPasteParts(parts) {
+  if (!editing) return 0;
+  const slide = liveSlides()[editIdx];
+  if (!slide) return 0;
+  const sid = sidOf(slide);
+  const prevSup = suppressHistory;
+  suppressHistory = true;
+  let newEls = [];
+  try {
+    // 1) Our own cross-deck payload embedded in HTML comment marker (exact object model fidelity)
+    const lcPayload = parts.payload || parseLcClipMarker(parts.html);
+    if (lcPayload && lcPayload.items && lcPayload.items.length) {
+      const target = groupTargetScreenCenter(slide);
+      const sc = slideLocalScale(slide);
+      const items = lcPayload.items;
+      const minX = Math.min(...items.map((it) => it.x || 0));
+      const minY = Math.min(...items.map((it) => it.y || 0));
+      const maxX = Math.max(...items.map((it) => (it.x || 0) + ((it.model && it.model.w) || it.w || 360)));
+      const gwScreen = Math.max(120, (maxX - minX) * sc);
+      const gx0 = target.x - gwScreen / 2;
+      const gy0 = target.y - 40;
+      items.forEach((it) => {
+        const itWLocal = (it.model && it.model.w) || it.w || 360;
+        let model;
+        if (it.kind === 'block' && it.model) {
+          model = JSON.parse(JSON.stringify(it.model));
+          model.id = nextId(); delete model.promoted;
+        } else if (it.isImg && it.src) {
+          model = { id: nextId(), type: 'image', src: it.src, w: itWLocal };
+        } else {
+          model = { id: nextId(), type: 'html', content: it.html || '', w: itWLocal };
+        }
+        const wScreen = it.isImg ? Math.min(itWLocal * sc, slideCanvasScreenRect(slide).w * 0.6) : itWLocal * sc;
+        const tx = gx0 + ((it.x || 0) - minX) * sc;
+        const ty = gy0 + ((it.y || 0) - minY) * sc;
+        const el = items.length === 1
+          ? placeModelAtScreen(slide, sid, model, wScreen || null, target.x, target.y, false)
+          : placeModelAtScreen(slide, sid, model, wScreen || null, tx, ty, true);
+        if (el) newEls.push(el);
+      });
+    } else {
+      // 2) External HTML from PowerPoint / WPS (prefer clean HTML over image preview & raw text when meaningful)
+      if (parts.html) {
+        const baseFs0 = Math.max(12, Math.round(20 / slideLocalScale(slide)));
+        const clean = cleanHtmlFragmentForPaste(parts.html, baseFs0);
+        if (clean.hasTable || clean.plain.length > 0) {
+          const baseFs = baseFs0;
+          const content = `<div style="font-size:${baseFs}px;line-height:1.38;">${clean.html}</div>`;
+          const sr = slideCanvasScreenRect(slide);
+          const target = groupTargetScreenCenter(slide);
+          const desiredW = clean.hasTable ? Math.min(sr.w * 0.76, 980) : Math.min(sr.w * 0.62, Math.max(360, clean.plain.length * 7));
+          const model = { id: nextId(), type: 'html', content, w: Math.round(desiredW) };
+          const el = placeModelAtScreen(slide, sid, model, desiredW, target.x, target.y);
+          if (el) newEls.push(el);
+        } else if (clean.firstImgSrc && !parts.imgBlob) {
+          // HTML containing only an image URL
+          const model = { id: nextId(), type: 'image', src: clean.firstImgSrc, w: 420 };
+          const target = groupTargetScreenCenter(slide);
+          const el = placeModelAtScreen(slide, sid, model, slideCanvasScreenRect(slide).w * 0.36, target.x, target.y);
+          if (el) newEls.push(el);
+        }
+      }
+      // 3) Pure plain text (any text, not just markdown!)
+      if (!newEls.length && parts.plain && parts.plain.trim()) {
+        const txt = parts.plain.replace(/\r\n?/g, '\n').trim();
+        const paras = txt.split(/\n{2,}/).map((para) => `<p style="margin:0 0 6px 0;">${escapeHtml(para).replace(/\n/g, '<br>')}</p>`).join('');
+        const baseFs = Math.max(12, Math.round(20 / slideLocalScale(slide)));
+        const sr = slideCanvasScreenRect(slide);
+        const target = groupTargetScreenCenter(slide);
+        const desiredW = Math.min(sr.w * 0.64, Math.max(360, Math.min(700, txt.length * 8)));
+        const model = { id: nextId(), type: 'html', content: `<div style="font-size:${baseFs}px;line-height:1.38;">${paras}</div>`, w: Math.round(desiredW) };
+        const el = placeModelAtScreen(slide, sid, model, desiredW, target.x, target.y);
+        if (el) newEls.push(el);
+      }
+      // 4) Image file (screenshot / PowerPoint picture flavor)
+      if (!newEls.length && parts.imgBlob) {
+        const dataUrl = await new Promise((resolve) => {
+          const rd = new FileReader();
+          rd.onload = () => resolve(rd.result);
+          rd.onerror = () => resolve(null);
+          rd.readAsDataURL(parts.imgBlob);
+        });
+        if (dataUrl) {
+          const nat = await new Promise((resolve) => {
+            const im = new Image();
+            im.onload = () => resolve({ w: im.naturalWidth || 600, h: im.naturalHeight || 400 });
+            im.onerror = () => resolve({ w: 600, h: 400 });
+            im.src = dataUrl;
+          });
+          const sr = slideCanvasScreenRect(slide);
+          // Screen px -> local px using overlay scale; keep natural aspect ratio (model.h unset -> auto height)
+          const sc = slideLocalScale(slide) || 1;
+          let desiredScreenW = nat.w;
+          const maxW = sr.w * 0.56, maxH = sr.h * 0.68;
+          if (nat.h * (desiredScreenW / nat.w) > maxH) desiredScreenW = maxH * (nat.w / nat.h);
+          if (desiredScreenW > maxW) desiredScreenW = maxW;
+          const target = groupTargetScreenCenter(slide);
+          const model = { id: nextId(), type: 'image', src: dataUrl, w: Math.round(desiredScreenW) };
+          const el = placeModelAtScreen(slide, sid, model, desiredScreenW, target.x, target.y);
+          if (el) newEls.push(el);
+        }
+      }
+      // 5) Fallback to in-memory model when system clipboard had nothing usable
+      if (!newEls.length && clipboardModel && clipboardModel !== parts._fromMem) {
+        suppressHistory = prevSup;
+        return doPasteParts({ payload: clipboardModel, html: '', plain: '', _fromMem: clipboardModel });
+      }
+    }
+  } finally {
+    suppressHistory = prevSup;
+    window.__lcPasteAnchor = null;
+  }
+  if (newEls.length) {
+    saveNow();
+    selectPastedEls(newEls);
+  }
+  return newEls.length;
+}
+function readClipboardPartsSync(dt) {
+  const html = dt.getData('text/html') || '';
+  const plain = dt.getData('text/plain') || '';
+  let imgBlob = null;
+  const items = Array.from(dt.items || []);
+  const imgItem = items.find((it) => it.kind === 'file' && it.type && it.type.startsWith('image/'));
+  if (imgItem) imgBlob = imgItem.getAsFile();
+  if (!imgBlob) {
+    const f = Array.from(dt.files || []).find((x) => x.type && x.type.startsWith('image/'));
+    if (f) imgBlob = f;
+  }
+  return { html, plain, imgBlob };
+}
+// Menu / toolbar paste: reads real system clipboard asynchronously (user gesture on menu click).
+async function pasteClipboard() {
+  if (!editing) return false;
+  if (navigator.clipboard && navigator.clipboard.read) {
+    try {
+      const citems = await navigator.clipboard.read();
+      let html = '', plain = '', imgBlob = null;
+      for (const ci of citems) {
+        const types = ci.types || [];
+        if (types.includes('text/html') && !html) html = await (await ci.getType('text/html')).text();
+        if (types.includes('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
+        const pngT = types.find((t) => t.startsWith('image/'));
+        if (pngT && !imgBlob) imgBlob = await ci.getType(pngT);
+      }
+      if (html || (plain && plain.trim()) || imgBlob) {
+        const n = await doPasteParts({ html, plain, imgBlob });
+        if (!n && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板里没有可粘贴的内容');
+        return n > 0;
+      }
+    } catch (_) {
+      // Async read blocked (permission): use in-memory model if present, else hint ⌘V.
+    }
+  }
+  if (clipboardModel) {
+    const n = await doPasteParts({ payload: clipboardModel, html: '', plain: '' });
+    return n > 0;
+  }
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('请直接按 ⌘V 粘贴系统剪贴板内容');
+  return false;
 }
 // --- convenience ops shared by the Studio context menu / inspect panel ---------
 // Duplicate the selection: copy models, paste offset by a small delta, select the copy.
@@ -4491,7 +4944,7 @@ function setBlockGeom(info, patch) {
 }
 function canUndo() { return editing && histIdx > 0; }
 function canRedo() { return editing && histIdx < history.length - 1; }
-function canPaste() { return !!clipboardModel; }
+function canPaste() { return editing || !!clipboardModel; }
 
 // --- bounded undo/redo over deep-cloned STORE snapshots (edit-mode only) ---
 const HIST_MAX = 50;
@@ -4662,9 +5115,15 @@ document.addEventListener('keydown', (e) => {
     if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); undo(); return; }
     if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); redo(); return; }
     if (k === 'd') { e.preventDefault(); e.stopImmediatePropagation(); if (selectedBlockEl || allSelectedAuthored().length) duplicateAnySelected(); else { duplicateSlide(editIdx); if (window.__lcDeckStudio) window.__lcDeckStudio.sync(); } return; }
-    if (k === 'c' && (selectedBlockEl || allSelectedAuthored().length)) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
+    if (k === 'c' && (selectedBlockEl || allSelectedAuthored().length)) {
+      const selEls = allSelectedEls();
+      const isSingleImg = selEls.length === 1 && (selEls[0].tagName === 'IMG' || (selEls[0].dataset && selEls[0].dataset.type === 'image'));
+      if (isSingleImg) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
+      // Let native 'copy' event fire with real user clipboard transaction (sync text/html+plain on OS pasteboard).
+      clipboardModel = collectSelectionClipboardPayload();
+      return;
+    }
     if (k === 'x' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); cutSelected(); return; }
-    if (k === 'v' && clipboardModel) { e.preventDefault(); e.stopPropagation(); pasteClipboard(); return; }
     if (k === 'a') { e.preventDefault(); e.stopPropagation(); selectAllObjects(); return; }
   }
   // Tab / Shift+Tab cycles all selectable objects on the slide (native + free blocks),
@@ -4749,7 +5208,7 @@ window.__lcDeckEditor = {
   selectAuthored, selectBlock, paintSelLayer,
   canUndo, canRedo, canPaste, undo, redo, addBlock,
   showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
-  refreshNoteChips,
+  refreshNoteChips, pasteParts: doPasteParts,
   promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
   get store() { return store; }, get editIdx() { return editIdx; },
 };
