@@ -113,6 +113,7 @@ function save() {                       // debounced automatic persistence
     catch (err) { console.warn('[editor] save failed:', err); }
     pushToDisk();
     if (!suppressHistory) recordHistory();   // one coalesced history entry per settled change
+    notifyDeckChanged();
   }, 200);
 }
 function saveNow() {
@@ -122,6 +123,10 @@ function saveNow() {
   catch (err) { console.warn('[editor] save failed:', err); }
   pushToDisk();
   if (!suppressHistory) recordHistory();     // discrete op -> immediate history entry
+  notifyDeckChanged();
+}
+function notifyDeckChanged() {
+  try { document.dispatchEvent(new CustomEvent('lc-deck-changed')); } catch (_) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -134,7 +139,11 @@ function saveNow() {
 const HTTP_SERVED = /^https?:$/.test(location.protocol);
 let diskState = HTTP_SERVED ? 'idle' : 'local';   // idle|saving|saved|error|local
 let diskTimer = null;
-function setDiskState(s) { diskState = s; renderDiskDot(); }
+function setDiskState(s) {
+  diskState = s;
+  renderDiskDot();
+  if (typeof window.__lcDeckStudio?.saveStateChanged === 'function') window.__lcDeckStudio.saveStateChanged();
+}
 function renderDiskDot() {
   if (!toolbar || !toolbar._diskDot) return;
   const [txt, color] = {
@@ -1271,14 +1280,46 @@ function setEditableNotes(on) {
   liveSlides().forEach((slide) => decorateNote(noteEl(slide), slide, sidOf(slide), on));
 }
 
-// Boot restore: apply persisted text (re-creating the aside if the note was added
-// in a prior session), so exported/reloaded DOM keeps the note (hidden for audience).
+// Persisted page titles (renamed from the Studio rail): applied at boot/rehydrate
+// so a rename survives reloads and bakes into exported HTML like other edits.
+// `pristineTitles` keeps the authored data-title (or empty) so undo can drop a
+// rename instead of leaving the last title stuck on the DOM.
+const pristineTitles = new Map();
+function applySlideTitles() {
+  liveSlides().forEach((slide) => {
+    const sid = sidOf(slide);
+    if (!pristineTitles.has(sid)) pristineTitles.set(sid, slide.dataset.title || '');
+    const s = store.slides[sid];
+    const t = s && typeof s.title === 'string' ? s.title : pristineTitles.get(sid);
+    if (t) slide.dataset.title = t;
+    else slide.removeAttribute('data-title');
+  });
+}
+
+// Boot restore: apply persisted notes (re-creating the aside if it was added
+// in a prior session), so exported/reloaded DOM keeps the note (hidden for
+// audience). `pristineNotes` lets undo drop a note override and go back to the
+// authored HTML instead of leaving the last edited text stuck on the slide.
+const pristineNotes = new Map();
 function restoreNotes() {
   liveSlides().forEach((slide) => {
-    const s = store.slides[sidOf(slide)];
-    if (!s || !s.notes) return;
-    const el = ensureNoteEl(slide, typeof s.notes.text === 'string');
-    if (el && typeof s.notes.text === 'string') el.innerHTML = s.notes.text;
+    const sid = sidOf(slide);
+    if (!pristineNotes.has(sid)) {
+      const cur = noteEl(slide);
+      pristineNotes.set(sid, cur ? cur.innerHTML : null);
+    }
+    const s = store.slides[sid];
+    const hasOverride = s && s.notes && typeof s.notes.text === 'string';
+    let el = noteEl(slide);
+    if (hasOverride) {
+      el = ensureNoteEl(slide, true);
+      el.innerHTML = s.notes.text;
+    } else if (pristineNotes.get(sid) !== null) {
+      if (!el) el = ensureNoteEl(slide, true);
+      el.innerHTML = pristineNotes.get(sid);
+    } else if (el) {
+      el.remove();
+    }
   });
 }
 
@@ -1462,6 +1503,16 @@ function showSlide(i) {
 // (zoom) is measured at natural layout first, then folded into the placement
 // scale so the staged slide always fills the stage regardless of fit level.
 const STAGE_GAP = 16;
+// Studio stage zoom (1 = fit). updateStage folds it into the same translate+scale
+// placement as fit, keeping the stage centre fixed; it never touches the slide's
+// natural layout or the exported/present geometry.
+let stageZoom = 1;
+function setStageZoom(z) {
+  stageZoom = Math.max(0.7, Math.min(1.4, Math.round(z * 100) / 100));
+  updateStage();
+  if (typeof window.__lcDeckStudio?.sync === 'function') window.__lcDeckStudio.sync();
+}
+function resetStageZoom() { setStageZoom(1); }
 function contentNeed(slide) {
   let minTop = Infinity, maxBot = -Infinity;
   slide.querySelectorAll('*').forEach((el) => {
@@ -1517,8 +1568,10 @@ function updateStage() {
   const aspect = vw / vh;
   let w = availW, h = w / aspect;
   if (h > availH) { h = availH; w = h * aspect; }
-  const left = availX + (availW - w) / 2;
-  const top = availY + (availH - h) / 2;
+  const cx = availX + availW / 2, cy = availY + availH / 2;
+  w *= stageZoom; h *= stageZoom;
+  const left = cx - w / 2;
+  const top = cy - h / 2;
 
   // 1) measure content at NATURAL full-viewport layout (transform + zoom cleared).
   slide.style.zoom = '';
@@ -1557,6 +1610,12 @@ function buildFilmstrip() {
 }
 function refreshFilmstrip() {
   if (!filmstrip) return;
+  // Studio builds its own thumbnail rail; the legacy filmstrip is display:none
+  // there, so rebuilding 100+ cards on every slide change is pure waste.
+  if (window.__lcDeckStudio) {
+    if (filmstrip.firstChild) filmstrip.innerHTML = '';
+    return;
+  }
   const live = liveSlides();
   filmstrip.innerHTML = '';
   const add = document.createElement('button');
@@ -1620,6 +1679,7 @@ function insertSlideNode(node, atIdx) {
   const live = liveSlides();
   const ref = live[atIdx] || slideAnchor();
   document.body.insertBefore(node, ref);
+  if (!pristineTitles.has(node.dataset.sid)) pristineTitles.set(node.dataset.sid, node.dataset.title || '');
   ensureOrder();
   store.order.splice(atIdx, 0, node.dataset.sid);
   markDirty(); saveNow(); showSlide(atIdx);
@@ -1651,6 +1711,7 @@ function duplicateSlide(i) {
   // copy edits (blocks get fresh ids; texts already baked into html)
   const srcStore = store.slides[srcSid];
   if (srcStore && srcStore.layout) slideStoreBySid(sid).layout = srcStore.layout;
+  if (srcStore && srcStore.title) slideStoreBySid(sid).title = srcStore.title;
   if (srcStore && srcStore.blocks?.length) {
     const idMap = new Map();
     slideStoreBySid(sid).blocks = srcStore.blocks.map((b) => {
@@ -2259,6 +2320,7 @@ window.addEventListener('resize', () => { if (editing) renderPins(); });
 // 12. Mode toggle + deck.js resync
 // ===========================================================================
 function setEditing(on) {
+  if (on && !editing) stageZoom = 1;
   editing = on;
   // The presenter console scales the live slide into its frame; the editor must
   // never inherit that transform (hit-testing / drag math assume 1:1 pixels).
@@ -2948,6 +3010,7 @@ function rehydrateFromStore() {
   applyPromotions();                     // re-hide originals recorded as promoted
   applyLayouts();                        // re-apply persisted named layouts
   applyKnobs();                          // re-apply persisted knob values
+  applySlideTitles();                    // re-apply persisted page titles
   setEditableNotes(false);               // unwrap any note editing chrome
   restoreNotes();                        // reapply persisted note text (recreates asides)
   if (editing) { setEditableText(true); setEditableNotes(true); }
@@ -2966,6 +3029,7 @@ function restoreSnapshot(snapJSON) {
   rehydrateFromStore();
   suppressHistory = false;
   updateStage();
+  if (typeof window.__lcDeckStudio?.sync === 'function') window.__lcDeckStudio.sync();
 }
 function undo() {
   if (!editing || histIdx <= 0) return;
@@ -2984,6 +3048,10 @@ function redo() {
 
 
 document.addEventListener('keydown', (e) => {
+  // Studio overlays (command palette, shortcut sheet, export menu) own every
+  // key while open. This listener was registered before studio.js, so stand
+  // down here or Escape would exit edit mode underneath the open overlay.
+  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu')) return;
   const typing = e.target.isContentEditable ||
     /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '');
   const meta = e.metaKey || e.ctrlKey;
@@ -3056,6 +3124,7 @@ restoreBlocks();                                   // edits visible in present m
 applyPromotions();                                 // hide originals that were promoted (no dup)
 applyLayouts();                                    // apply each slide's persisted named layout
 applyKnobs();                                      // apply each slide's persisted knob values
+applySlideTitles();                                // apply persisted page titles
 restoreNotes();                                    // recreate persisted notes (hidden for audience)
 slides = liveSlides();
 loadHistory();                                     // undo/redo baseline (survives our reloads)
@@ -3192,6 +3261,15 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
         !!panel && panel.style.display === 'block' && inputs === parseKnobs(knobSlide).length,
         `${inputs}/${parseKnobs(knobSlide).length}`);
     } else t('knob console (no knobbed slide in this deck)', true, 'skipped');
+    const probeNote = document.createElement('aside');
+    probeNote.className = 'notes notes-editing';
+    probeNote.innerHTML = '<div class="notes-body">probe</div>';
+    liveSlides()[editIdx].appendChild(probeNote);
+    t('studio keeps speaker notes out of the canvas',
+      getComputedStyle(probeNote).display === 'none',
+      getComputedStyle(probeNote).display);
+    probeNote.remove();
+    t('studio mounts its notes editor in the inspector', !!document.getElementById('lcs-notes'));
   } catch (err) {
     t('suite ran without throwing', false, String(err && err.message || err));
   }
