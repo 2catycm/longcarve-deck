@@ -319,7 +319,8 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
   }
   html.editing { background: rgba(0,0,0,.35); }
   .edit-block.interactive { pointer-events:auto; }
-  html.editing .edit-block { outline:1px dashed rgba(56,189,248,.55); }
+  html.editing .edit-block { outline:1px dashed rgba(56,189,248,.40); outline-offset:2px; }
+  html.editing .edit-block.interactive:hover { outline-color: rgba(56,189,248,.75); }
   html.editing .edit-block.dragging { outline:2px solid var(--accent,#f0b429); }
   /* --- block SELECTION outline (PowerPoint-style). Editor-only chrome (this <style>
      is stripped on export), so selection never leaks into present/export. --- */
@@ -338,14 +339,15 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     border:none; background:rgba(0,0,0,.18); color:#0c1017; cursor:pointer;
     font-size:12px; line-height:1; padding:2px 5px; border-radius:4px; margin-left:2px;
   }
-  /* --- PowerPoint-style resize handles (8 grips: 4 corners + 4 edges). Only on the
-     interactive block in edit mode; data-editor-chrome -> stripped on export. --- */
+  /* --- PowerPoint-style resize handles (8 grips: 4 corners + 4 edges). Only the
+     SELECTED block shows grips; hover alone only highlights the outline.
+     data-editor-chrome -> stripped on export. --- */
   .eb-rs {
-    display:none; position:absolute; width:11px; height:11px; box-sizing:border-box;
-    background:var(--accent,#f0b429); border:1px solid #0c1017; border-radius:2px;
+    display:none; position:absolute; width:9px; height:9px; box-sizing:border-box;
+    background:#fff; border:1.5px solid var(--accent,#f0b429); border-radius:2px;
     z-index:7; touch-action:none;
   }
-  html.editing .edit-block.interactive > .eb-rs { display:block; }
+  html.editing .edit-block.eb-selected > .eb-rs { display:block; }
   .eb-rs-nw { top:-6px; left:-6px;                 cursor:nwse-resize; }
   .eb-rs-n  { top:-6px; left:50%; margin-left:-6px; cursor:ns-resize; }
   .eb-rs-ne { top:-6px; right:-6px;                cursor:nesw-resize; }
@@ -404,8 +406,26 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     border:1px solid var(--line,#263145); border-radius:5px; padding:2px 4px;
   }
 
-  /* --- speaker notes (edit mode): draggable + editable card --- */
-  html.editing aside.notes.notes-editing { position:relative; }
+  /* --- speaker notes (edit mode): floating card pinned to the slide's lower-left,
+     so the note label no longer sits inline on top of the authored content. The
+     aside itself stays in the DOM (hidden in present/export by theme.css); only the
+     edit-mode layout is overridden here, and this <style> is stripped on export. --- */
+  html.editing aside.notes {
+    position:absolute; left:22px; bottom:18px; max-width:64%;
+    max-height:38%; overflow:auto;
+    margin:0; padding:8px 10px;
+    background:rgba(12,16,23,.85); border:1px solid rgba(56,189,248,.25);
+    border-left:3px solid var(--accent-2,#38bdf8); border-radius:9px;
+    color:#e6edf7; font-size:12px; font-style:normal; line-height:1.5;
+    box-shadow:0 10px 28px rgba(0,0,0,.42); z-index:8;
+  }
+  html.editing aside.notes::-webkit-scrollbar { width:6px; }
+  html.editing aside.notes::-webkit-scrollbar-thumb { background:rgba(148,163,184,.4); border-radius:3px; }
+  html.editing aside.notes::before {
+    content:"备注"; margin-right:6px;
+    font:700 10px/1 ui-monospace,monospace; color:var(--accent-2,#38bdf8);
+  }
+  html.editing aside.notes.notes-editing { position:absolute; }
   html.editing aside.notes.notes-editing .notes-body {
     min-height:1.1em; cursor:text; outline:1px dotted rgba(56,189,248,.5); outline-offset:3px; border-radius:4px;
   }
@@ -2651,10 +2671,13 @@ function selectedInfo() {
   const model = s && s.blocks && s.blocks.find((b) => b.id === selectedBlockEl.dataset.bid);
   return model ? { slide, sid, model, el: selectedBlockEl } : null;
 }
-// Click to select: a click on a free block selects it, UNLESS the click lands in an
+// Click to select: a press on a free block selects it, UNLESS the press lands in an
 // active (contenteditable) text body — then it's a caret placement, leave it to native
 // text editing (precedence). Click on empty stage / authored content deselects.
-document.addEventListener('mousedown', (e) => {
+// Listened on pointerdown, not mousedown: attachDrag cancels pointerdown to start the
+// drag, which (per the Pointer Events spec) suppresses the compatibility mousedown —
+// a mousedown listener would never fire for real mouse/touch presses.
+document.addEventListener('pointerdown', (e) => {
   if (!editing) return;
   const blk = e.target.closest && e.target.closest('.edit-block');
   if (blk) {
@@ -2666,7 +2689,7 @@ document.addEventListener('mousedown', (e) => {
     selectBlock(blk);
     return;
   }
-  if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes')) return;
+  if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes, #lc-studio, #lc-selbar, #lcs-palette, .lcs-ctx-menu, .lcs-menu, #deck-knobs, #deck-xray, #deck-note')) return;
   clearSelection();
 }, true);
 
@@ -2721,6 +2744,94 @@ function pasteClipboard() {
   updateStage();
   return true;
 }
+// --- convenience ops shared by the Studio context menu / inspect panel ---------
+// Duplicate the selection: copy models, paste offset by a small delta, select the copy.
+function duplicateSelected() {
+  const info = selectedInfo();
+  if (!info) return false;
+  const slide = info.slide;
+  const sid = info.sid;
+  const s = store.slides[sid];
+  if (!s || !s.blocks) return false;
+  const srcEls = selectionEls();
+  const clones = srcEls.map((el) => {
+    const m = s.blocks.find((b) => b.id === el.dataset.bid);
+    if (!m) return null;
+    const copy = JSON.parse(JSON.stringify(m));
+    delete copy.id; delete copy.promoted;
+    copy.x = (m.x || 0) + 24; copy.y = (m.y || 0) + 24;
+    return { src: el, model: copy };
+  }).filter(Boolean);
+  if (!clones.length) return false;
+  clearExtraSel();
+  let first = null;
+  clones.forEach(({ model }) => {
+    model.id = nextId();
+    s.blocks.push(model);
+    const el = renderBlock(slide, sid, model);
+    if (!first) first = el; else toggleExtraSel(el);
+  });
+  if (first) selectBlock(first);
+  saveNow();
+  updateStage();
+  return true;
+}
+// Every free block on the active slide (DOM order).
+function blockElsOnActiveSlide() {
+  const slide = liveSlides()[editIdx];
+  if (!slide) return [];
+  return Array.from(slide.querySelectorAll('.edit-block'));
+}
+function selectAllBlocks() {
+  const els = blockElsOnActiveSlide();
+  if (!els.length) return false;
+  clearExtraSel();
+  selectBlock(els[0]);
+  els.slice(1).forEach((el) => toggleExtraSel(el));
+  return true;
+}
+// Tab / Shift+Tab: move the primary selection to the next/previous block on this slide.
+function cycleBlockSelection(dir) {
+  const els = blockElsOnActiveSlide();
+  if (els.length < 2) return false;
+  const cur = selectedBlockEl;
+  const i = cur ? els.indexOf(cur) : -1;
+  const next = els[(i + dir + els.length) % els.length];
+  clearExtraSel();
+  selectBlock(next);
+  return true;
+}
+// Match multi-selection width ('w') or height ('h') to the primary block's size.
+function equalSize(mode) {
+  const ctx = arrangeModels();
+  if (!ctx || ctx.items.length < 2) return;
+  const primary = ctx.items.find((i) => i.el === selectedBlockEl) || ctx.items[0];
+  const target = mode === 'w' ? primary.m.w || primary.el.offsetWidth : primary.m.h || primary.el.offsetHeight;
+  ctx.items.forEach((i) => { if (i === primary) return; if (mode === 'w') i.m.w = target; else i.m.h = target; });
+  ctx.items.forEach(({ el, m }) => {
+    if (m.w) el.style.width = m.w + 'px';
+    if (m.h) el.style.height = m.h + 'px';
+  });
+  saveNow();
+  updateStage();
+}
+// Apply a geometry patch {x,y,w,h} to the selected block from a numeric input.
+function setBlockGeom(info, patch) {
+  if (!info) return;
+  const m = info.model;
+  if (patch.x != null) m.x = Math.round(patch.x);
+  if (patch.y != null) m.y = Math.round(patch.y);
+  if (patch.w != null) m.w = Math.max(MIN_W, Math.round(patch.w));
+  if (patch.h != null) m.h = Math.max(MIN_H, Math.round(patch.h));
+  info.el.style.transform = `translate(${m.x || 0}px, ${m.y || 0}px)`;
+  if (m.w) info.el.style.width = m.w + 'px';
+  if (m.h) info.el.style.height = m.h + 'px';
+  saveNow();
+  updateStage();
+}
+function canUndo() { return editing && histIdx > 0; }
+function canRedo() { return editing && histIdx < history.length - 1; }
+function canPaste() { return !!clipboardModel; }
 
 // --- bounded undo/redo over deep-cloned STORE snapshots (edit-mode only) ---
 const HIST_MAX = 50;
@@ -2740,6 +2851,7 @@ function recordHistory() {              // called AFTER a mutating op has update
   if (history.length > HIST_MAX) history.shift();      // drop oldest
   histIdx = history.length - 1;
   persistHistory();
+  if (typeof window.__lcDeckStudio?.historyChanged === 'function') window.__lcDeckStudio.historyChanged();
 }
 function loadHistory() {
   try {
@@ -2814,12 +2926,14 @@ function undo() {
   histIdx--;
   restoreSnapshot(history[histIdx]);
   persistHistory();
+  if (typeof window.__lcDeckStudio?.historyChanged === 'function') window.__lcDeckStudio.historyChanged();
 }
 function redo() {
   if (!editing || histIdx >= history.length - 1) return;
   histIdx++;
   restoreSnapshot(history[histIdx]);
   persistHistory();
+  if (typeof window.__lcDeckStudio?.historyChanged === 'function') window.__lcDeckStudio.historyChanged();
 }
 
 
@@ -2837,6 +2951,14 @@ document.addEventListener('keydown', (e) => {
     if (k === 'c' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); copySelected(); return; }
     if (k === 'x' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); cutSelected(); return; }
     if (k === 'v' && clipboardModel) { e.preventDefault(); e.stopPropagation(); pasteClipboard(); return; }
+    if (k === 'd' && selectedBlockEl) { e.preventDefault(); e.stopPropagation(); duplicateSelected(); return; }
+    if (k === 'a') { e.preventDefault(); e.stopPropagation(); selectAllBlocks(); return; }
+  }
+  // Tab / Shift+Tab cycles the primary selection between blocks on this slide.
+  if (editing && !typing && !meta && e.key === 'Tab' && selectionEls().length) {
+    e.preventDefault(); e.stopPropagation();
+    cycleBlockSelection(e.shiftKey ? -1 : 1);
+    return;
   }
   if (editing && !typing && !meta && (e.key === 'Delete' || e.key === 'Backspace') && selectedBlockEl) {
     e.preventDefault(); e.stopPropagation(); deleteSelected(); return;
@@ -2891,6 +3013,19 @@ applyKnobs();                                      // apply each slide's persist
 restoreNotes();                                    // recreate persisted notes (hidden for audience)
 slides = liveSlides();
 loadHistory();                                     // undo/redo baseline (survives our reloads)
+
+// Automation / probe handle: module scope is not visible to page eval, so expose the
+// edit operations explicitly. Read-only for the deck model; mutations go through the
+// listed ops (they record history + persist like any UI action).
+window.__lcDeckEditor = {
+  liveSlides, selectedInfo, selectionEls, blockElsOnActiveSlide,
+  copySelected, cutSelected, pasteClipboard, duplicateSelected, deleteSelected,
+  bumpLayer, toggleLock, alignSelection, distributeSelection, equalSize,
+  selectAllBlocks, cycleBlockSelection, setBlockGeom,
+  canUndo, canRedo, canPaste, undo, redo, addBlock,
+  showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
+  get store() { return store; }, get editIdx() { return editIdx; },
+};
 
 if (sessionStorage.getItem(RESUME_KEY) === '1') {  // resume edit mode after import reload
   sessionStorage.removeItem(RESUME_KEY);
@@ -2952,6 +3087,31 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
     clearExtraSel(); selectBlock(b.el); toggleLock();
     t('lock flag set + reflected on the element',
       b.m.locked === true && b.el.classList.contains('eb-locked'));
+
+    // --- convenience ops: duplicate / select-all / equal-size / numeric geometry ---
+    clearExtraSel(); selectBlock(a.el);
+    const ax = a.m.x, ay = a.m.y;
+    duplicateSelected();
+    const dupInfo = selectedInfo();
+    t('duplicateSelected makes an offset copy',
+      !!dupInfo && dupInfo.model.x === ax + 24 && dupInfo.model.y === ay + 24,
+      `${dupInfo && dupInfo.model.x}/${dupInfo && dupInfo.model.y}`);
+    selectAllBlocks();
+    t('selectAllBlocks selects every block on the slide', selectionEls().length === 3,
+      String(selectionEls().length));
+    equalSize('w');
+    const ws = selectionEls().map((el) =>
+      slideStoreBySid(sid).blocks.find((x) => x.id === el.dataset.bid).w);
+    t('equalSize matches width to the primary', ws.every((w) => w === ws[0]), JSON.stringify(ws));
+    setBlockGeom(selectedInfo(), { x: 50, y: 60, w: 220, h: 110 });
+    const gi = selectedInfo();
+    t('geom input writes x/y/w/h on the model',
+      gi.model.x === 50 && gi.model.y === 60 && gi.model.w === 220 && gi.model.h === 110,
+      `${gi.model.x}/${gi.model.y}/${gi.model.w}/${gi.model.h}`);
+    t('history can undo after a mutation', canUndo(), `histIdx=${histIdx}`);
+    const beforeUndo = histIdx;
+    undo();
+    t('undo steps back in the history stack', histIdx === beforeUndo - 1, `${beforeUndo}->${histIdx}`);
 
     const knobSlide = liveSlides().find((s) => s.dataset.knobs);
     if (knobSlide) {

@@ -136,12 +136,12 @@
         </div>
         <div class="lcs-actions">
           <button class="lcs-btn quiet" data-act="undo" title="撤销 (Ctrl/Cmd+Z)">↶</button>
-          <button class="lcs-btn quiet" data-act="redo" title="重做 (Ctrl/Cmd+Shift+Z)">↷</button>
+          <button class="lcs-btn quiet" data-act="redo" title="重做 (Ctrl/Cmd+Shift+Z / Ctrl+Y)">↷</button>
           <span class="lcs-divider"></span>
-          <button class="lcs-btn" data-act="palette" title="命令面板">⌘K <span class="lcs-kbd">命令</span></button>
-          <button class="lcs-btn" data-act="insert">＋ 插入</button>
-          <button class="lcs-btn primary" data-act="present">▶ 放映</button>
-          <button class="lcs-btn" data-act="export">导出</button>
+          <button class="lcs-btn" data-act="palette" title="命令面板 (Ctrl/Cmd+K)">⌘K <span class="lcs-kbd">命令</span></button>
+          <button class="lcs-btn" data-act="insert" title="插入版式或组件">＋ 插入</button>
+          <button class="lcs-btn primary" data-act="present" title="进入放映 (E)">▶ 放映</button>
+          <button class="lcs-btn" data-act="export" title="导出 HTML / JSON / PDF">导出</button>
           <button class="lcs-btn quiet" data-act="exit" title="退出编辑 (E)">退出</button>
         </div>
       </header>
@@ -158,7 +158,7 @@
 
       <main class="lcs-stage">
         <div class="lcs-stage-label" id="lcs-stage-label"></div>
-        <div class="lcs-stage-hint">拖动元素到任意位置 · 方向键微调 · Shift 多选</div>
+        <div class="lcs-stage-hint">拖动定位 · 方向键微调 · Shift 多选 · Tab 切换选中 · 右键块打开菜单 · Ctrl/Cmd+滚轮缩放</div>
       </main>
 
       <aside class="lcs-right">
@@ -210,11 +210,12 @@
         <span><b id="lcs-bottom-slide">1 / 1</b> · <span id="lcs-bottom-layout">默认</span></span>
         <span class="grow"></span>
         <span class="lcs-zoom">
-          <button data-act="zoom-out" title="缩小舞台">−</button>
-          <span id="lcs-zoom-label">适应</span>
-          <button data-act="zoom-in" title="放大舞台">＋</button>
+          <button data-act="zoom-out" title="缩小舞台 (Ctrl/Cmd+滚轮)">−</button>
+          <span id="lcs-zoom-label" title="舞台缩放">适应</span>
+          <button data-act="zoom-in" title="放大舞台 (Ctrl/Cmd+滚轮)">＋</button>
+          <button data-act="zoom-fit" title="恢复适应窗口">⌂</button>
         </span>
-        <span>E 退出 · ⌘K 命令 · H 帮助</span>
+        <span>E 退出 · ⌘K 命令 · Del 删除 · Ctrl+D 复制一份 · H 帮助</span>
       </footer>
     `;
     document.body.appendChild(shell);
@@ -254,8 +255,9 @@
       exit: () => exitToPresent(),
       export: () => openExportMenu(b),
       'new-slide': () => { addSlide(); sync(); },
-      'zoom-in': () => nudgeStageZoom(.05),
-      'zoom-out': () => nudgeStageZoom(-.05),
+      'zoom-in': () => nudgeStageZoom(.08),
+      'zoom-out': () => nudgeStageZoom(-.08),
+      'zoom-fit': () => resetStageZoom(),
     };
     (actions[act] || (() => {}))();
   }
@@ -521,30 +523,50 @@
     if (!host) return;
     const info = selectedInfo();
     if (!info) {
-      host.innerHTML = `<div class="lcs-empty">没有选中自由块。点幻灯片里的自由块（虚线框）后，这里会出现位置、尺寸与层叠操作。<br><br>要改正文，直接双击文字；要加组件，用左侧「插入」。</div>`;
+      host.innerHTML = `<div class="lcs-empty">没有选中自由块。点幻灯片里的自由块（虚线框）后，这里会出现位置、尺寸与层叠操作。<br><br>要改正文，直接双击文字；要加组件，用右侧「插入」。</div>`;
       hideSelbar();
       return;
     }
     const m = info.model;
+    const selCount = selectionEls().length;
+    const num = (v) => Math.round(v || 0);
+    const field = (key, label, value) => `
+      <label class="lcs-geom"><span>${label}</span>
+        <input type="number" step="1" min="0" data-g="${key}" value="${num(value)}" aria-label="${label}">
+      </label>`;
     host.innerHTML = `
-      <div class="lcs-inspect-row"><b>类型</b><span>${escapeHtml(m.type || 'html')}</span></div>
+      <div class="lcs-inspect-row"><b>类型</b><span>${escapeHtml(m.type || 'html')}${selCount > 1 ? ` · 已选 ${selCount} 块` : ''}</span></div>
       <div class="lcs-inspect-row"><b>块 id</b><span>${escapeHtml(m.id || '')}</span></div>
-      <div class="lcs-inspect-row"><b>位置</b><span>x ${Math.round(m.x || 0)} · y ${Math.round(m.y || 0)}</span></div>
-      <div class="lcs-inspect-row"><b>尺寸</b><span>${Math.round(m.w || 0)} × ${Math.round(m.h || 0)}</span></div>
+      <div class="lcs-geom-grid">
+        ${field('x', 'X', m.x)}${field('y', 'Y', m.y)}
+        ${field('w', '宽', m.w)}${field('h', '高', m.h)}
+      </div>
       <div class="lcs-inspect-row"><b>锁定</b><span>${m.locked ? '是' : '否'}</span></div>
       <div class="lcs-inspect-actions">
         <button class="lcs-btn" data-sact="front">置顶</button>
         <button class="lcs-btn" data-sact="back">置底</button>
         <button class="lcs-btn" data-sact="lock">${m.locked ? '解锁' : '锁定'}</button>
-        <button class="lcs-btn" data-sact="dup">复制</button>
+        <button class="lcs-btn" data-sact="dup">复制一份</button>
         <button class="lcs-btn" data-sact="delete" style="grid-column:1/-1;color:var(--lcs-danger)">删除选中块</button>
       </div>`;
+    host.querySelectorAll('[data-g]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const cur = selectedInfo();
+        if (!cur) return;
+        const patch = {};
+        const g = inp.dataset.g;
+        const v = parseInt(inp.value, 10);
+        if (isFinite(v)) patch[g] = v;
+        setBlockGeom(cur, patch);
+        updateInspect();
+      });
+    });
     host.querySelectorAll('[data-sact]').forEach((b) => {
       b.addEventListener('click', () => {
         const a = b.dataset.sact;
         if (a === 'front' || a === 'back') bumpLayer(a);
         else if (a === 'lock') toggleLock();
-        else if (a === 'dup') { copySelected(); setTimeout(() => pasteClipboard(), 0); }
+        else if (a === 'dup') duplicateSelected();
         else if (a === 'delete') deleteSelected();
         sync();
       });
@@ -561,9 +583,9 @@
       <button data-sb="back" title="置于底层">置底</button>
       <span class="sep"></span>
       <button data-sb="lock" title="锁定/解锁">锁定</button>
-      <button data-sb="dup" title="复制">复制</button>
+      <button data-sb="dup" title="复制一份 (Ctrl+D)">复制一份</button>
       <span class="sep"></span>
-      <button data-sb="delete" class="danger" title="删除">删除</button>`;
+      <button data-sb="delete" class="danger" title="删除 (Del)">删除</button>`;
     document.body.appendChild(selbar);
     selbar.addEventListener('click', (e) => {
       const b = e.target.closest('[data-sb]');
@@ -571,7 +593,7 @@
       const a = b.dataset.sb;
       if (a === 'front' || a === 'back') bumpLayer(a);
       else if (a === 'lock') toggleLock();
-      else if (a === 'dup') { copySelected(); setTimeout(() => pasteClipboard(), 0); }
+      else if (a === 'dup') duplicateSelected();
       else if (a === 'delete') deleteSelected();
       sync();
     });
@@ -654,15 +676,22 @@
 
   function openPalette() {
     if (!palette) buildPalette();
+    closeCtxMenu();
     palette.classList.add('open');
     const input = $('#lcs-palette-input', palette);
     if (input) { input.value = ''; renderPalette(''); input.focus(); }
   }
 
-  function closePalette() { if (palette) palette.classList.remove('open'); }
+  function closePalette() {
+    if (!palette) return;
+    palette.classList.remove('open');
+    const input = $('#lcs-palette-input', palette);
+    if (input && document.activeElement === input) input.blur();  // else later keys still count as typing
+  }
 
   function openExportMenu(anchor) {
     closeMenu();
+    closeCtxMenu();
     menu = el('div', 'lcs-menu');
     menu.dataset.editorChrome = '1';
     menu.innerHTML = `
@@ -705,23 +734,125 @@
   }
 
   // -------------------------------------------------------------------------
+  // block context menu (right-click a free block: clipboard / arrange / align)
+  // -------------------------------------------------------------------------
+  let ctxMenu = null;
+  function buildCtxMenu() {
+    if (ctxMenu) return;
+    ctxMenu = el('div', 'lcs-ctx-menu');
+    ctxMenu.dataset.editorChrome = '1';
+    document.body.appendChild(ctxMenu);
+    document.addEventListener('pointerdown', (e) => {
+      if (ctxMenu && ctxMenu.classList.contains('show') && !ctxMenu.contains(e.target)) closeCtxMenu();
+    }, true);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeCtxMenu(); }, true);
+    window.addEventListener('scroll', closeCtxMenu, true);
+    window.addEventListener('wheel', closeCtxMenu, true);
+  }
+  function openCtxMenu(x, y) {
+    buildCtxMenu();
+    closeMenu();
+    closePalette();
+    const info = selectedInfo();
+    const multi = selectionEls().length > 1;
+    const locked = info && info.model.locked;
+    const items = [
+      { label: '剪切', kbd: 'Ctrl+X', run: () => cutSelected(), disabled: !info },
+      { label: '复制', kbd: 'Ctrl+C', run: () => copySelected(), disabled: !info },
+      { label: '粘贴', kbd: 'Ctrl+V', run: () => pasteClipboard(), disabled: !canPaste() },
+      { label: '复制一份', kbd: 'Ctrl+D', run: () => duplicateSelected(), disabled: !info },
+      { label: '删除', kbd: 'Del', danger: true, run: () => deleteSelected(), disabled: !info },
+      'sep',
+      { label: '置于顶层', run: () => bumpLayer('front'), disabled: !info },
+      { label: '置于底层', run: () => bumpLayer('back'), disabled: !info },
+      { label: locked ? '解锁' : '锁定', run: () => toggleLock(), disabled: !info },
+      'sep',
+      { label: '左对齐', run: () => alignSelection('left') },
+      { label: '水平居中', run: () => alignSelection('hcen') },
+      { label: '右对齐', run: () => alignSelection('right') },
+      { label: '顶对齐', run: () => alignSelection('top') },
+      { label: '垂直居中', run: () => alignSelection('vcen') },
+      { label: '底对齐', run: () => alignSelection('bottom') },
+      'sep',
+      { label: '等宽', run: () => equalSize('w'), disabled: !multi },
+      { label: '等高', run: () => equalSize('h'), disabled: !multi },
+    ];
+    ctxMenu.innerHTML = '';
+    items.forEach((it) => {
+      if (it === 'sep') { ctxMenu.appendChild(el('hr')); return; }
+      const b = el('button');
+      if (it.disabled) b.disabled = true;
+      if (it.danger) b.classList.add('danger');
+      b.innerHTML = `<span>${escapeHtml(it.label)}</span>${it.kbd ? `<small>${it.kbd}</small>` : ''}`;
+      b.addEventListener('click', () => {
+        if (b.disabled) return;
+        closeCtxMenu();
+        it.run();
+        sync();
+      });
+      ctxMenu.appendChild(b);
+    });
+    ctxMenu.classList.add('show');
+    const r = ctxMenu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(window.innerWidth - r.width - 8, x));
+    const top = Math.max(8, Math.min(window.innerHeight - r.height - 8, y));
+    ctxMenu.style.left = left + 'px';
+    ctxMenu.style.top = top + 'px';
+  }
+  function closeCtxMenu() { if (ctxMenu) ctxMenu.classList.remove('show'); }
+
+  document.addEventListener('contextmenu', (e) => {
+    if (!document.documentElement.classList.contains('lc-studio-on')) return;
+    const t = e.target;
+    if (!t.closest) return;
+    // keep native menu over shell chrome, floating panels and text editors
+    if (t.closest('#lc-studio, #lc-selbar, #lcs-palette, .lcs-menu, .lcs-ctx-menu, #deck-blockedit, #deck-xray, #deck-note, #deck-knobs')) return;
+    if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
+    const blk = t.closest('.edit-block');
+    if (!blk) return;                       // empty stage: leave the native menu alone
+    e.preventDefault();
+    if (!blk.classList.contains('eb-selected')) { clearExtraSel(); selectBlock(blk); }
+    openCtxMenu(e.clientX, e.clientY);
+  }, true);
+
+  // -------------------------------------------------------------------------
   // stage zoom (editor's updateStage owns fit; this nudges the stage scale)
   // -------------------------------------------------------------------------
   let stageBoost = 1;
+  let zoomIdx = -1;
+  function applyZoomLabel() {
+    const label = $('#lcs-zoom-label', shell);
+    if (label) label.textContent = stageBoost === 1 ? '适应' : Math.round(stageBoost * 100) + '%';
+  }
   function nudgeStageZoom(delta) {
-    stageBoost = Math.max(.75, Math.min(1.25, stageBoost + delta));
     const slide = currentSlide();
     if (!slide) return;
+    const old = stageBoost;
+    stageBoost = Math.max(.5, Math.min(2, Math.round(stageBoost * 100) / 100 + delta));
+    const factor = stageBoost / old;
     // updateStage() writes a transform; apply a second scale around the stage
     // centre without touching content fit. It is a presentational nudge only.
-    const base = slide.style.transform.match(/scale\\(([\\d.]+)\\)/);
+    const base = slide.style.transform.match(/scale\(([\d.]+)\)/);
     if (base) {
-      const s = parseFloat(base[1]) * stageBoost;
-      slide.style.transform = slide.style.transform.replace(/scale\\([\\d.]+\\)/, `scale(${s})`);
+      const s = Math.min(4, parseFloat(base[1]) * factor);
+      slide.style.transform = slide.style.transform.replace(/scale\([\d.]+\)/, `scale(${s})`);
     }
-    const label = $('#lcs-zoom-label', shell);
-    if (label) label.textContent = Math.round(stageBoost * 100) + '%';
+    applyZoomLabel();
   }
+  function resetStageZoom() {
+    stageBoost = 1;
+    updateStage();
+    applyZoomLabel();
+  }
+  // Ctrl/Cmd + wheel zooms the stage; plain wheel does nothing in edit mode.
+  document.addEventListener('wheel', (e) => {
+    if (!document.documentElement.classList.contains('lc-studio-on')) return;
+    if (!e.ctrlKey && !e.metaKey) return;
+    const stage = shell && shell.querySelector('.lcs-stage');
+    if (stage && !stage.contains(e.target)) return;
+    e.preventDefault();
+    nudgeStageZoom(e.deltaY < 0 ? .08 : -.08);
+  }, { passive: false });
 
   // -------------------------------------------------------------------------
   // storage adapter (serve.py is the authority; file:// stays file-only)
@@ -787,6 +918,13 @@
     const [state, label] = saveLabel();
     const save = $('#lcs-save', shell);
     if (save) { save.className = 'lcs-save ' + state; save.textContent = label; }
+    // undo/redo reflect the history stack; disabled when nothing to revert
+    const undoBtn = shell.querySelector('[data-act="undo"]');
+    const redoBtn = shell.querySelector('[data-act="redo"]');
+    if (undoBtn) undoBtn.disabled = !canUndo();
+    if (redoBtn) redoBtn.disabled = !canRedo();
+    // zoom follows the active slide: a freshly shown slide starts at "fit"
+    if (editIdx !== zoomIdx) { zoomIdx = editIdx; stageBoost = 1; updateStage(); applyZoomLabel(); }
     buildThumbs(false);
     updateThemes();
     updateLayouts();
@@ -826,6 +964,15 @@
     updateInspect();
   }
 
+  function historyChanged() {
+    if (!shell || !document.documentElement.classList.contains('lc-studio-on')) return;
+    const u = shell.querySelector('[data-act="undo"]');
+    const r = shell.querySelector('[data-act="redo"]');
+    if (u) u.disabled = !canUndo();
+    if (r) r.disabled = !canRedo();
+    updateInspect();
+  }
+
   function themeChanged() {
     if (!shell) return;
     updateThemes();
@@ -859,7 +1006,7 @@
     if (!on && document.documentElement.classList.contains('lc-studio-on')) setEditing(false);
   }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
-  window.__lcDeckStudio = { setEditing, sync, selectionChanged, themeChanged };
+  window.__lcDeckStudio = { setEditing, sync, selectionChanged, themeChanged, historyChanged };
   window.__lcDeckStudioVersion = 2;
 
   // If the editor booted straight into edit mode (session resume / ?selftest),
