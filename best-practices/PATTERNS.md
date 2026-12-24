@@ -1,6 +1,9 @@
 # 页型模板
 
 复制片段改内容即可。每个片段都遵守总纲:标题写结论、`.takeaway` 收口、引文跟在断言后面。
+引文优先写 `data-cite-key` 并在 `<deck>/cites.toml` 登记一次（`pdf` + `page` 或 `q="原句"`），
+构建期自动变成可点原文证据；论文原图用 `<img data-paper-src="paper.pdf#page=3&clip=5,30,90,40">`，
+不要手截。见 `CITATION.md`。
 
 ## Q 页 —— 提问 → 候选答案被否 → 真正答案
 
@@ -12,9 +15,9 @@
   <div class="q fragment"><strong>候选答案:</strong>"把过滤规则调细一点不就行了?"</div>
   <ul>
     <li class="fragment">❌ 被否:过滤本质是<em>二元决策</em>——整篇留或整篇丢
-      <span class="cite" data-cite-src="paper.pdf#page=3&clip=5,32,90,30">[§2]</span></li>
+      <span class="cite" data-cite-key="paper-2">[§2]</span></li>
     <li class="fragment">❌ 被否:规则再细也覆盖不了 instance-level 的差异
-      <span class="cite" data-cite-src="paper.pdf#page=1">[§1]</span></li>
+      <span class="cite" data-cite-key="paper-1">[§1]</span></li>
   </ul>
   <div class="kpi fragment">
     <span class="kpi-num">✂️</span>
@@ -37,7 +40,7 @@
          style="max-height:56vh;max-width:88%;border-radius:10px;border:1px solid var(--line)">
   </div>
   <p class="takeaway">👉 示意(自绘):输出量随<em>改动量</em>而非文档长度增长
-    <span class="cite" data-cite-src="paper.pdf#page=1">[§1, A.2]</span></p>
+    <span class="cite" data-cite-key="paper-1">[§1, A.2]</span></p>
 </section>
 ```
 

@@ -31,6 +31,9 @@ VENDOR = ENGINE / "vendor"
 NODE = ENGINE / "node_modules"
 DIST = ENGINE / "dist"          # Vite output: dist/deps.js (see vite.config.js)
 
+sys.path.insert(0, str(ENGINE / "tools"))
+import cite_find  # noqa: E402  (shared citator: cites.toml / data-cite-q -> data-cite-src)
+
 # Where each third-party asset comes from. npm是首选（版本写在 package.json,
 # 跟着上游生态走）；vendor/ 只是离线归档的兜底,让一台没有 node_modules 的机器
 # 仍然构建得出同一份 HTML。
@@ -363,6 +366,60 @@ def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# PAPER FIGURES — crop a region of a PDF straight into an <img> at build time
+# ---------------------------------------------------------------------------
+# Authoring:  <img data-paper-src="paper.pdf#page=3&clip=5,30,90,40" alt="…">
+# (clip optional = whole page; the PDF is looked up like data-cite-src: assets/
+# first, then deck.toml [cite] pdf_dir). build.py renders/crops with the same
+# pdftoppm+PIL path and cache as cite evidence and writes the data: URI into
+# src=; runtime image-card / laser zoom work on it like on any other <img>.
+# This is what "把论文原图裁进页面" means in best-practices — no external
+# screenshot tooling, no manual crop rectangles.
+_PAPER_IMG = re.compile(r'<img\b[^>]*?\bdata-paper-src="([^"]+)"[^>]*>', re.S)
+
+
+def paper_figures(deck_dir: Path, cfg: dict, body_list):
+    pdf_dirs = [deck_dir / "assets"]
+    if cfg.get("_cite_pdf_dir"):
+        pdf_dirs.append((deck_dir / cfg["_cite_pdf_dir"]).resolve())
+    cache = deck_dir / "assets" / "cite-cache"
+    done = {}
+
+    def repl_tag(m):
+        tag, spec = m.group(0), m.group(1)
+        parsed = _parse_cite_src(spec)
+        if not parsed:
+            print(f"WARNING: malformed data-paper-src {spec!r} "
+                  "(want file.pdf#page=N[&clip=l,t,w,h]) — skipped")
+            return tag
+        name, page, clip = parsed
+        pdf = next((d / name for d in pdf_dirs if (d / name).exists()), None)
+        if pdf is None:
+            print(f"WARNING: data-paper-src {name} not in {[str(d) for d in pdf_dirs]} — skipped")
+            return tag
+        if spec not in done:
+            img = cache / _cite_cache_key("paper", spec)
+            if not img.exists() and not _render_pdf_page(pdf, page, clip, img):
+                done[spec] = None
+            else:
+                done[spec] = ("data:image/jpeg;base64,"
+                              + base64.b64encode(img.read_bytes()).decode("ascii"))
+                print(f"paper figure (pdf): {name} p{page}"
+                      + (f" clip={clip}" if clip else "")
+                      + f"  [{img.stat().st_size // 1024}KB]")
+        uri = done[spec]
+        if not uri:
+            return tag
+        if re.search(r'\bsrc\s*=\s*"[^"]*"', tag):
+            return re.sub(r'(\bsrc\s*=\s*")[^"]*(")',
+                          lambda mm: mm.group(1) + uri + mm.group(2), tag, count=1)
+        return tag.replace("<img", '<img src="' + uri + '"', 1)
+
+    out = [_PAPER_IMG.sub(repl_tag, b) for b in body_list]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # DECK PLUGIN REGISTRY — one catalog, two hosts
 # ---------------------------------------------------------------------------
 # Deck does NOT own a second store. It reads the same project `plugins/catalog.json`
@@ -601,6 +658,34 @@ def build(deck_dir: Path, *, pages_url: str | None = None, release: str | None =
         print(f"inlined section: sections/{f.name}")
     if not fragments:
         print(f"note: no sections/*.html under {deck_dir} — building the title slide only")
+
+    # Cite evidence 2.0 — resolve authors' low-burden写法 into canonical specs:
+    #   data-cite-key="k"    → cites.toml [k] (pdf+q / pdf+page / img)
+    #   data-cite-q="…" data-cite-pdf="x.pdf"  → search the sentence now
+    #   class="cite" whose text equals a registry label → auto-bound
+    # Resolution happens here so the deck source stays clean and the built file
+    # only carries ready-to-render data-cite-src/img specs.
+    registry = cite_find.load_registry(deck_dir)
+    pdf_dirs = [deck_dir / "assets"]
+    if cfg.get("_cite_pdf_dir"):
+        pdf_dirs.append((deck_dir / cfg["_cite_pdf_dir"]).resolve())
+    if registry or any(("data-cite-key=" in b or "data-cite-q=" in b) for b in body):
+        agg = {"resolved": 0, "labelled": 0, "errors": []}
+        new_body = []
+        for b in body:
+            nb, st = cite_find.expand_cites_html(b, registry, pdf_dirs, deck_dir)
+            new_body.append(nb)
+            agg["resolved"] += st["resolved"]
+            agg["labelled"] += st["labelled"]
+            agg["errors"] += st["errors"]
+        body = new_body
+        if agg["resolved"]:
+            print(f"cites: resolved {agg['resolved']} cite(s) from cites.toml / data-cite-q"
+                  + (f" ({agg['labelled']} auto-bound by label)" if agg["labelled"] else ""))
+        for err in agg["errors"]:
+            print(f"WARNING: cite: {err}")
+
+    body = paper_figures(deck_dir, cfg, body)
 
     # deck.inline_assets = true — embed local <img src="assets/..."> references as
     # data: URIs so the built index.html is one portable file (double-click,

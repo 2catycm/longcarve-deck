@@ -12,6 +12,7 @@ talks/<date>-<topic>/
 ├── BRIEF.md         # 本场目标、受众、时长、什么算讲成功
 ├── OUTLINE.md       # 问题驱动的大纲（先列研究问题，再填论据）
 ├── SOURCES.md       # 一手论文（citekey）、图表 ↔ 文件名映射、本场引用缩写
+├── cites.toml       # （强烈鼓励）引文登记表：[键] → pdf + page/q，正文 data-cite-key 引用
 ├── sections/*.html  # 内容片段，按文件名排序拼接
 ├── assets/          # 图片等相对资源，随 index.html 一起分发（deck.inline_assets = true 时改嵌为 data: URI）
 └── index.html       # 构建产物
@@ -71,17 +72,32 @@ class，而是走固定舞台：`python3 tools/pptx_to_thu_ppt.py source.pptx --
 
 - 所有坐标是 1280×720 画布上的 px（= pptx EMU ÷ 9525），由 `x-stage.css` + `deck.js §17` 整体等比缩放并居中；窗口不是 16:9 时两侧 / 上下留白。
 - 版式层的静态装饰（页眉带、底栏、校徽、校名、页码）在转换时抄进每一页；页码里的 `slidenum` 域换成当前页序。
-- 出处行带 `class="cite thu-t"`，满足「每页至少一条在文引用」；主题已把 `.cite` 的等宽 `.62em` 外观改回继承，纯作来源标注用。
+- 出处行带 `class="cite thu-t thu-src"`，满足「每页至少一条在文引用」；主题已把 `.cite` 的等宽 `.62em` 外观改回继承，纯作来源标注用。
+- 想把出处行里的某段变成**可点引文**：在行内放 `<span class="cite" data-cite-key="…">那段文字</span>`（或 `data-cite-q`）。`thu-src` 是列向 flex 容器，混排的 span 必须被一个块级子元素包住——`deck.js` 启动时会给含子元素的 `.thu-src` 自动包一层 `.thu-src-line`，转换器/手写稿也可以直接写这一层；主题只加一条细虚线作提示，不改变原稿行宽行高。
 - 文字框不换行（对应 pptx 的 `wrap="none"`）；一个文本框多段 → 多个 `<p>`，段内混排 → `<span>` 覆盖。表格与图表都由转换器写成静态 HTML / SVG，不依赖运行时脚本。
 - 该主题是复刻用途：内容改动请改 pptx 后重跑转换器，或在生成的 HTML 上直接改内联坐标；不要指望 autofit 或命名布局接管。
 - 导出回 pptx：`python3 tools/thu_ppt_to_pptx.py --deck <deck-dir>` 把同样的结构映射回原生 OOXML（矩形/图片/文本框/表格/图表 SVG+PNG/备注页，页码为 slidenum 域），视觉与原始 pptx 一致；`--charts png` 只嵌栅格图，`--no-notes` 略过备注。
 - 线上版：`deck.toml` 的 `pages_url` + 仓库里 `pages/<deck>/` 目录 + `.github/workflows/pages.yml`（模板 `templates/pages.yml`）把 deck 部署到 GitHub Pages；单文件 `index.html` 打开时自动比对 `<pages_url>/latest.json` 的 release，线上更新就切到线上播放，否则用本地内容。
 
-## 硬规则一：每页至少一条在文引用
+## 硬规则一：每页至少一条在文引用，且引文要能点开看到原文
 
 `<span class="cite">[来源, 定位]</span>`，定位精确到 §/Eq./Table/Fig./页码。
 优先**一手 PDF**；若某条论断只来自二手解读，必须标 `; verify` 提醒回原文核对
 （例：`[某解读; verify]`）。来源缩写在本场 `SOURCES.md` 里约定。
+
+**鼓励做到「可点引文」**（本框架区别于静态 PPT 的核心特性）：每条在文引用最好能点开弹
+出原文截图（整页或原句裁片）。低负担写法（按推荐顺序）：
+
+- `cites.toml` 登记 `[键]`（`pdf="x.pdf"` + `page=N` 或 `q="原句"`），正文写
+  `<span class="cite" data-cite-key="键">[来源 §x]</span>`；同一来源多页复用只写一次。
+- 就地写 `<span class="cite" data-cite-pdf="x.pdf" data-cite-q="原句">[来源 §x]</span>`，
+  构建期自动搜页码、算 clip。
+- 登记条目有 `label="[来源 §x]"` 时，纯 `<span class="cite">[来源 §x]</span>` 自动绑定。
+- 只有需要精确控制区域时才手写 `data-cite-src="x.pdf#page=N&clip=l,t,w,h"` 或 `data-cite-img="…"`。
+
+PDF 查找顺序：`<deck>/assets/` → `deck.toml` 的 `[cite] pdf_dir`。构建期渲染并内嵌证据；
+写错键 / 搜不到原句会 `WARNING`，`--verify` 报坏引文。运行时可点引文带虚线，裸鼠标直接点即可
+弹证据卡（无需激光笔）。论文原图也走构建期裁切：`<img data-paper-src="x.pdf#page=N&clip=…">`。
 
 ## 硬规则二：一页一条信息
 

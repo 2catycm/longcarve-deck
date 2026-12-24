@@ -132,6 +132,27 @@ html[data-theme="thu-ppt"] .cite {
   vertical-align: baseline;
 }
 
+/* A source line is a column-flex box (thu-t). Mixed text + inline cite spans
+   would each become separate flex items and stack vertically, so the source
+   text must live inside ONE block child; deck.js wraps it automatically when
+   absent, and the converter/decks may emit it directly. */
+html[data-theme="thu-ppt"] .thu-src > .thu-src-line { display: block; }
+
+/* clickable cites inside a source line: keep the original artwork's metrics
+   (no ¶ mark, no line-height / width change); a thin dotted underline is the
+   only affordance, solid on hover. Clicking one opens the evidence card. */
+html[data-theme="thu-ppt"] .thu-src .cite-evid {
+  border-bottom: 1px dotted #9a8cae;
+  cursor: pointer;
+  text-shadow: none;
+}
+html[data-theme="thu-ppt"] .thu-src .cite-evid::after { content: none; margin: 0; }
+html[data-theme="thu-ppt"] .thu-src .cite-evid:hover,
+html[data-theme="thu-ppt"] .thu-src .cite-evid.cite-active {
+  border-bottom: 1px solid var(--thu-purple);
+  text-shadow: none;
+}
+
 /* ---------- tables (pptx a:tbl replica) ---------- */
 html[data-theme="thu-ppt"] .thu-table {
   position: absolute;

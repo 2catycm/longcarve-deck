@@ -7,8 +7,26 @@
 
 - `PATTERNS.md` — 页型模板与可复制的 HTML 片段(Q 页 / 演示页 / 图页 / 对照页……)
 - `NAVIGATION.md` — 两种讲法(聚焦式 / 动画式)的取舍与键位设计
-- `CITATION.md` — 引文如何对应到 PDF 具体片段(`cite_find.py` + 交稿前体检)
+- `CITATION.md` — 引文如何点开就看到 PDF 原文（`cites.toml` / `data-cite-q` 低负担写法 + 交稿前体检）
 - `DEMOS.md` — 复杂机制做成交互演示的三种形态 + 可运行参照
+
+## 长卷鼓励使用的特性（做讲稿时逐项对照，不是选修）
+
+这些是 longcarve 相对静态 PPT 的护城河；做新讲稿时优先用起来。每一项都尽量做到**作者侧零负担**：
+能让 `build.py` 自动做的，就不要手算、手截、手抄。
+
+1. **可点引文 → 原文截图（最鼓励，必做）**：每条在文引用点一下弹原文佐证卡（PDF 整页或原句裁片），
+   **裸鼠标直接点**，不必拿激光笔。作者只需在 `cites.toml` 登记 `[键]`（`pdf` + `page` 或 `q="原句"`），
+   正文写 `<span class="cite" data-cite-key="键">[来源 §x]</span>`；或就地 `data-cite-pdf` + `data-cite-q`。
+   别手算 `clip` 百分比。见 `CITATION.md`。
+2. **论文原图直接裁进页面**：`<img data-paper-src="论文.pdf#page=N&clip=l,t,w,h">`，构建期裁好内嵌；
+   `clip` 可省（整页）。别用截图工具手动裁。
+3. **聚焦式讲法 spotlight**：默认推荐，一进页全在，点哪条亮哪条（`fragments = "spotlight"`）。
+4. **页内交互演示 LCDemo**：机制 / 数据用 slider、step-through 真演一遍，讲者端与观众窗口同步。
+5. **图片卡缩放**：讲图时（激光笔 `L`）点图放大成卡片，局部缩放同步给观众。
+6. **讲者备注 + 演讲者台**：每页 `<aside class="notes">`，`P` 打开带下一页预览与计时的控制台。
+7. **版面门禁**：`?audit=1` 量渲染后的溢出 / 字号 / 重叠；`qa_smoke.py` 一键三遍自检。
+8. **单文件离线**：`index.html` 双击即开，引文证据与图片全部内嵌，可直接邮件/归档。
 
 ## 0. 默认值(不要每次重新决定)
 
@@ -17,7 +35,9 @@
 | 主题 | **雕龍 longcarve** | `deck.toml` 不写 `theme` 时 build.py 自动用它 |
 | 片段行为 | `fragments = "spotlight"` | 一进页全部可见,点哪条聚焦哪条 |
 | 自检 | `qa_smoke.py --deck <场次>` | 15/15 才算能上台 |
-| 引文 | 每条断言跟着 `.cite` | 二手来源必须标 `; verify` |
+| 引文 | 每条断言跟着 `.cite`，**且可点开看原文** | 登记 `cites.toml` + `data-cite-key`（或 `data-cite-q`）；二手来源必须标 `; verify` |
+| 论文原图 | `data-paper-src` 构建期裁切 | `<img data-paper-src="x.pdf#page=N&clip=…">`，不手截 |
+| 交稿体检 | `cite_find.py --verify` + `?audit=1` | 0 坏引文、无溢出，才谈得上上台 |
 
 ## 1. 讲法:聚焦优先,不要逐条点
 
@@ -54,7 +74,9 @@ fragments = "spotlight"
 - 能做成**页内演示**(逐步演算 / 参数 slider / before-after)的,不要做成静态图。
   这是本框架相对 AI PPT 工具唯一的护城河,详见 `runtime/demo.js` 与 `DEMO_STATE.md`。
 - 自绘示意图必须在图注里写明「示意(自绘)」,不要让观众以为是论文原图。
-- 论文原图用 `data-cite-src="xxx.pdf#page=N&clip=..."` 裁进来,构建期内嵌,离线可看。
+- 论文原图用 `<img data-paper-src="xxx.pdf#page=N&clip=l,t,w,h">` 裁进来（`clip` 为页百分比、可省略=整页），
+  构建期渲染内嵌，离线可看。不要手动截图；`data-cite-src` 是给**可点引文**弹证据卡用的，不是 `<img>` 的 src。
+- 引文做成**可点开看原文**（`cites.toml` + `data-cite-key`，见 `CITATION.md`）——这是长卷最鼓励的特性。
 
 ## 5. 交付纪律
 

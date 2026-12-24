@@ -31,6 +31,25 @@
 
 ---
 
+## 长卷鼓励使用的特性（做讲稿时优先用，不是选修）
+
+长卷不是「把字放进 HTML」——下面这些是它相对静态 PPT 的护城河。做新讲稿时逐项对照：
+
+| 特性 | 一句话 | 怎么用 |
+|---|---|---|
+| **可点引文 → 原文截图** | 页面上每条在文引用都能点开看到 PDF 原文（整页或原句裁片）；**裸鼠标直接点**，不必先拿激光笔 | 在 `cites.toml` 登记一次（`pdf` + `page` 或 `q="原句"`），正文写 `<span class="cite" data-cite-key="键">[来源 §x]</span>`；或就地写 `data-cite-pdf` + `data-cite-q="原句"`，构建期自动定位页码并裁切。见 §4.8 与 `best-practices/CITATION.md` |
+| **论文原图直接裁进页面** | `<img data-paper-src="论文.pdf#page=N&clip=l,t,w,h" alt="…">` 构建期用 `pdftoppm`+PIL 裁好、以 data URI 内嵌，不手截图 | `clip` 是页百分比、可省略（整页）；PDF 在 `<deck>/assets/` 或 `deck.toml` 的 `[cite] pdf_dir` 里找 |
+| **聚焦式讲法 spotlight** | 一进页内容全在，讲者点哪条哪条亮、其余压暗（推荐默认，顺序不被动画绑死） | `[behavior] fragments = "spotlight"`，见 `best-practices/NAVIGATION.md` |
+| **页内交互演示 LCDemo** | 机制 / 参数用 slider、step-through 真演一遍；状态可同步给观众窗口 | `runtime/demo.js` + `DEMO_STATE.md` |
+| **图片卡放大** | 讲图时点图弹出可缩放 / 平移的图卡，讲者放大到哪观众看到哪 | 激光笔 `L` + 左键点图，见 §2.2.1 |
+| **讲者备注 & 演讲者台** | 每页 `<aside class="notes">`；`P` 打开演讲者台（真身当前页、下一页、备注、计时、观众窗口） | §2.3 |
+| **版面门禁 `?audit=1`** | 逐页量渲染后的溢出 / 字号 / 重叠；`qa_smoke.py` 三遍渲染一键自检 | §0 自检 / `qa_smoke.py` |
+| **单文件离线交付** | `index.html` 双击即开，引文证据、图片、字体、KaTeX 全部内嵌 | `deck.inline_assets = true` |
+
+> 「可点引文」以前要手跑 `cite_find.py` 再手抄 `#page=&clip=` 百分比（难算易错）。现在优先走**登记表**（`cites.toml`）或**原句自动定位**（`data-cite-q`），构建期解析、`--verify` 体检——别再手抄 clip。
+
+---
+
 ## Studio 三栏与统一插件
 
 按 `e` 进入编辑后，`studio.js` 会在 `editor.js` 之上挂一层三栏作者壳：
@@ -168,12 +187,13 @@ inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌�
 
 | 手里拿的 | 左键点击 | 翻页 |
 |---|---|---|
-| **裸鼠标**（没开任何笔） | **不做内容交互**（不聚焦、不弹引文、不弹图片卡）；真控件——`a` / `button` / `input` / `[data-goto]`——照常可点 | 左键：右侧（>32% 宽）下一页，左侧上一页 |
-| **激光笔 `L`**（工作笔，红点同步给观众） | **正常交互**：要点=聚焦高亮 · 引文¶=弹原文佐证卡 · 图片=放大成卡片 · 演示按钮/滑块=真的推进演示 | **右键**下一页，`Shift`+右键上一页 |
+| **裸鼠标**（没开任何笔） | **不做一般内容交互**（不聚焦、不弹图片卡）；**真控件照常可点**——`a` / `button` / `input` / `[data-goto]`，以及**可点引文 `.cite-evid`**：直接点引文就弹原文佐证卡 | 左键：右侧（>32% 宽）下一页，左侧上一页 |
+| **激光笔 `L`**（工作笔，红点同步给观众） | **正常交互**：要点=聚焦高亮 · 引文=弹原文佐证卡 · 图片=放大成卡片 · 演示按钮/滑块=真的推进演示 | **右键**下一页，`Shift`+右键上一页 |
 | **指月 `I`** / **放大镜 `Z`**（惰性指点） | **全部吞掉**（`pointerdown`/`mousedown`/`click`/`dblclick` 在捕获阶段就被拦下，连演示按钮也点不动） | 同上，**右键**翻页 |
 
-> 为什么"裸鼠标只翻页"：讲演时鼠标常常只是随手放着，误点一下把要点点亮或弹出卡片
-> 是纯噪声。真控件不在此列——一个按下去会翻页而不是运行的演示按钮是荒谬的。
+> 为什么裸鼠标不做一般内容交互：讲演时鼠标常常只是随手放着，误点一下把要点点亮或弹出卡片
+> 是纯噪声。**可点引文是例外**——它目标小、意图唯一（点它就是想看来源），所以裸鼠标
+> 也能直接点开；一个按下去会翻页而不是运行的演示按钮、或点不开的引文，同样荒谬。
 
 - **滚轮 / 触控板**：滚动翻页（有 30px 阈值 + 420ms 冷却；在 `.scrollable` / `[data-scroll]` 且真的可滚动的元素里滚动不翻页）。
 - **触摸滑动**：水平滑动 ≥40px 且比竖直位移更明显时翻页（左滑下一页、右滑上一页）；竖直拖动保留给滚动。
@@ -182,7 +202,7 @@ inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌�
 ### 2.2.1 图片卡与卡内缩放（只在卡片弹出时生效）
 
 点幻灯片里的图片（**要拿着激光笔 `L`**）→ 弹出**图片卡**（`#deck-imgcard`）；引文佐证卡
-（`#deck-cite-pop`）用的是同一套缩放行为：
+（`#deck-cite-pop`，**裸鼠标直接点引文即可**，不需要拿笔）用的是同一套缩放行为：
 
 - **滚轮**：以光标为锚点缩放（×1.12/格，1–8×）
 - **`Alt` + 滚轮**：快挡（×1.35/格）——这就是「局部临时放大」的手势
@@ -241,7 +261,7 @@ inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌�
 
 **为什么不同步鼠标本身**：只有指点笔（`L` / `I`）会在观众端画点，普通鼠标移动不广播。
 对不齐的鼠标指针只会让听众分心，而"要指哪"这件事讲者本来就该显式拿起笔 —— 这也正是
-把内容交互放在激光笔上、而让裸鼠标只翻页的理由（§2.2）。
+把一般内容交互放在激光笔上、而让裸鼠标只翻页的理由（§2.2；可点引文是唯一例外，裸鼠标直接点）。
 
 每个窗口忽略自己发出的消息（`src` 校验 + `applyingRemote` 双保险），不会形成回环。
 
@@ -460,13 +480,15 @@ node tools/dashi-absorb.mjs --layout theme01_page001 \
     <div class="col">…</div>
     <div class="col"><figure><img src="assets/fig2.png" alt=""><figcaption>Fig. 2 …</figcaption></figure></div>
   </div>
-  <ul><li>要点 <span class="cite">[Paper §3.2, Eq. 5]</span></li></ul>
+  <ul><li>要点 <span class="cite" data-cite-key="paper-32">[Paper §3.2, Eq. 5]</span></li></ul>
   <p class="takeaway">👉 一句话结论</p>
   <aside class="notes">讲者备注（观众不可见）</aside>
 </section>
 ```
 
 `data-title` 用于页码标题、总览、搜索。主题提供的可用 class：`.cols .col .cite .takeaway .kpi .kpi-num .badge .eq .two .note .q`。
+
+写了 `data-cite-key` 的引文在 `deck.toml` 里配上 `[cite] pdf_dir = "…"` 和同名 `<deck>/cites.toml` 条目（见 §4.8），构建时自动变成可点证据。
 
 ### 4.2 Fragments（逐步显示）
 
@@ -519,11 +541,50 @@ flowchart LR
 
 在片段里给 `<section>` 加 `layout-<name>` 类（或在编辑器布局下拉里选），由 `x-layouts.css` 用 grid/flex 排版：`layout-default / two-cols / image-left / image-right / center / quote / section / statement / cover`。布局类落在 DOM 节点上，演示与导出都自动保留。
 
-### 4.8 引文约定
+### 4.8 引文约定：可点开看原文（低负担写法）
 
 **硬性规则**：每页至少一条在文引用 `<span class="cite">[来源, 定位]</span>`，例：
 `[ProX §3.1, Eq. 2]`、`[RefineX Table 2]`、`[某篇二手解读; verify]`。缩写在该场讲演
 自己的 `SOURCES.md` 里定义（引擎不认识任何具体论文），细则见 `SPEC.md` 硬性规则一。
+
+**强烈鼓励：引文可点开 → 弹原文截图**（点一下看到 PDF 上的原页 / 原句裁片）。推荐按负担从低到高这样写：
+
+1. **登记表 + 键（首选）**：在 `<deck>/cites.toml` 登记一次，正文只写键；同一来源在多页复用不用复制 spec：
+
+   ```toml
+   # deck.toml
+   [cite]
+   pdf_dir = "../../bibliographies/papers/pdfs"   # 可选；PDF 也可直接放 <deck>/assets/
+
+   # cites.toml —— 一个 [键] 一条来源
+   [lora-41]
+   pdf = "hu2022lora.pdf"
+   q = "During training, W0 is frozen and does not receive gradient updates"   # 原句：自动定位页码并裁切
+   # page = 4                 # 或者只给页码（整页截图），q 与 page 二选一
+   ```
+
+   ```html
+   <span class="cite" data-cite-key="lora-41">[LoRA §4.1]</span>
+   ```
+
+2. **就地原句**（不求复用、不想动 TOML）：`data-cite-pdf` + `data-cite-q`，构建期自己搜页码并裁 clip：
+
+   ```html
+   <span class="cite" data-cite-pdf="hu2022lora.pdf" data-cite-q="During training, W0 is frozen">[LoRA §4.1]</span>
+   ```
+
+3. **自动绑定（零属性）**：若 `cites.toml` 里某条写了 `label = "[LoRA §4.1]"`，正文里文字完全相同的
+   `<span class="cite">[LoRA §4.1]</span>` 会自动挂上证据，连 `data-cite-key` 都不用写。
+4. **需要精确定位时**才手写 `data-cite-src="paper.pdf#page=9&clip=l,t,w,h"`（`clip` 是页百分比），
+   或 `data-cite-img="assets/shots/table2.png"`（现成截图）。百分比可用 `tools/cite_find.py`
+   查一句原文直接产出，但通常前三种写法就够了。
+
+- 构建时 `build.py` 打印 `cites: resolved N cite(s)`；写错键 / 找不到原句会打 `WARNING: cite: …` 并在
+  `python3 tools/cite_find.py --verify <deck>` 里报成坏引文（退出码 1，可挂上台前检查；`--strict` 连裸引文一起拦）。
+- 运行时：带证据的引文自动加上虚线下划线（thu-ppt 复刻主题同样生效且不改变版面），**裸鼠标直接点**就弹
+  原文佐证卡（`Esc` / 点空白关闭，卡内可缩放平移，讲者窗口与观众窗口同步）；不需要先拿激光笔 `L`。
+- 论文原图不要手截图：`<img data-paper-src="paper.pdf#page=3&clip=5,30,90,40" alt="Fig. 3">` 构建期裁好内嵌。
+- 细则与进阶见 `best-practices/CITATION.md`。
 
 ---
 

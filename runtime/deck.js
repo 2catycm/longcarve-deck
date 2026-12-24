@@ -837,12 +837,16 @@ window.__deckJumpBack = jumpBack;
 //     page (clip = % of page) with pdftoppm and embeds it as a data: URI in the
 //     #deck-cite-evidence JSON map keyed "src:<spec>".
 //   data-cite-img="notes/shots/table2.png"            → embedded as "img:<spec>".
+// Authors may also write data-cite-key="k" (cites.toml) or data-cite-q="…"
+// data-cite-pdf="x.pdf" — build.py resolves those to data-cite-src before
+// embedding, so the runtime only ever sees canonical specs.
 // Runtime: tagged cites get .cite-evid (theme.css affordance: ¶ mark + dotted
-// underline); a CLICK opens a centered evidence card (source line, the page
-// image, close hints). Esc / backdrop / re-click closes. The click listener is
-// CAPTURE-phase and registered BEFORE the spotlight handler, so an evidence
-// cite never triggers spotlight or page nav; a spec with no embedded image
-// (build warned) simply behaves as an untagged cite.
+// underline); a DIRECT CLICK opens a centered evidence card (source line, the
+// page image, close hints) — no laser pen required, a cite is a real control.
+// Esc / backdrop / re-click closes. The click listener is CAPTURE-phase and
+// registered BEFORE the spotlight handler, so an evidence cite never triggers
+// spotlight or page nav; a spec with no embedded image (build warned) simply
+// behaves as an untagged cite.
 const CITE_EVIDENCE = (() => {
   try {
     const el = document.getElementById('deck-cite-evidence');
@@ -916,6 +920,18 @@ function closeCitePop() {
   citeOpenFor = null;
   if (wasOpen) post({ type: 'cite', spec: '' });   // don't spam a close on every nav
 }
+// thu-ppt source lines are column-flex boxes: mixed text + inline cite spans
+// would become separate flex items and wrap. Wrap the line's content in one
+// block child (idempotent; the build/converter may already emit it).
+document.querySelectorAll('.thu-src').forEach((el) => {
+  if (el.querySelector(':scope > .thu-src-line')) return;
+  if (el.children.length === 0) return;   // plain text line: already one anonymous item
+  const line = document.createElement('span');
+  line.className = 'thu-src-line';
+  while (el.firstChild) line.appendChild(el.firstChild);
+  el.appendChild(line);
+});
+
 // boot: mark every cite that actually has embedded evidence (affordance + a11y)
 document.querySelectorAll('[data-cite-src], [data-cite-img]').forEach((el) => {
   if (CITE_EVIDENCE[citeKey(el)]) {
@@ -936,7 +952,9 @@ document.addEventListener('click', (e) => {
   }
   const cite = e.target.closest && e.target.closest('.cite-evid');
   if (!cite) return;
-  if (!laserOn) return;                             // bare mouse only pages (§2.2)
+  // 引文是「真控件」: 不用先拿激光笔, 直接点 ¶/虚线引文就弹原文佐证卡。
+  // 它目标小、意图明确 (点它只可能是想看来源), 所以裸鼠标也认; 其余内容交互
+  // (聚焦要点 / 点图放大) 仍归激光笔 L, 裸鼠标空白处照旧翻页 (§2.2)。
   e.preventDefault(); e.stopPropagation();          // interaction, not a page turn
   openCitePop(cite);
 }, true);   // capture, registered BEFORE the spotlight handler => cites win
@@ -1612,7 +1630,7 @@ helpEl.innerHTML = `
         <dt>${kb('X')}</dt><dd>切换切页动画 slide transition (fade/slide/zoom/none)</dd>
         <dt>${kb('B', '.', 'W')}</dt><dd>黑屏 / 白屏 blank screen (pause)</dd>
         <dt>滚轮 wheel</dt><dd>翻页 page（连滚=快进，冷却自动缩短；Shift+滚轮=整页跳；卡片弹出时改为缩放，放大镜开启时改为调倍率）</dd>
-        <dt>点击 click</dt><dd><b>裸鼠标只翻页</b>（右半下一页 / 左半上一页；按钮与链接仍然可点）。内容交互要拿起<b>激光笔 <kbd>L</kbd></b>：<b>要点</b>=聚焦高亮 · <b>引文¶</b>=原文佐证 · <b>图片</b>=放大成卡片</dd>
+        <dt>点击 click</dt><dd><b>裸鼠标只翻页</b>（右半下一页 / 左半上一页；按钮、链接、<b>可点引文</b>仍然可点——点引文直接弹原文佐证，不必拿笔）。其余内容交互要拿起<b>激光笔 <kbd>L</kbd></b>：<b>要点</b>=聚焦高亮 · <b>图片</b>=放大成卡片</dd>
         <dt>右键 right-click</dt><dd>拿着指点工具时 = 下一页（Shift+右键 = 上一页；卡片开着时先关卡片）</dd>
         <dt>卡片内 in-card</dt><dd>滚轮缩放 · <kbd>Alt</kbd>+滚轮快挡 · 拖拽平移 · 双击 1×⇄2.5× · <kbd>0</kbd> 复位（<b>只有卡片弹出时才有缩放</b>）</dd>
         <dt>${kb('#N')}</dt><dd>深链跳转 deep-link</dd>
