@@ -11,6 +11,9 @@
   1. 在 --root 下发现所有含 deck.toml 的目录（如 pages/midterm-10min），
      在临时副本里逐个调用 build.py 生成单文件 index.html —— 不弄脏仓库工作区
      （build.py 会往 deck 目录写 index.html，这里只把产物拷进 --out）。
+     若该目录里已经提交了 index.html（单文件，随源文件一起 git 维护），则原样
+     部署、不重跑 build.py —— 构建依赖本机论文库（cites.toml / [cite]）的 deck
+     在 CI 上没有 PDF 也能带着引文证据上线。
   2. 每个 deck 输出到 _site/<相对路径>/：
        index.html    构建产物（已带 ?pages_url 指向自己的线上地址）
        latest.json   线上版本清单（deck.js §18 打开时拉它决定是否切到线上）
@@ -91,22 +94,35 @@ def build_deck(deck_dir: Path, rel: str, base_url: str, release: str,
     cfg = tomllib.loads((deck_dir / "deck.toml").read_text(encoding="utf-8")).get("deck", {})
     deck_id = cfg.get("id") or deck_dir.name
     title_file = (cfg.get("title_section") or "").strip()
-    pages_url = f"{base_url.rstrip('/')}/{rel}/"
+    default_pages_url = f"{base_url.rstrip('/')}/{rel}/"
+    prebuilt = deck_dir / "index.html"
     with tempfile.TemporaryDirectory(prefix="lc-pages-") as tmp:
         work = Path(tmp) / "deck"
         shutil.copytree(deck_dir, work, ignore=shutil.ignore_patterns(
             "index.html", ".git", "__pycache__", "node_modules"))
-        cmd = [sys.executable, str(BUILD), "--deck", str(work),
-               "--pages-url", pages_url, "--release", release]
-        print(f"[pages] build {rel}  ({' '.join(cmd[2:])})", flush=True)
-        subprocess.run(cmd, check=True, cwd=str(ENGINE))
-        built = (work / "index.html").read_text(encoding="utf-8")
+        if prebuilt.is_file():
+            # 已提交的单文件 index.html：原样部署。适合构建依赖本机资源
+            # （例如 [cite] pdf_dir 指向本机论文库、CI 上没有 PDF）的 deck；
+            # 源文件照样保留，改了内容就在本机重建 index.html 一起提交。
+            built = prebuilt.read_text(encoding="utf-8")
+            if not load_release_tag(built):
+                print(f"WARNING: {rel}/index.html 没有 deck-release（不是新版 build.py 产物？）"
+                      " —— 线上版本自检将不可用", flush=True)
+            print(f"[pages] use prebuilt {rel}/index.html ({len(built.encode('utf-8')):,} bytes)",
+                  flush=True)
+        else:
+            cmd = [sys.executable, str(BUILD), "--deck", str(work),
+                   "--pages-url", default_pages_url, "--release", release]
+            print(f"[pages] build {rel}  ({' '.join(cmd[2:])})", flush=True)
+            subprocess.run(cmd, check=True, cwd=str(ENGINE))
+            built = (work / "index.html").read_text(encoding="utf-8")
         dest = out_root / rel
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "index.html").write_text(built, encoding="utf-8")
         skip = {title_file} if title_file else set()
         copy_assets(work, dest, skip)
     info = load_release_tag(built)
+    pages_url = info.get("pages_url") or default_pages_url
     manifest = {
         "deck": info.get("deck") or deck_id,
         "title": info.get("title") or cfg.get("title") or deck_id,

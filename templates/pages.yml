@@ -5,6 +5,9 @@
 #      title_section 指向的封面 html（如 cover.html）、sections/、assets/。
 #      子目录名就是线上路径：pages/midterm-10min/ → <base>/midterm-10min/。
 #      deck.toml 可以不写 pages_url —— 工作流会按 <base>/<子目录>/ 注入。
+#      如果构建依赖本机资源（比如 cites.toml 引文要读本机论文库），就把本机 build.py
+#      产出的单文件 index.html 也放进这个子目录一起提交：pages.py 发现 index.html
+#      会原样部署、不重跑构建（release 用 html 里的 deck-release，需带 pages_url）。
 #   2. 仓库 Settings → Pages 的 Source 选 "GitHub Actions"
 #      （没有的话 configure-pages 的 enablement 也会尝试自动打开，需要 pages: write）。
 #   3. 引擎仓库 2catycm/longcarve-deck 是公开的，直接可读；如果它变成私有，
@@ -38,12 +41,12 @@ concurrency:
 jobs:
   decks:
     # 建议钉 tag（或 commit SHA）；改成 @main 会跟随引擎最新提交。
-    uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.1
+    uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.2
     # secrets:
     #   engine_token: ${{ secrets.ENGINE_TOKEN }}
     with:
       pages_root: pages
-      engine_ref: v0.4.1
+      engine_ref: v0.4.2
       site_title: "我的 longcarve decks"
       # base_url: https://example.github.io/repo   # 默认按仓库自动推断
       # release: 20260101T000000Z                 # 默认当前 UTC 时间

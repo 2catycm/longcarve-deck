@@ -152,6 +152,34 @@ class PagesSiteTest(unittest.TestCase):
             self.assertEqual(sorted(x["path"] for x in decks["decks"]), ["alpha", "beta"])
             self.assertTrue((out / "index.html").is_file())
 
+    def test_pages_py_deploys_prebuilt_index_as_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            pages_root = root / "pages"
+            pages_root.mkdir()
+            make_deck(pages_root, "gamma")
+            prebuilt = ('<!doctype html><html><body>PREBUILT-GAMMA'
+                        '<script type="application/json" id="deck-release">'
+                        '{"deck": "gamma", "title": "预构建", "release": "20260101T000000Z",'
+                        ' "slides": 3, "pages_url": "https://example.github.io/repo/gamma/"}</script>'
+                        '</body></html>')
+            (pages_root / "gamma" / "index.html").write_text(prebuilt, encoding="utf-8")
+            out = root / "_site"
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "pages.py"),
+                 "--root", str(pages_root), "--out", str(out),
+                 "--base-url", "https://example.github.io/repo",
+                 "--release", "20260102T030405Z", "--clean"],
+                capture_output=True, text=True, cwd=str(ROOT))
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            deployed = (out / "gamma" / "index.html").read_text(encoding="utf-8")
+            self.assertEqual(deployed, prebuilt)          # 原样部署，不重跑 build.py
+            self.assertNotIn("deck-release", r.stdout.replace("gamma/index.html", ""))  # 无告警
+            man = json.loads((out / "gamma" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["release"], "20260101T000000Z")  # 用 html 自己的戳
+            self.assertEqual(man["slides"], 3)
+            self.assertEqual(man["pages_url"], "https://example.github.io/repo/gamma/")
+
 
 if __name__ == "__main__":
     unittest.main()
