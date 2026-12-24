@@ -1,0 +1,50 @@
+# longcarve-deck Pages 模板 —— 复制到 <repo>/.github/workflows/pages.yml
+#
+# 一次性的准备：
+#   1. 在仓库里建 pages/ 文件夹，每个 deck 一个子目录，里面放 deck.toml、
+#      title_section 指向的封面 html（如 cover.html）、sections/、assets/。
+#      子目录名就是线上路径：pages/midterm-10min/ → <base>/midterm-10min/。
+#      deck.toml 可以不写 pages_url —— 工作流会按 <base>/<子目录>/ 注入。
+#   2. 仓库 Settings → Pages 的 Source 选 "GitHub Actions"
+#      （没有的话 configure-pages 的 enablement 也会尝试自动打开，需要 pages: write）。
+#   3. 引擎仓库 2catycm/longcarve-deck 是公开的，直接可读；如果它变成私有，
+#      给本仓库加 secret ENGINE_TOKEN（对引擎仓只读），并取消下面 secrets 的注释。
+#
+# 之后每次 push pages/** 或本文件：重建全部 deck → 部署到
+#   https://<owner>.github.io/<repo>/            （入口页 decks.json + 各 deck 链接）
+#   https://<owner>.github.io/<repo>/<子目录>/    （单文件 index.html + latest.json）
+# 本地打开的单文件 index.html 会拉 <子目录>/latest.json；线上 release 比本地新就
+# 自动切到线上副本播放（?lc-online=1 防循环），否则继续用本地内容，离线也能放。
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'pages/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同时只允许一个 Pages 部署；已排队的旧 run 不取消，避免部署半途被掐断。
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  decks:
+    # 建议钉 tag（或 commit SHA）；改成 @main 会跟随引擎最新提交。
+    uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.0
+    # secrets:
+    #   engine_token: ${{ secrets.ENGINE_TOKEN }}
+    with:
+      pages_root: pages
+      engine_ref: v0.4.0
+      site_title: "我的 longcarve decks"
+      # base_url: https://example.github.io/repo   # 默认按仓库自动推断
+      # release: 20260101T000000Z                 # 默认当前 UTC 时间
+      # deploy: true                              # false = 只构建不部署

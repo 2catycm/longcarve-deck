@@ -2973,3 +2973,71 @@ if (typeof ResizeObserver === 'function') {
   }
 }
 
+
+// 18. 单文件 HTML 的线上版本自检（GitHub Pages 自动更新）
+//
+// build.py 把 release 元数据写进 <script type="application/json" id="deck-release">
+// （deck id、构建戳 release=YYYYMMDDTHHMMSSZ、pages_url）。pages_url 非空时，
+// 打开页面会去拉 <pages_url>latest.json（CI 部署由 tools/pages.py 生成）。
+// 线上 release 比本地新 → 跳到线上副本播放（location.replace 到 pages_url，
+// 带 lc-online=1 防止来回跳，保留 #N 页码）；否则继续用本文件的本地内容。
+// 离线 / 404 / 超时 / CORS 失败 → 静默留在本地。?audit=1、?export=1、?edit=1、
+// 编辑模式、#audience 以及线上副本（?lc-online=1）都不做检查。
+(() => {
+  const relEl = document.getElementById('deck-release');
+  if (!relEl) return;
+  let rel = null;
+  try { rel = JSON.parse(relEl.textContent || '{}'); } catch (e) { return; }
+  const pagesUrl = String(rel.pages_url || '').replace(/\/+$/, '');
+  const q = new URLSearchParams(location.search);
+  const skipped = !pagesUrl || !/^https?:\/\//.test(pagesUrl)
+    || q.has('lc-online') || q.get('audit') === '1' || q.has('export') || q.has('edit')
+    || location.hash === '#audience' || document.body.dataset.edit === '1';
+  const state = { local: rel.release || '', remote: null, action: 'skip' };
+  window.__lcReleaseCheck = state;
+  if (skipped) return;
+
+  const toast = (msg) => {
+    const el = document.createElement('div');
+    el.id = 'lc-release-toast';
+    el.textContent = msg;
+    el.style.cssText = 'position:fixed;left:50%;bottom:28px;transform:translateX(-50%);'
+      + 'z-index:2147483647;padding:10px 18px;border-radius:999px;background:rgba(20,20,24,.88);'
+      + 'color:#fff;font:14px/1.4 "Microsoft YaHei","PingFang SC",system-ui,sans-serif;'
+      + 'box-shadow:0 6px 24px rgba(0,0,0,.28);pointer-events:none;transition:opacity .35s';
+    document.body.appendChild(el);
+    return el;
+  };
+
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+  state.action = 'checking';
+  fetch(pagesUrl + '/latest.json?t=' + Date.now(), {
+    cache: 'no-store',
+    signal: ctrl ? ctrl.signal : undefined,
+  }).then((r) => (r.ok ? r.json() : null)).then((remote) => {
+    if (timer) clearTimeout(timer);
+    if (!remote || !remote.release) { state.action = 'local'; return; }
+    state.remote = remote.release;
+    if (remote.deck && rel.deck && remote.deck !== rel.deck) { state.action = 'local'; return; }
+    if (String(remote.release) <= String(state.local)) { state.action = 'local'; return; }
+    state.action = 'online';
+    const next = new URL(pagesUrl + '/', location.href);
+    location.search.replace(/^\?/, '').split('&').forEach((kv) => {
+      if (!kv) return;
+      const k = decodeURIComponent(kv.split('=')[0] || '');
+      if (k && k !== 'lc-online') next.searchParams.set(k, new URLSearchParams(location.search).get(k) || '');
+    });
+    next.searchParams.set('lc-online', '1');
+    if (location.hash) next.hash = location.hash;
+    console.info('[longcarve-deck] newer release online:', remote.release, '>', state.local);
+    const el = toast('检测到线上有更新版本，正在切换到最新演示…');
+    setTimeout(() => {
+      el.style.opacity = '0';
+      setTimeout(() => { location.replace(next.toString()); }, 350);
+    }, 550);
+  }).catch(() => {
+    if (timer) clearTimeout(timer);
+    state.action = 'local';
+  });
+})();

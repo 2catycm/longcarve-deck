@@ -557,6 +557,7 @@ flowchart LR
 - 该主题隐藏 runtime 自带的进度条 / 页码，页码是幻灯片自己的 `.thu-pagenum`。
 - 通常配 `deck.title_section = "cover.html"`：自动标题页的形状和舞台封面不同，用一段手写封面替换它（`build.py` 的 `title_section`，若该文件放在 `sections/` 里也会被排除出 glob）。
 - **从 pptx 生成**：`python3 tools/pptx_to_thu_ppt.py 答辩.pptx --out <deck-dir> [--id ID] [--title T]`。读版式里的静态装饰与占位符定义、幻灯片的占位符 / 文本框 / 表格 / 图表（柱状、折线）与 notesSlide，逐页写成上述结构；重建时清空 `sections/*.html` 与旧 `assets/`。
+- **导出回 pptx**：`python3 tools/thu_ppt_to_pptx.py --deck <deck-dir> [-o out.pptx] [--charts svg|png|none] [--chrome PATH] [--scale 2] [--no-notes]`。上面那些 class 逐个映射回原生 OOXML：`.thu-fill`→纯色 `<p:sp>`、`.thu-pic`→`<p:pic>`、`.thu-t`→文本框（字体 Microsoft YaHei / Cambria Math、粗斜体、对齐、行距按 `spcPct = line-height / 1.2` 反算、多段 `<p>`、`.thu-pagenum` 写成 `slidenum` 域）、`.thu-table`→原生 `a:tbl`（列宽/行高/边框/底色/内边距/对齐）、`.thu-chartbox`→`<p:pic>` 嵌 SVG（`asvg:svgBlip`）+ 无头 Chrome 栅格化的透明 PNG 回退、`aside.notes`→ notesSlide（Notes 段 + Sources 段）。固定 1280×720 舞台（1px = 9525 EMU），主题/notesMaster 的样板 XML 在 `tools/thu_ppt_template/`。默认输出 `<deck-dir>/<deck.id>.pptx`。
 
 **加新主题**：在 `runtime/` 放一个 `theme-<x>.css`——`build.py` 会自动内联（`theme-*.css` 通配）。规则请 scope 在 `[data-theme=<x>]` 下，并只用主题的 CSS 变量（`--ink --accent --bg-* --line --font-serif …`）以兼容布局 / fragment / 代码步进等特性。若要让它进入 `T` 循环和下拉，需在 `editor.js` 的 `THEMES` 与工具栏下拉列表里加一项；深浅色还要在 `build.py` 的 hljs 亮色 scope 与 `deck.js` 的 mermaid 明暗映射里登记（浅色主题才需要）。
 
@@ -590,6 +591,17 @@ flowchart LR
 ### 6.4 vendor 目录
 `vendor/` 存放被内联的第三方库（都是本地文件，构建期读入）：`katex/`（js + css + woff2 字体）、`hljs/`（js + 明/暗主题 css）、`mermaid/`（js，见 §4.6）。
 
+### 6.5 GitHub Pages 自动部署 + 单文件 HTML 的线上版本自检
+
+一套「模板 + 可复用工作流 + 生成器」，让任意仓库里的 longcarve deck 跟着 git 走 CI/CD 发 Pages，并且**本地打开的单文件 `index.html` 会自动切到线上最新版**：
+
+1. **给 deck 配线上地址**：`deck.toml` 写 `pages_url = "https://<owner>.github.io/<repo>/<deck>/"`，或构建时传 `--pages-url`。`build.py` 每次构建都会在 HTML 里嵌入 `<script type="application/json" id="deck-release">`（`deck` / `release` / `slides` / `pages_url`）；`release` 默认取当前 UTC 时间 `YYYYMMDDTHHMMSSZ`，可用 `--release` 或 `$DECK_RELEASE` 固定（CI 里所有 deck 用同一个戳）。
+2. **运行时自检（`runtime/deck.js §18`）**：打开页面时若 `pages_url` 非空，4 秒超时内 `fetch(<pages_url>/latest.json?t=…)`（`cache: 'no-store'`）。线上 `release` 比本地新 → 底部 toast 提示并 `location.replace(<pages_url>/?lc-online=1#N)` 切到线上副本（保留 `#N` 页码；`lc-online=1` 防止来回跳）；否则、以及离线 / 404 / CORS 失败 → 静默留在本地。`?audit=1`、`?export=1`、`?edit=1`、`#audience`、编辑模式不做检查。
+3. **站点生成器**：`python3 tools/pages.py --root pages --out _site --base-url https://<owner>.github.io/<repo> --site-title "…"`。自动发现 `--root` 下所有含 `deck.toml` 的目录，在临时副本里逐个调 `build.py`（不弄脏工作区），把产物写到 `_site/<rel>/index.html` + `assets/`，并写 `_site/<rel>/latest.json`（`deck/title/release/slides/pages_url/path`）、`_site/decks.json` 和最简入口页 `_site/index.html`。
+4. **CI 模板**：把 `templates/pages.yml` 复制到调用方仓库的 `.github/workflows/pages.yml`（`uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.0`，`with: pages_root: pages, engine_ref: v0.4.0`），调用方顶层给 `permissions: {contents: read, pages: write, id-token: write}`，Pages 的 Source 选 GitHub Actions。之后每次 push `pages/**` 或该 workflow 文件，可复用工作流 `.github/workflows/deck-pages.yml` 会 checkout 调用方 + checkout 指定 `engine_ref` 的引擎到 `.lc-engine` → 跑 `tools/pages.py` → `configure-pages` / `upload-pages-artifact` / `deploy-pages`。`deploy: false` 只构建不部署；引擎仓若转私有，给调用方加 `secrets.engine_token`（`secrets: engine_token`）。
+
+线上目录：`<base>/`（入口页 + `decks.json`）、`<base>/<deck>/index.html`、`<base>/<deck>/latest.json`。本地旧文件 → 线上新版本的方向自动生效：CI 每次构建戳都比之前的文件新。
+
 ---
 
 ## 7. 目录结构 + 持久化 / 数据格式
@@ -603,6 +615,9 @@ deck/                         # ← 引擎（本仓）
 ├── deck_store.py             # 三种存储后端：file（默认）/ plugin-data / board-card
 ├── qa_smoke.py               # headless 自检：构建 + 渲染 + 特性断言 + ?selftest=1 交互自检
 ├── tools/pptx_to_thu_ppt.py  # pptx → thu-ppt 固定舞台 deck 的逐页复刻转换器（标准库）
+├── tools/thu_ppt_to_pptx.py  # thu-ppt 固定舞台 deck → 原生 pptx 导出器（图表用无头 Chrome 栅格化 PNG 回退）
+├── tools/thu_ppt_template/   # 导出器用的 theme / notesMaster / presProps / tableStyles 样板 XML
+├── tools/pages.py            # 多 deck → GitHub Pages 站点（_site/<deck>/index.html + latest.json + decks.json + 入口页）
 ├── SPEC.md                   # 讲稿目录形状 + 幻灯片片段作者契约（讲稿无关）
 ├── DEMO_STATE.md             # 页内交互演示的状态规范（LCDemo）——做动画前必读
 ├── best-practices/           # ← 制作风格总纲（做新讲稿前先读这里）
@@ -625,6 +640,8 @@ deck/                         # ← 引擎（本仓）
 │   └── print.css             # 打印/PDF
 ├── vendor/                   # katex / hljs / mermaid（构建期内联源）
 ├── .github/workflows/pages.yml  # CI：构建 selfdemo/ + 过闸门 → 发 GitHub Pages
+├── .github/workflows/deck-pages.yml  # 可复用工作流(workflow_call)：给任意仓库的 pages/ 建站并部署 Pages
+├── templates/pages.yml       # 调用方模板：复制到 <repo>/.github/workflows/pages.yml
 ├── selfdemo/                 # ← 引擎的自我介绍讲稿（线上 Pages 就是它的产物）
 └── example/                  # ← 一场「讲演」的形状（这一份是引擎自检页）
     ├── deck.toml             # 必填 id/title；标题页与命名空间的唯一来源

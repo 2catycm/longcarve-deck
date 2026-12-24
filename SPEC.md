@@ -74,6 +74,8 @@ class，而是走固定舞台：`python3 tools/pptx_to_thu_ppt.py source.pptx --
 - 出处行带 `class="cite thu-t"`，满足「每页至少一条在文引用」；主题已把 `.cite` 的等宽 `.62em` 外观改回继承，纯作来源标注用。
 - 文字框不换行（对应 pptx 的 `wrap="none"`）；一个文本框多段 → 多个 `<p>`，段内混排 → `<span>` 覆盖。表格与图表都由转换器写成静态 HTML / SVG，不依赖运行时脚本。
 - 该主题是复刻用途：内容改动请改 pptx 后重跑转换器，或在生成的 HTML 上直接改内联坐标；不要指望 autofit 或命名布局接管。
+- 导出回 pptx：`python3 tools/thu_ppt_to_pptx.py --deck <deck-dir>` 把同样的结构映射回原生 OOXML（矩形/图片/文本框/表格/图表 SVG+PNG/备注页，页码为 slidenum 域），视觉与原始 pptx 一致；`--charts png` 只嵌栅格图，`--no-notes` 略过备注。
+- 线上版：`deck.toml` 的 `pages_url` + 仓库里 `pages/<deck>/` 目录 + `.github/workflows/pages.yml`（模板 `templates/pages.yml`）把 deck 部署到 GitHub Pages；单文件 `index.html` 打开时自动比对 `<pages_url>/latest.json` 的 release，线上更新就切到线上播放，否则用本地内容。
 
 ## 硬规则一：每页至少一条在文引用
 

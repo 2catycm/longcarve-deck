@@ -1,0 +1,122 @@
+# longcarve-deck 的 GitHub Pages 可复用工作流（workflow_call）。
+#
+# 调用方仓库只需一个薄薄的 .github/workflows/pages.yml —— 模板见
+# templates/pages.yml。这个工作流负责：
+#   1. checkout 调用方仓库 + checkout longcarve-deck 引擎到 .lc-engine；
+#   2. 用引擎的 tools/pages.py 发现 pages_root 下所有 deck.toml，逐个构建
+#      （注入 pages_url 与统一 release 戳），产物放进 _site/<deck>/；
+#   3. 写 _site/<deck>/latest.json、_site/decks.json、_site/index.html；
+#   4. 上传并部署到 GitHub Pages。
+#
+# 调用方必须给够权限（权限只能由调用方授予，可复用工作流不能提权）：
+#   permissions: { contents: read, pages: write, id-token: write }
+name: deck-pages
+
+on:
+  workflow_call:
+    inputs:
+      pages_root:
+        type: string
+        default: pages
+        description: '调用方仓库里放 deck 的目录（每个子目录一个 deck.toml）'
+      engine_repo:
+        type: string
+        default: 2catycm/longcarve-deck
+        description: 'longcarve-deck 引擎仓库'
+      engine_ref:
+        type: string
+        default: main
+        description: '引擎版本：tag / 分支 / commit SHA，建议钉 tag'
+      site_title:
+        type: string
+        default: Longcarve Decks
+        description: '站点入口页标题'
+      base_url:
+        type: string
+        default: ''
+        description: '站点根 URL；留空自动推断为 https://<owner>.github.io/<repo>'
+      release:
+        type: string
+        default: ''
+        description: 'release 戳；留空取当前 UTC 时间 YYYYMMDDTHHMMSSZ'
+      deploy:
+        type: boolean
+        default: true
+        description: 'false = 只构建不部署（演练 / PR 检查）'
+    secrets:
+      engine_token:
+        required: false
+        description: '引擎仓库为私有时的只读 token；公开仓库不用传'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout longcarve-deck engine
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.engine_repo }}
+          ref: ${{ inputs.engine_ref }}
+          path: .lc-engine
+          token: ${{ secrets.engine_token || github.token }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build decks into _site
+        env:
+          PAGES_ROOT: ${{ inputs.pages_root }}
+          SITE_TITLE: ${{ inputs.site_title }}
+          BASE_IN: ${{ inputs.base_url }}
+          RELEASE_IN: ${{ inputs.release }}
+          ENGINE_REF_IN: ${{ inputs.engine_ref }}
+        run: |
+          set -euo pipefail
+          base="$BASE_IN"
+          if [ -z "$base" ]; then
+            repo="${GITHUB_REPOSITORY#*/}"
+            owner="$GITHUB_REPOSITORY_OWNER"
+            if [ "${repo,,}" = "${owner,,}.github.io" ]; then
+              base="https://${owner}.github.io"
+            else
+              base="https://${owner}.github.io/${repo}"
+            fi
+          fi
+          rel="$RELEASE_IN"
+          if [ -z "$rel" ]; then
+            rel="$(date -u +%Y%m%dT%H%M%SZ)"
+          fi
+          export LONGCARVE_ENGINE_REF="$ENGINE_REF_IN"
+          python3 .lc-engine/tools/pages.py \
+            --root "$PAGES_ROOT" --out _site \
+            --base-url "$base" --site-title "$SITE_TITLE" \
+            --release "$rel" --clean
+          touch _site/.nojekyll
+          echo "--- _site ---"
+          find _site -maxdepth 3 -type f | sort | head -60
+
+      # enablement: true —— 仓库还没开 Pages 时自动打开（需要 pages: write）。
+      - uses: actions/configure-pages@v5
+        if: ${{ inputs.deploy }}
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        if: ${{ inputs.deploy }}
+        with:
+          path: _site
+
+  deploy:
+    if: ${{ inputs.deploy }}
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

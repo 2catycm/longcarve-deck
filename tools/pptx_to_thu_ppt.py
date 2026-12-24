@@ -56,7 +56,10 @@ ANCHOR = {"t": "flex-start", "ctr": "center", "b": "flex-end"}
 FONT_STACK = {
     "Microsoft YaHei": None,  # theme default
     "微软雅黑": None,
-    "Cambria Math": '"Cambria Math","STIX Two Math","Apple Symbols",serif',
+    # 单引号：这段 CSS 会原样写进 HTML 的 style="…"，双引号会把属性截断。
+    # 装了 Cambria Math 的机器（Windows/Office）直接用原字体；没装的 mac 退到
+    # 浏览器 serif（Times 的括号字形最接近原 pptx 渲染，实测 MAE 7.0 vs 7.15）。
+    "Cambria Math": "'Cambria Math',serif",
 }
 
 
@@ -466,7 +469,9 @@ def render_table(tbl, box) -> str:
         h = px(tr.get("h")) if tr.get("h") else None
         rows.append((h, [tc_html(tc) for tc in tr.findall(f"{A}tc")]))
     width = sum(grid)
-    out = [f'<table class="thu-table" style="{box_css(box)}width:{n(width)}px">']
+    # 列宽以 tblGrid 的合计为准；box 的宽高写全，别把两个 width 拼在一起
+    x, y, _w, h = box
+    out = [f'<table class="thu-table" style="left:{n(x)}px;top:{n(y)}px;width:{n(width)}px;height:{n(h)}px">']
     out.append("<colgroup>" + "".join(f'<col style="width:{n(w)}px">' for w in grid) + "</colgroup>")
     out.append("<tbody>")
     for h, cells in rows:

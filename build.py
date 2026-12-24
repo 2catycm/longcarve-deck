@@ -14,8 +14,10 @@ Output opens on file:// with no fetch/CORS. Images stay relative
 from pathlib import Path
 import argparse
 import base64
+from datetime import datetime, timezone
 import json
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -529,7 +531,7 @@ def discover_deck_plugins(deck_dir: Path) -> dict:
 # ---------------------------------------------------------------------------
 # build
 # ---------------------------------------------------------------------------
-def build(deck_dir: Path) -> int:
+def build(deck_dir: Path, *, pages_url: str | None = None, release: str | None = None) -> int:
     cfg = load_config(deck_dir)
     deck_id = cfg["id"]
 
@@ -651,6 +653,24 @@ def build(deck_dir: Path) -> int:
     cite_tag = (f'<script type="application/json" id="deck-cite-evidence">{cite_json}</script>'
                 if cite_json else "")
 
+    # release metadata: stamped on every build so a single-file index.html knows
+    # who it is and when it was made. With deck.pages_url (or --pages-url) set,
+    # deck.js checks <pages_url>latest.json on open and switches to the online
+    # copy when that copy is newer than this file (see runtime/deck.js §18).
+    rel_url = (pages_url or cfg.get("pages_url") or "").strip()
+    rel_stamp = (release or os.environ.get("DECK_RELEASE")
+                 or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    release_info = {
+        "deck": deck_id,
+        "title": doc_title,
+        "release": rel_stamp,
+        "slides": sum(b.count("<section") for b in body),
+        "pages_url": rel_url,
+    }
+    release_tag = ('<script type="application/json" id="deck-release">'
+                   + json.dumps(release_info, ensure_ascii=False) + "</script>")
+    print(f"release: {rel_stamp}" + (f"  pages_url: {rel_url}" if rel_url else ""))
+
     html = f"""<!DOCTYPE html>
 <html lang="zh"{theme_attr}{frag_attr} data-deck-id="{deck_id}">
 <head>
@@ -686,6 +706,7 @@ def build(deck_dir: Path) -> int:
 {chr(10).join(body)}
 {baked_tag}
 {cite_tag}
+{release_tag}
 <script type="application/json" id="deck-plugin-registry">{plugin_registry}</script>
 {deps_block}
 <script type="module" id="deck-editor">
@@ -727,12 +748,17 @@ def main() -> int:
     ap.add_argument("--deck", default=None, metavar="DIR",
                     help="deck directory holding deck.toml + sections/ + assets/ "
                          "(default: ./example next to this script)")
+    ap.add_argument("--pages-url", default=None, metavar="URL",
+                    help="base URL of this deck's GitHub Pages copy (overrides deck.pages_url); "
+                         "enables the online-newer-release check in the built HTML")
+    ap.add_argument("--release", default=None, metavar="STAMP",
+                    help="release stamp (default: $DECK_RELEASE or current UTC time, YYYYMMDDTHHMMSSZ)")
     a = ap.parse_args()
     deck_dir = Path(a.deck).resolve() if a.deck else (ENGINE / "example")
     if not deck_dir.is_dir():
         print(f"ERROR: --deck {deck_dir} is not a directory")
         return 2
-    return build(deck_dir)
+    return build(deck_dir, pages_url=a.pages_url, release=a.release)
 
 
 if __name__ == "__main__":
