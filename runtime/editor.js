@@ -4694,6 +4694,75 @@ function selectPastedEls(newEls) {
     if (window.__lcDeckStudio.toast && newEls.length > 1) window.__lcDeckStudio.toast(`已粘贴 ${newEls.length} 个对象`, { label: '撤销', run: undo });
   }
 }
+// Track last text/table paste bounding box in screen px so consecutive pastes of DIFFERENT items
+// stack below instead of burying the previous table. (Images keep classic PPT center cascade.)
+let lastTextPasteBox = null;
+function avoidLastTextPaste(slide, target, estWScreen, estHScreen) {
+  const sr = slideCanvasScreenRect(slide);
+  let cx = target.x, cy = target.y;
+  const prev = lastTextPasteBox;
+  if (prev && prev.sid === sidOf(slide) && estWScreen && estHScreen) {
+    const l = cx - estWScreen / 2, r = cx + estWScreen / 2, top = cy - estHScreen / 2, bot = cy + estHScreen / 2;
+    const overlap = l < prev.r + 8 && r > prev.x - 8 && top < prev.b + 8 && bot > prev.t - 8;
+    if (overlap) {
+      const belowCenterY = prev.b + 12 + estHScreen / 2;
+      if (belowCenterY + estHScreen / 2 <= sr.y + sr.h - 12) cy = belowCenterY;
+      else cx = target.x + 36; // slide is full below: gentle horizontal cascade instead
+    }
+  }
+  // Keep fully inside slide screen bounds (margin 16px)
+  if (estWScreen && estHScreen) {
+    cx = Math.min(Math.max(cx, sr.x + estWScreen / 2 + 16), sr.x + sr.w - estWScreen / 2 - 16);
+    cy = Math.min(Math.max(cy, sr.y + estHScreen / 2 + 16), sr.y + sr.h - estHScreen / 2 - 16);
+  }
+  return { x: cx, y: cy };
+}
+function recordTextPasteBox(slide, els) {
+  const rects = (els || []).filter(Boolean).map((el) => screenRectOf(el)).filter((r) => r && r.w > 0);
+  if (!rects.length) return;
+  lastTextPasteBox = {
+    sid: sidOf(slide),
+    x: Math.min(...rects.map((r) => r.x)), t: Math.min(...rects.map((r) => r.y)),
+    r: Math.max(...rects.map((r) => r.x + r.w)), b: Math.max(...rects.map((r) => r.y + r.h)),
+  };
+}
+function splitExternalHtmlGroups(htmlStr) {
+  if (!/<table[\s>]/i.test(htmlStr || '')) return htmlStr ? [htmlStr] : [];
+  const box = document.createElement('div');
+  box.innerHTML = htmlStr;
+  const items = [];
+  const collect = (container) => {
+    Array.from(container.childNodes).forEach((n) => {
+      if (n.nodeType !== 1) { if ((n.textContent || '').trim()) items.push({ html: n.textContent, tbl: false }); return; }
+      if (n.tagName === 'TABLE') items.push({ html: n.outerHTML, tbl: true });
+      else if (n.tagName === 'DIV' && n.querySelector('table')) collect(n); // unwrap wrapper div holding mixed text+tables
+      else if (n.querySelector('table')) items.push({ html: n.outerHTML, tbl: true }); // non-table wrapper around a table
+      else items.push({ html: n.outerHTML, tbl: false });
+    });
+  };
+  collect(box);
+  const groups = [];
+  let textBuf = '';
+  const flush = () => {
+    const probe = textBuf.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, ' ').trim();
+    if (probe) groups.push(textBuf);
+    textBuf = '';
+  };
+  items.forEach((it) => { if (it.tbl) { flush(); groups.push(it.html); } else textBuf += it.html; });
+  flush();
+  return groups.length ? groups : [htmlStr];
+}
+function estimateHtmlGroupsLocalHeight(groupHtml, baseFs, widthLocal) {
+  // Measure real layout height in a hidden offscreen measuring div with exact width & font size
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:fixed;left:-99999px;top:-99999px;visibility:hidden;height:auto;overflow:visible;pointer-events:none;';
+  probe.style.width = widthLocal + 'px'; probe.style.fontSize = baseFs + 'px'; probe.style.lineHeight = '1.38';
+  probe.innerHTML = groupHtml;
+  document.body.appendChild(probe);
+  const h = probe.getBoundingClientRect().height || (baseFs * 1.38);
+  probe.remove();
+  return h;
+}
 // Core async paste from extracted parts: { html, plain, imgBlob, payload }
 async function doPasteParts(parts) {
   if (!editing) return 0;
@@ -4742,13 +4811,36 @@ async function doPasteParts(parts) {
         const clean = cleanHtmlFragmentForPaste(parts.html, baseFs0);
         if (clean.hasTable || clean.plain.length > 0) {
           const baseFs = baseFs0;
-          const content = `<div style="font-size:${baseFs}px;line-height:1.38;">${clean.html}</div>`;
+          const sc = slideLocalScale(slide) || 1;
           const sr = slideCanvasScreenRect(slide);
           const target = groupTargetScreenCenter(slide);
-          const desiredW = clean.hasTable ? Math.min(sr.w * 0.76, 980) : Math.min(sr.w * 0.62, Math.max(360, clean.plain.length * 7));
-          const model = { id: nextId(), type: 'html', content, w: Math.round(desiredW) };
-          const el = placeModelAtScreen(slide, sid, model, desiredW, target.x, target.y);
-          if (el) newEls.push(el);
+          const groups = splitExternalHtmlGroups(clean.html);
+          const estScreenH = (wScreen, gHtml) => {
+            const wLocal = wScreen / sc;
+            return estimateHtmlGroupsLocalHeight(gHtml, baseFs, wLocal) * sc;
+          };
+          const groupWidths = groups.map((g) => {
+            const isTbl = /<table[\s>]/i.test(g);
+            const gTxt = (g.replace(/<[^>]+>/g, '') || '').trim();
+            return isTbl ? Math.min(sr.w * 0.76, 980) : Math.min(sr.w * 0.64, Math.max(340, Math.min(980, gTxt.length * baseFs * sc * 0.95)));
+          });
+          const groupHs = groups.map((g, i) => estScreenH(groupWidths[i], g));
+          const unionEstW = Math.max(...groupWidths);
+          const unionEstH = groupHs.reduce((a, b) => a + b, 0) + 14 * (groups.length - 1);
+          const pos = avoidLastTextPaste(slide, target, unionEstW, unionEstH);
+          let curTopScreen = pos.y - unionEstH / 2;
+          groups.forEach((gHtml, i) => {
+            const wScreen = groupWidths[i];
+            const content = `<div style="font-size:${baseFs}px;line-height:1.38;">${gHtml}</div>`;
+            const model = { id: nextId(), type: 'html', content, w: Math.round(wScreen / sc) };
+            const el = placeModelAtScreen(slide, sid, model, wScreen, pos.x - wScreen / 2, curTopScreen, true);
+            if (el) {
+              const rr = screenRectOf(el);
+              curTopScreen = rr.y + rr.h + 14;
+              newEls.push(el);
+            }
+          });
+          recordTextPasteBox(slide, newEls);
         } else if (clean.firstImgSrc && !parts.imgBlob) {
           // HTML containing only an image URL
           const model = { id: nextId(), type: 'image', src: clean.firstImgSrc, w: 420 };
@@ -4761,13 +4853,26 @@ async function doPasteParts(parts) {
       if (!newEls.length && parts.plain && parts.plain.trim()) {
         const txt = parts.plain.replace(/\r\n?/g, '\n').trim();
         const paras = txt.split(/\n{2,}/).map((para) => `<p style="margin:0 0 6px 0;">${escapeHtml(para).replace(/\n/g, '<br>')}</p>`).join('');
-        const baseFs = Math.max(12, Math.round(20 / slideLocalScale(slide)));
+        const sc = slideLocalScale(slide) || 1;
+        const baseFs = Math.max(12, Math.round(20 / sc));
+        const screenFs = baseFs * sc;
         const sr = slideCanvasScreenRect(slide);
         const target = groupTargetScreenCenter(slide);
-        const desiredW = Math.min(sr.w * 0.64, Math.max(360, Math.min(700, txt.length * 8)));
-        const model = { id: nextId(), type: 'html', content: `<div style="font-size:${baseFs}px;line-height:1.38;">${paras}</div>`, w: Math.round(desiredW) };
-        const el = placeModelAtScreen(slide, sid, model, desiredW, target.x, target.y);
-        if (el) newEls.push(el);
+        // CJK glyphs are ~1em wide; ASCII ~0.58em. Measure in screen px so Chinese text gets a roomy box.
+        const cjkCount = (txt.match(/[\u3000-\u9fff\uff00-\uffef]/g) || []).length;
+        const nonCjk = Math.max(0, txt.length - cjkCount);
+        const textW = cjkCount * screenFs + nonCjk * screenFs * 0.58;
+        const desiredW = Math.min(sr.w * 0.68, Math.max(280, Math.min(960, textW + 40)));
+        const estLines = txt.split(/\n+/).reduce((acc, line) => {
+          const lc = (line.match(/[\u3000-\u9fff\uff00-\uffef]/g) || []).length;
+          const lw = lc * screenFs + Math.max(0, line.length - lc) * screenFs * 0.58;
+          return acc + Math.max(1, Math.ceil(lw / Math.max(120, desiredW - 28)));
+        }, 0);
+        const estH = estLines * screenFs * 1.45 + 16;
+        const pos = avoidLastTextPaste(slide, target, desiredW, estH);
+        const model = { id: nextId(), type: 'html', content: `<div style="font-size:${baseFs}px;line-height:1.38;">${paras}</div>`, w: Math.round(desiredW / sc) };
+        const el = placeModelAtScreen(slide, sid, model, desiredW, pos.x, pos.y);
+        if (el) { newEls.push(el); recordTextPasteBox(slide, newEls); }
       }
       // 4) Image file (screenshot / PowerPoint picture flavor)
       if (!newEls.length && parts.imgBlob) {
