@@ -1023,16 +1023,20 @@ function localRectOf(slide, el) {
   const pt = slide.style.transform, po = slide.style.transformOrigin, pz = slide.style.zoom;
   slide.style.transform = 'none'; slide.style.transformOrigin = '0 0'; slide.style.zoom = '';
   let box;
+  let k = 1;                              // stage-canvas inner scale (fixed-stage themes)
   const canvas = el.closest('.stage-canvas');
   if (canvas) {
-    // Fixed-size stage (thu-ppt 复刻型主题): the canvas carries its own inner
-    // scale and centering offset. offsetLeft/Top/Width/Height report the natural
-    // 1280×720 layout coords straight from the box, so no scale math is needed
-    // and the promoted clone lands in the same slide-local frame.
-    box = { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight };
+    // Fixed-size stage (thu-ppt 复刻型主题): the canvas lays out at 1280×720 then
+    // scales by --stage-scale (k) to fill the slide. The overlay the promoted
+    // block lives in is NOT inside that scaled canvas, so the block's coords and
+    // box must be converted into slide-local px (× k) and the clone itself is
+    // scaled by k (promoteElement) — otherwise the block lands up-left and 1/k
+    // smaller than the element it replaced.
+    k = canvas.offsetWidth ? canvas.getBoundingClientRect().width / canvas.offsetWidth : 1;
+    box = { x: el.offsetLeft * k, y: el.offsetTop * k, w: el.offsetWidth * k, h: el.offsetHeight * k, k };
   } else {
     const r = el.getBoundingClientRect();
-    box = { x: r.left, y: r.top, w: r.width, h: r.height };
+    box = { x: r.left, y: r.top, w: r.width, h: r.height, k };
   }
   slide.style.transform = pt; slide.style.transformOrigin = po; slide.style.zoom = pz;
   return box;
@@ -1069,9 +1073,24 @@ function promoteElement(el) {
   clone.removeAttribute('contenteditable'); clone.classList.remove('editable-text');
   clone.querySelectorAll('[data-eid],[data-pid]').forEach((n) => { n.removeAttribute('data-eid'); n.removeAttribute('data-pid'); });
   clone.removeAttribute('data-eid');
-  // The free-block wrapper carries x/y/w/h; strip the original's absolute
-  // geometry from the clone so it doesn't double-offset inside the wrapper.
-  ['left', 'top', 'right', 'bottom', 'width', 'height'].forEach((p) => clone.style.removeProperty(p));
+  // The free-block wrapper carries x/y/w/h: re-anchor inline geometry so the
+  // clone doesn't double-offset inside the wrapper. Fixed-size stage primitives
+  // (thu-ppt .thu-fill/.thu-pic/.thu-t…) are position:absolute with an inline
+  // width/height that IS their visual box — keep that size and pin them to the
+  // block origin, or empty fills collapse to 0×0 and their bands vanish.
+  const absPos = getComputedStyle(el).position === 'absolute';
+  if (el.closest('.stage-canvas') || absPos) {
+    clone.style.removeProperty('right'); clone.style.removeProperty('bottom');
+    clone.style.left = '0'; clone.style.top = '0';
+  } else {
+    ['left', 'top', 'right', 'bottom', 'width', 'height'].forEach((p) => clone.style.removeProperty(p));
+  }
+  // Fixed-stage clone left the canvas' inner scale behind: scale the clone back
+  // up by k anchored at its top-left so its glyphs/box match the original size.
+  if (box.k && Math.abs(box.k - 1) > 1e-3) {
+    clone.style.transformOrigin = '0 0';
+    clone.style.transform = (clone.style.transform ? clone.style.transform + ' ' : '') + `scale(${box.k})`;
+  }
   const model = {
     id: nextId(), type: 'html', content: clone.outerHTML, promoted: pid,
     x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w), h: Math.ceil(box.h),
@@ -1113,7 +1132,15 @@ function promoteAllOnSlide() {
   const els = Array.from(slide.querySelectorAll('[data-pid]:not(.promoted-hidden)'))
     .filter((el) => !el.closest('.edit-overlay') &&
                     !(el.parentElement && el.parentElement.closest('[data-pid]')));
-  els.forEach((el) => promoteElement(el));
+  if (!els.length) return;
+  // One undo step for the whole batch: each promoteElement() still saves (so a
+  // mid-batch failure keeps what already landed), but history only records the
+  // final state once, so a single Ctrl/Cmd+Z takes the slide back to flow layout.
+  const prevSuppress = suppressHistory;
+  suppressHistory = true;
+  try { els.forEach((el) => promoteElement(el)); }
+  finally { suppressHistory = prevSuppress; }
+  saveNow();
   hidePromoteBtn();
 }
 
@@ -3077,7 +3104,7 @@ document.addEventListener('keydown', (e) => {
   // Studio overlays (command palette, shortcut sheet, export menu) own every
   // key while open. This listener was registered before studio.js, so stand
   // down here or Escape would exit edit mode underneath the open overlay.
-  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu')) return;
+  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu, .lcs-ctx-menu.show')) return;
   const typing = e.target.isContentEditable ||
     /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '');
   const meta = e.metaKey || e.ctrlKey;

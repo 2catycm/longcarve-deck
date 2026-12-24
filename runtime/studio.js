@@ -166,7 +166,7 @@
           <button class="lcs-btn" data-act="palette" title="命令面板 (⌘K)"><span class="lcs-kbd">⌘K</span>命令</button>
           <button class="lcs-btn" data-act="insert" title="插入页面模板">＋ 插入</button>
           <button class="lcs-btn outline" data-act="export" title="导出 HTML / JSON / PDF">导出</button>
-          <button class="lcs-btn quiet" data-act="promote-all" title="全部提升本页元素为自由块（实验，可逐个收回）">⇧ 提升</button>
+          <button class="lcs-btn quiet" data-act="promote-all" title="全部提升：把本页所有作者元素变成可自由拖拽的自由块（实验，可逐个收回 ⤵）">⇧ 提升全部</button>
           <button class="lcs-btn primary" data-act="present" title="退出编辑并放映 (E)">▶ 放映</button>
           <button class="lcs-btn quiet" data-act="exit" title="退出编辑 (E)">退出</button>
         </div>
