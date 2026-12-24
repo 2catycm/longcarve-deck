@@ -984,7 +984,10 @@ function addBlock(type) {
 //     The promoted content lives as an ordinary type:"html" block (model.promoted
 //     = pid), so drag/persist/export/restore all reuse the existing block pipeline.
 // ===========================================================================
-const PROMOTE_SEL = 'h1,h2,h3,h4,p,ul,ol,table,figure,.q,.eq,.takeaway,.kpi,blockquote,pre,.cols';
+const PROMOTE_SEL = 'h1,h2,h3,h4,p,ul,ol,table,figure,.q,.eq,.takeaway,.kpi,blockquote,pre,.cols,.thu-t,.thu-pic,.thu-table,.thu-chartbox,.thu-fill';
+// Authored elements that may be promoted: top-level flow children of a slide/col,
+// or direct children of a fixed-size stage canvas (thu-ppt 复刻型主题).
+const PROMOTE_PARENTS = ['slide', 'col', 'stage-canvas'];
 
 function assignPids() {
   liveSlides().forEach((slide) => {
@@ -994,7 +997,7 @@ function assignPids() {
       if (el.closest('.edit-overlay')) return;          // never touch free-block internals
       const p = el.parentElement;
       if (!p) return;
-      if (p.classList.contains('slide') || p.classList.contains('col')) el.dataset.pid = sid + ':p' + (n++);
+      if (PROMOTE_PARENTS.some((c) => p.classList.contains(c))) el.dataset.pid = sid + ':p' + (n++);
     });
   });
 }
@@ -1019,8 +1022,18 @@ function applyPromotions() {                 // boot/restore: hide originals rec
 function localRectOf(slide, el) {
   const pt = slide.style.transform, po = slide.style.transformOrigin, pz = slide.style.zoom;
   slide.style.transform = 'none'; slide.style.transformOrigin = '0 0'; slide.style.zoom = '';
-  const r = el.getBoundingClientRect();
-  const box = { x: r.left, y: r.top, w: r.width, h: r.height };
+  let box;
+  const canvas = el.closest('.stage-canvas');
+  if (canvas) {
+    // Fixed-size stage (thu-ppt 复刻型主题): the canvas carries its own inner
+    // scale and centering offset. offsetLeft/Top/Width/Height report the natural
+    // 1280×720 layout coords straight from the box, so no scale math is needed
+    // and the promoted clone lands in the same slide-local frame.
+    box = { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight };
+  } else {
+    const r = el.getBoundingClientRect();
+    box = { x: r.left, y: r.top, w: r.width, h: r.height };
+  }
   slide.style.transform = pt; slide.style.transformOrigin = po; slide.style.zoom = pz;
   return box;
 }
@@ -1056,9 +1069,13 @@ function promoteElement(el) {
   clone.removeAttribute('contenteditable'); clone.classList.remove('editable-text');
   clone.querySelectorAll('[data-eid],[data-pid]').forEach((n) => { n.removeAttribute('data-eid'); n.removeAttribute('data-pid'); });
   clone.removeAttribute('data-eid');
+  // The free-block wrapper carries x/y/w/h; strip the original's absolute
+  // geometry from the clone so it doesn't double-offset inside the wrapper.
+  ['left', 'top', 'right', 'bottom', 'width', 'height'].forEach((p) => clone.style.removeProperty(p));
   const model = {
     id: nextId(), type: 'html', content: clone.outerHTML, promoted: pid,
-    x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w),  // ceil: never under-size the copy (a sub-px round-down could force the text to wrap 1 extra line, nudging the edit-stage autofit)
+    x: Math.round(box.x), y: Math.round(box.y), w: Math.ceil(box.w), h: Math.ceil(box.h),
+    // ceil: never under-size the copy (a sub-px round-down could force the text to wrap 1 extra line, nudging the edit-stage autofit)
   };
   s.blocks.push(model);
   s.promoted[pid] = model.id;
@@ -1383,7 +1400,7 @@ function openBlockEditor(slide, sid, model, el) {
 // ===========================================================================
 // 6. Inline text editing (contenteditable) — stable eids "<sid>:<n>"
 // ===========================================================================
-const TEXT_SEL = 'h1,h2,h3,h4,p,li,figcaption,.takeaway';
+const TEXT_SEL = 'h1,h2,h3,h4,p,li,figcaption,.takeaway,.thu-t';
 
 function assignEids() {
   liveSlides().forEach((slide) => {
@@ -1391,6 +1408,7 @@ function assignEids() {
     let n = 0;
     slide.querySelectorAll(TEXT_SEL).forEach((el) => {
       if (el.closest('.edit-overlay')) return;   // skip free-block internals
+      if (el.closest(TEXT_SEL) !== el) return;   // ancestor already matched -> one eid per outermost
       el.dataset.eid = sid + ':' + (n++);
     });
   });
@@ -2798,6 +2816,14 @@ document.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.target.closest && e.target.closest('#deck-toolbar, #deck-filmstrip, #deck-blockedit, #deck-promote-btn, aside.notes, #lc-studio, #lc-selbar, #lcs-palette, .lcs-ctx-menu, .lcs-menu, #deck-knobs, #deck-xray, #deck-note')) return;
+  // Authored promotable element: promote it on first selection, then select the
+  // resulting free block so drag/resize/geom/HUD reuse the block pipeline.
+  const promEl = eligiblePromote(e.target);
+  if (promEl) {
+    const bEl = promoteElement(promEl);
+    if (bEl) selectBlock(bEl);
+    return;
+  }
   clearSelection();
 }, true);
 
@@ -3140,6 +3166,7 @@ window.__lcDeckEditor = {
   canUndo, canRedo, canPaste, undo, redo, addBlock,
   showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
   refreshNoteChips,
+  promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
   get store() { return store; }, get editIdx() { return editIdx; },
 };
 
@@ -3237,6 +3264,26 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
     t('distribute h evens the center gaps',
       Math.abs((cs[1] - cs[0]) - (cs[2] - cs[1])) <= 1, JSON.stringify(cs));
     t('distribute h keeps extremes in place', dxs[0] === 0 && dxs[2] === 900, JSON.stringify(dxs));
+
+    // --- promote / demote round-trip on a synthetic authored element (same path as thu-ppt) ---
+    t('text selector covers thu-t', TEXT_SEL.includes('.thu-t'));
+    t('promote selector covers thu primitives',
+      PROMOTE_SEL.includes('.thu-t') && PROMOTE_SEL.includes('.thu-pic') &&
+      PROMOTE_SEL.includes('.thu-table') && PROMOTE_SEL.includes('.thu-chartbox'));
+    const probeAuth = document.createElement('div');
+    probeAuth.className = 'thu-t';
+    probeAuth.textContent = 'probe-authored';
+    slide.appendChild(probeAuth);
+    assignPids();
+    t('authored element gets a pid for promotion', !!probeAuth.dataset.pid);
+    const probePromoted = promoteElement(probeAuth);
+    t('promoteElement clones to a free block', !!probePromoted);
+    t('original is hidden after promote', probeAuth.classList.contains('promoted-hidden'));
+    const probePm = probePromoted && slideStoreBySid(sid).blocks.find((b) => b.id === probePromoted.dataset.bid);
+    t('promoted block keeps geometry', !!probePm && probePm.x != null && probePm.w > 0);
+    if (probePm) demoteBlock(slide, sid, probePm, probePromoted);
+    t('demote restores the original', !probeAuth.classList.contains('promoted-hidden'));
+    probeAuth.remove();
 
     // --- note chip: card collapsed by default, chip toggles open/closed ---
     const note = noteEl(slide);

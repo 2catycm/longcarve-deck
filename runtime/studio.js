@@ -166,6 +166,7 @@
           <button class="lcs-btn" data-act="palette" title="命令面板 (⌘K)"><span class="lcs-kbd">⌘K</span>命令</button>
           <button class="lcs-btn" data-act="insert" title="插入页面模板">＋ 插入</button>
           <button class="lcs-btn outline" data-act="export" title="导出 HTML / JSON / PDF">导出</button>
+          <button class="lcs-btn quiet" data-act="promote-all" title="全部提升本页元素为自由块（实验，可逐个收回）">⇧ 提升</button>
           <button class="lcs-btn primary" data-act="present" title="退出编辑并放映 (E)">▶ 放映</button>
           <button class="lcs-btn quiet" data-act="exit" title="退出编辑 (E)">退出</button>
         </div>
@@ -301,6 +302,7 @@
       'zoom-out': () => nudgeStageZoom(-.05),
       'zoom-fit': () => resetStageZoom(),
       help: () => openHelp(),
+      'promote-all': () => promoteAllOnSlide(),
     };
     (actions[act] || (() => {}))();
   }
@@ -818,6 +820,15 @@
     });
   }
 
+  // Promote the first non-promoted authored element on the active slide.
+  function promoteFirstOnSlide() {
+    const E = window.__lcDeckEditor;
+    if (!E) return;
+    const slide = liveSlides()[editIdx];
+    const el = slide && slide.querySelector('[data-pid]:not(.promoted-hidden)');
+    if (el) E.promoteElement(el);
+  }
+
   function commands() {
     const cmds = [
       { kind: '动作', label: '新建幻灯片', run: () => { addSlide(); sync(); } },
@@ -829,6 +840,8 @@
       { kind: '动作', label: '打开讲者备注', run: () => setTab('notes') },
       { kind: '动作', label: '打开编辑快捷键', run: () => openHelp() },
       { kind: '动作', label: '重置全部编辑（危险）', run: () => resetEdits() },
+      { kind: '提升', label: '提升本页首个元素为自由块', run: promoteFirstOnSlide },
+      { kind: '提升', label: '全部提升本页元素（实验）', run: () => promoteAllOnSlide() },
     ];
     themeList().forEach((t) => cmds.push({ kind: '主题', label: `切换到主题：${t.title}`, run: () => { applyTheme(t.id); sync(); } }));
     LAYOUTS.forEach(([id, label]) => cmds.push({ kind: '版式', label: `本页版式：${LAYOUT_LABEL[id] || label}`, run: () => { setSlideLayout(id); sync(); } }));
@@ -927,7 +940,7 @@
     window.addEventListener('scroll', closeCtxMenu, true);
     window.addEventListener('wheel', closeCtxMenu, true);
   }
-  function openCtxMenu(x, y) {
+  function openCtxMenu(x, y, ctxEl) {
     buildCtxMenu();
     closeMenu();
     closePalette();
@@ -935,30 +948,46 @@
     const multi = selectionEls().length > 1;
     const dist = selectionEls().length >= 3;   // distribute needs 3+ selected blocks
     const locked = info && info.model.locked;
-    const items = [
-      { label: '剪切', kbd: 'Ctrl+X', run: () => cutSelected(), disabled: !info },
-      { label: '复制', kbd: 'Ctrl+C', run: () => copySelected(), disabled: !info },
-      { label: '粘贴', kbd: 'Ctrl+V', run: () => pasteClipboard(), disabled: !canPaste() },
-      { label: '复制一份', kbd: 'Ctrl+D', run: () => duplicateSelected(), disabled: !info },
-      { label: '删除', kbd: 'Del', danger: true, run: () => deleteSelected(), disabled: !info },
-      'sep',
-      { label: '置于顶层', run: () => bumpLayer('front'), disabled: !info },
-      { label: '置于底层', run: () => bumpLayer('back'), disabled: !info },
-      { label: locked ? '解锁' : '锁定', run: () => toggleLock(), disabled: !info },
-      'sep',
-      { label: '左对齐', run: () => alignSelection('left') },
-      { label: '水平居中', run: () => alignSelection('hcen') },
-      { label: '右对齐', run: () => alignSelection('right') },
-      { label: '顶对齐', run: () => alignSelection('top') },
-      { label: '垂直居中', run: () => alignSelection('vcen') },
-      { label: '底对齐', run: () => alignSelection('bottom') },
-      'sep',
-      { label: '等宽', run: () => equalSize('w'), disabled: !multi },
-      { label: '等高', run: () => equalSize('h'), disabled: !multi },
-      'sep',
-      { label: '水平分布', run: () => distributeSelection('h'), disabled: !dist },
-      { label: '垂直分布', run: () => distributeSelection('v'), disabled: !dist },
-    ];
+    const E = window.__lcDeckEditor;
+    let items;
+    if (ctxEl && ctxEl.matches && ctxEl.matches('[data-pid]')) {
+      // right-click on an authored (promotable) element
+      items = [
+        { label: '⤴ 提升为自由块', run: () => E && E.promoteElement(ctxEl) },
+        'sep',
+        { label: '⇧ 全部提升本页（实验）', run: () => promoteAllOnSlide() },
+      ];
+    } else if (!ctxEl) {
+      // right-click on empty stage
+      items = [
+        { label: '⇧ 全部提升本页（实验）', run: () => promoteAllOnSlide() },
+      ];
+    } else {
+      items = [
+        { label: '剪切', kbd: 'Ctrl+X', run: () => cutSelected(), disabled: !info },
+        { label: '复制', kbd: 'Ctrl+C', run: () => copySelected(), disabled: !info },
+        { label: '粘贴', kbd: 'Ctrl+V', run: () => pasteClipboard(), disabled: !canPaste() },
+        { label: '复制一份', kbd: 'Ctrl+D', run: () => duplicateSelected(), disabled: !info },
+        { label: '删除', kbd: 'Del', danger: true, run: () => deleteSelected(), disabled: !info },
+        'sep',
+        { label: '置于顶层', run: () => bumpLayer('front'), disabled: !info },
+        { label: '置于底层', run: () => bumpLayer('back'), disabled: !info },
+        { label: locked ? '解锁' : '锁定', run: () => toggleLock(), disabled: !info },
+        'sep',
+        { label: '左对齐', run: () => alignSelection('left') },
+        { label: '水平居中', run: () => alignSelection('hcen') },
+        { label: '右对齐', run: () => alignSelection('right') },
+        { label: '顶对齐', run: () => alignSelection('top') },
+        { label: '垂直居中', run: () => alignSelection('vcen') },
+        { label: '底对齐', run: () => alignSelection('bottom') },
+        'sep',
+        { label: '等宽', run: () => equalSize('w'), disabled: !multi },
+        { label: '等高', run: () => equalSize('h'), disabled: !multi },
+        'sep',
+        { label: '水平分布', run: () => distributeSelection('h'), disabled: !dist },
+        { label: '垂直分布', run: () => distributeSelection('v'), disabled: !dist },
+      ];
+    }
     ctxMenu.innerHTML = '';
     items.forEach((it) => {
       if (it === 'sep') { ctxMenu.appendChild(el('hr')); return; }
@@ -987,14 +1016,20 @@
     if (!document.documentElement.classList.contains('lc-studio-on')) return;
     const t = e.target;
     if (!t.closest) return;
-    // keep native menu over shell chrome, floating panels and text editors
+    // keep native menu over shell chrome and floating panels
     if (t.closest('#lc-studio, #lc-selbar, #lcs-palette, .lcs-menu, .lcs-ctx-menu, #deck-blockedit, #deck-xray, #deck-note, #deck-knobs')) return;
-    if (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')) return;
     const blk = t.closest('.edit-block');
-    if (!blk) return;                       // empty stage: leave the native menu alone
+    const authored = t.closest('[data-pid]');
+    if (!blk && !authored) return;            // empty stage: leave the native menu alone
+    // free-block text bodies keep the native caret/menu; authored elements get the promote menu
+    if (blk && t.closest('.eb-body')?.isContentEditable) return;
     e.preventDefault();
-    if (!blk.classList.contains('eb-selected')) { clearExtraSel(); selectBlock(blk); }
-    openCtxMenu(e.clientX, e.clientY);
+    if (blk) {
+      if (!blk.classList.contains('eb-selected')) { clearExtraSel(); selectBlock(blk); }
+      openCtxMenu(e.clientX, e.clientY, blk);
+    } else {
+      openCtxMenu(e.clientX, e.clientY, authored);
+    }
   }, true);
 
   // -------------------------------------------------------------------------
