@@ -15,6 +15,7 @@ from pathlib import Path
 import argparse
 import base64
 import json
+import mimetypes
 import re
 import shutil
 import subprocess
@@ -598,6 +599,33 @@ def build(deck_dir: Path) -> int:
         print(f"inlined section: sections/{f.name}")
     if not fragments:
         print(f"note: no sections/*.html under {deck_dir} — building the title slide only")
+
+    # deck.inline_assets = true — embed local <img src="assets/..."> references as
+    # data: URIs so the built index.html is one portable file (double-click,
+    # email, upload). Off by default: a longcarve deck is normally a folder
+    # (index.html + assets/, see top of this file), and a logo shown on every
+    # slide would be duplicated on every slide when inlined.
+    if cfg.get("inline_assets"):
+        blob_cache: dict[str, str] = {}
+        ref_count = 0
+
+        def _data_uri(rel: str) -> str:
+            nonlocal ref_count
+            p = (deck_dir / rel).resolve()
+            if deck_dir not in p.parents or not p.is_file():
+                print(f"WARNING: inline_assets: {rel} not found — left as-is")
+                return rel
+            if rel not in blob_cache:
+                mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                blob_cache[rel] = ("data:" + mime + ";base64,"
+                                   + base64.b64encode(p.read_bytes()).decode("ascii"))
+            ref_count += 1
+            return blob_cache[rel]
+
+        img_re = re.compile(r'(<img\b[^>]*?\bsrc=)(["\'])(assets/[^"\']+)\2')
+        body = [img_re.sub(lambda m: m.group(1) + m.group(2) + _data_uri(m.group(3)) + m.group(2), b)
+                for b in body]
+        print(f"inlined {ref_count} asset reference(s) from {len(blob_cache)} file(s)")
 
     # Bake serve.py's edits.json so a fresh browser profile (and the headless
     # PDF/PNG export, which can never see localStorage) shows the same edits.

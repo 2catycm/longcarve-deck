@@ -94,7 +94,7 @@ python3 serve.py example --host 127.0.0.1     # 只想本机可见时显式收�
 `?selftest=1` 会改动 store 并在结束时清掉本 deck 的 localStorage，**不要对着有价值的
 编辑跑它**。
 
-`deck.toml` 必填 `deck.id` 与 `deck.title`，其余（`kicker` / `subtitle` / `notes` / `deco` / `theme` / `title_section`）可选：
+`deck.toml` 必填 `deck.id` 与 `deck.title`，其余（`kicker` / `subtitle` / `notes` / `deco` / `theme` / `title_section` / `inline_assets`）可选：
 
 ```toml
 [deck]
@@ -108,6 +108,7 @@ $ make pdfs
   0 warnings"""              # 标题页左下的等宽装饰块；不写就不画
 theme = ""                    # "" | atlas | longcarve | longcarve2 | thu | thu-dark | thu-ppt | minimal
 title_section = ""            # 可选：相对 deck 目录的封面片段，替换自动生成的标题页（复刻型主题用）
+inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌成 data: URI，index.html 单文件可带走（默认仍随目录分发）
 ```
 
 > **`deco` 缺省是空的，这是故意的。** 它曾经在 `build.py` 里写死成一段

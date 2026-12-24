@@ -1406,6 +1406,7 @@ def build_deck(pptx: Path, out_dir: Path, deck_id: str | None, title: str | None
         f'# 由 tools/pptx_to_thu_ppt.py 从 {toml_escape(pptx.name)} 逐页复刻；页面是固定 1280×720 的绝对定位舞台。\n'
         'theme = "thu-ppt"\n'
         'title_section = "cover.html"\n'
+        'inline_assets = true\n'
         f'notes = "共 {n_slides} 页，由 pptx 转换生成；每页的讲者备注见页面内 aside.notes。"\n'
     )
     (out_dir / "deck.toml").write_text(toml, encoding="utf-8")
