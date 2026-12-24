@@ -503,6 +503,9 @@
     ta.value = s ? noteText(s) : '';
     const c = $('#lcs-notes-count', shell);
     if (c) c.textContent = `${ta.value.length} 字`;
+    if (window.__lcDeckEditor && window.__lcDeckEditor.refreshNoteChips) {
+      window.__lcDeckEditor.refreshNoteChips();
+    }
   }
 
   function onNoteInput() {
@@ -755,6 +758,7 @@
     closePalette();
     const info = selectedInfo();
     const multi = selectionEls().length > 1;
+    const dist = selectionEls().length >= 3;   // distribute needs 3+ selected blocks
     const locked = info && info.model.locked;
     const items = [
       { label: '剪切', kbd: 'Ctrl+X', run: () => cutSelected(), disabled: !info },
@@ -776,6 +780,9 @@
       'sep',
       { label: '等宽', run: () => equalSize('w'), disabled: !multi },
       { label: '等高', run: () => equalSize('h'), disabled: !multi },
+      'sep',
+      { label: '水平分布', run: () => distributeSelection('h'), disabled: !dist },
+      { label: '垂直分布', run: () => distributeSelection('v'), disabled: !dist },
     ];
     ctxMenu.innerHTML = '';
     items.forEach((it) => {

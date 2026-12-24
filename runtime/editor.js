@@ -406,26 +406,35 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
     border:1px solid var(--line,#263145); border-radius:5px; padding:2px 4px;
   }
 
-  /* --- speaker notes (edit mode): floating card pinned to the slide's lower-left,
-     so the note label no longer sits inline on top of the authored content. The
-     aside itself stays in the DOM (hidden in present/export by theme.css); only the
-     edit-mode layout is overridden here, and this <style> is stripped on export. --- */
-  html.editing aside.notes {
-    position:absolute; left:22px; bottom:18px; max-width:64%;
-    max-height:38%; overflow:auto;
+  /* --- speaker notes (edit mode): collapsed by default behind a small chip; the
+     card only opens when the chip is clicked, so the canvas stays unoccluded until
+     the author asks for it. The aside stays in the DOM (hidden in present/export by
+     theme.css); this <style> is editor chrome and is stripped on export. --- */
+  html.editing aside.notes { display:none; }
+  html.editing aside.notes.notes-open {
+    display:block; position:absolute; left:22px; bottom:52px; max-width:64%;
+    max-height:34%; overflow:auto;
     margin:0; padding:8px 10px;
-    background:rgba(12,16,23,.85); border:1px solid rgba(56,189,248,.25);
+    background:rgba(12,16,23,.88); border:1px solid rgba(56,189,248,.25);
     border-left:3px solid var(--accent-2,#38bdf8); border-radius:9px;
     color:#e6edf7; font-size:12px; font-style:normal; line-height:1.5;
     box-shadow:0 10px 28px rgba(0,0,0,.42); z-index:8;
   }
-  html.editing aside.notes::-webkit-scrollbar { width:6px; }
-  html.editing aside.notes::-webkit-scrollbar-thumb { background:rgba(148,163,184,.4); border-radius:3px; }
-  html.editing aside.notes::before {
+  html.editing aside.notes.notes-open::-webkit-scrollbar { width:6px; }
+  html.editing aside.notes.notes-open::-webkit-scrollbar-thumb { background:rgba(148,163,184,.4); border-radius:3px; }
+  html.editing aside.notes.notes-open::before {
     content:"备注"; margin-right:6px;
     font:700 10px/1 ui-monospace,monospace; color:var(--accent-2,#38bdf8);
   }
-  html.editing aside.notes.notes-editing { position:absolute; }
+  .notes-chip {
+    position:absolute; left:22px; bottom:18px; z-index:9;
+    display:inline-flex; align-items:center; gap:6px;
+    padding:5px 10px; border:1px solid rgba(56,189,248,.30); border-radius:999px;
+    background:rgba(12,16,23,.85); color:#cfe6f5;
+    font:600 11px/1 ui-monospace,monospace; cursor:pointer; user-select:none;
+  }
+  .notes-chip:hover { border-color:rgba(56,189,248,.6); color:#fff; }
+  .notes-chip.on { background:var(--accent-2,#38bdf8); color:#0c1017; border-color:transparent; }
   html.editing aside.notes.notes-editing .notes-body {
     min-height:1.1em; cursor:text; outline:1px dotted rgba(56,189,248,.5); outline-offset:3px; border-radius:4px;
   }
@@ -817,7 +826,7 @@ function attachDrag(el, slide, sid, model) {
       o.el.style.transform = `translate(${o.model.x}px, ${o.model.y}px)`;
     });
     drawGuides(slide, snap.guides);
-    showBadge(el, `${model.x}, ${model.y}`);
+    showBadge(el, `${model.x}, ${model.y} · ${el.offsetWidth}×${el.offsetHeight}`);
   });
   const end = (e) => {
     if (!dragging) return;
@@ -918,7 +927,7 @@ function attachResize(handle, dir, el, slide, sid, model) {
     el.style.width = model.w + 'px';
     el.style.height = model.h + 'px';
     el.style.transform = `translate(${model.x}px, ${model.y}px)`;
-    showBadge(el, `${model.w} × ${model.h}`);
+    showBadge(el, `${model.w} × ${model.h} · ${model.x}, ${model.y}`);
   });
   const end = (e) => {
     if (!active) return;
@@ -1127,6 +1136,25 @@ document.addEventListener('mouseover', (e) => {
 // ===========================================================================
 function noteEl(slide) { return slide ? slide.querySelector('aside.notes') : null; }
 
+// Slides whose note card is currently expanded (sid -> true). In-memory only;
+// a fresh edit session starts collapsed on every slide.
+const openNotes = new Set();
+
+function refreshNoteChip(el, chip) {
+  const body = el.querySelector('.notes-body') || el;
+  const text = (body.innerText || body.textContent || '').trim();
+  chip.textContent = text ? `备注 · ${text.length} 字` : '备注';
+  chip.title = text ? '点击收起备注卡片' : '备注为空，点击展开编辑';
+}
+function refreshNoteChips() {
+  liveSlides().forEach((slide) => {
+    const el = noteEl(slide);
+    if (!el || !el.parentElement) return;
+    const chip = el.parentElement.querySelector(':scope > .notes-chip');
+    if (chip) refreshNoteChip(el, chip);
+  });
+}
+
 function notesModel(sid) {                 // lazily create the notes sub-store
   const s = slideStoreBySid(sid);
   if (!s.notes) s.notes = {};
@@ -1207,15 +1235,33 @@ function decorateNote(el, slide, sid, on) {
     body.setAttribute('contenteditable', 'true');
     const m = store.slides[sid] && store.slides[sid].notes;
     el.style.transform = (m && (m.x || m.y)) ? `translate(${m.x || 0}px, ${m.y || 0}px)` : '';
+    // Collapsed by default; a chip toggles the card open so the canvas is unoccluded.
+    let chip = el.parentElement.querySelector(':scope > .notes-chip');
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.type = 'button'; chip.className = 'notes-chip'; chip.dataset.editorChrome = '1';
+      chip.addEventListener('click', () => {
+        const open = el.classList.toggle('notes-open');
+        chip.classList.toggle('on', open);
+        open ? openNotes.add(sid) : openNotes.delete(sid);
+      });
+      el.parentElement.insertBefore(chip, el);
+    }
+    el.classList.toggle('notes-open', openNotes.has(sid));
+    chip.classList.toggle('on', openNotes.has(sid));
+    refreshNoteChip(el, chip);
   } else {
     const handle = el.querySelector(':scope > .notes-handle');
     if (handle) handle.remove();
+    const chip = el.parentElement && el.parentElement.querySelector(':scope > .notes-chip');
+    if (chip) chip.remove();
+    openNotes.delete(sid);
     const body = el.querySelector(':scope > .notes-body');
     if (body) {                            // unwrap: hoist body children back onto the aside
       while (body.firstChild) el.insertBefore(body.firstChild, body);
       body.remove();
     }
-    el.classList.remove('notes-editing', 'dragging');
+    el.classList.remove('notes-editing', 'notes-open', 'dragging');
     el.removeAttribute('contenteditable');
     el.style.transform = '';               // present/export: no leftover transform
   }
@@ -3024,6 +3070,7 @@ window.__lcDeckEditor = {
   selectAllBlocks, cycleBlockSelection, setBlockGeom,
   canUndo, canRedo, canPaste, undo, redo, addBlock,
   showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
+  refreshNoteChips,
   get store() { return store; }, get editIdx() { return editIdx; },
 };
 
@@ -3108,6 +3155,29 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
     t('geom input writes x/y/w/h on the model',
       gi.model.x === 50 && gi.model.y === 60 && gi.model.w === 220 && gi.model.h === 110,
       `${gi.model.x}/${gi.model.y}/${gi.model.w}/${gi.model.h}`);
+
+    // --- distribute: 3+ blocks spread evenly between the two extremes ---
+    b.m.locked = false; b.el.classList.remove('eb-locked');
+    const dModels = slideStoreBySid(sid).blocks;
+    dModels[0].x = 0; dModels[1].x = 300; dModels[2].x = 900;
+    selectAllBlocks();
+    distributeSelection('h');
+    const dxs = dModels.map((m) => m.x).sort((p, q) => p - q);
+    const centers = dModels.map((m) => m.x + (m.w || 0) / 2);
+    const cs = centers.slice().sort((p, q) => p - q);
+    t('distribute h evens the center gaps',
+      Math.abs((cs[1] - cs[0]) - (cs[2] - cs[1])) <= 1, JSON.stringify(cs));
+    t('distribute h keeps extremes in place', dxs[0] === 0 && dxs[2] === 900, JSON.stringify(dxs));
+
+    // --- note chip: card collapsed by default, chip toggles open/closed ---
+    const note = noteEl(slide);
+    if (note) {
+      const chip = note.parentElement.querySelector(':scope > .notes-chip');
+      t('note chip renders in edit mode', !!chip);
+      t('note card starts collapsed', !note.classList.contains('notes-open'));
+      if (chip) { chip.click(); t('chip click opens the card', note.classList.contains('notes-open')); chip.click(); t('second chip click collapses it', !note.classList.contains('notes-open')); }
+    } else t('note chip (no note aside in this deck)', true, 'skipped');
+
     t('history can undo after a mutation', canUndo(), `histIdx=${histIdx}`);
     const beforeUndo = histIdx;
     undo();
