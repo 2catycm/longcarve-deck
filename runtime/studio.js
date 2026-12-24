@@ -40,10 +40,15 @@
   let selbar = null;
   let activeTab = 'design';
   let thumbSig = '';
+  let thumbIO = null;
+  let lastThumbIdx = -1;
+  let thumbRefreshTimer = null;
+  let helpEl = null;
   let toastTimer = null;
   let noteTimer = null;
   let storageMode = 'file';
 
+  const LAZY_THUMBS_AT = 24;
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -95,12 +100,28 @@
   }
 
   function saveLabel() {
-    if (diskState === 'saving') return ['saving', '写盘中'];
-    if (diskState === 'error') return ['error', '写盘失败'];
-    if (diskState === 'fallback') return ['error', 'Board 离线 · 本地缓存'];
-    if (diskState === 'saved') return ['saved', storageMode === 'file' ? '已写盘' : 'Board 已存'];
-    if (diskState === 'local') return ['local', '仅浏览器缓存'];
+    if (diskState === 'saving') return ['saving', '保存中…'];
+    if (diskState === 'error') return ['error', '保存失败'];
+    if (diskState === 'fallback') return ['error', 'Board 离线 · 已存本地'];
+    if (diskState === 'saved') return ['saved', storageMode === 'file' ? '已写盘' : 'Board 已保存'];
+    if (diskState === 'local') return ['local', '已自动保存'];
     return ['saved', '自动保存'];
+  }
+
+  function saveBadgeTitle() {
+    if (diskState === 'local') return '编辑保存在此浏览器的本地存储（file:// 模式）；用「导出」可固化 HTML';
+    if (diskState === 'saved') return '已写入 deck/edits.json，构建时自动烘焙进 HTML';
+    if (diskState === 'error') return '写入失败：请检查 serve.py 或本地存储权限';
+    if (diskState === 'fallback') return 'Board 离线，已写入本地缓存 edits.json';
+    if (diskState === 'saving') return '正在写入 edits.json…';
+    return '修改会自动保存';
+  }
+
+  function updateSaveBadge() {
+    if (!shell) return;
+    const [state, label] = saveLabel();
+    const save = $('#lcs-save', shell);
+    if (save) { save.className = 'lcs-save ' + state; save.textContent = label; save.title = saveBadgeTitle(); }
   }
 
   function toast(msg) {
@@ -128,20 +149,24 @@
       <header class="lcs-top">
         <div class="lcs-brand" title="LongCarve Deck Studio">
           <span class="lcs-seal">雕</span>
-          <span class="lcs-brand-copy"><b>LongCarve</b><span>DECK STUDIO</span></span>
+          <span class="lcs-brand-copy"><b>LongCarve</b><span>Studio</span></span>
         </div>
         <div class="lcs-doc">
           <span class="lcs-doc-title" id="lcs-doc-title"></span>
           <span class="lcs-save" id="lcs-save">自动保存</span>
         </div>
         <div class="lcs-actions">
-          <button class="lcs-btn quiet" data-act="undo" title="撤销 (Ctrl/Cmd+Z)">↶</button>
-          <button class="lcs-btn quiet" data-act="redo" title="重做 (Ctrl/Cmd+Shift+Z)">↷</button>
+          <button class="lcs-btn icon" data-act="undo" title="撤销 (⌘Z)" aria-label="撤销">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
+          </button>
+          <button class="lcs-btn icon" data-act="redo" title="重做 (⇧⌘Z)" aria-label="重做">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg>
+          </button>
           <span class="lcs-divider"></span>
-          <button class="lcs-btn" data-act="palette" title="命令面板">⌘K <span class="lcs-kbd">命令</span></button>
-          <button class="lcs-btn" data-act="insert">＋ 插入</button>
-          <button class="lcs-btn primary" data-act="present">▶ 放映</button>
-          <button class="lcs-btn" data-act="export">导出</button>
+          <button class="lcs-btn" data-act="palette" title="命令面板 (⌘K)"><span class="lcs-kbd">⌘K</span>命令</button>
+          <button class="lcs-btn" data-act="insert" title="插入页面模板">＋ 插入</button>
+          <button class="lcs-btn outline" data-act="export" title="导出 HTML / JSON / PDF">导出</button>
+          <button class="lcs-btn primary" data-act="present" title="退出编辑并放映 (E)">▶ 放映</button>
           <button class="lcs-btn quiet" data-act="exit" title="退出编辑 (E)">退出</button>
         </div>
       </header>
@@ -153,68 +178,86 @@
           <button class="lcs-icon-btn" data-act="new-slide" title="新建幻灯片">＋</button>
         </div>
         <div class="lcs-thumbs" id="lcs-thumbs"></div>
-        <div class="lcs-left-foot">拖动排序 · 悬停复制/删除<br>双击缩略图可改名（浏览器 prompt）</div>
+        <div class="lcs-left-foot">拖动排序 · 双击缩略图重命名</div>
       </aside>
 
       <main class="lcs-stage">
         <div class="lcs-stage-label" id="lcs-stage-label"></div>
-        <div class="lcs-stage-hint">拖动元素到任意位置 · 方向键微调 · Shift 多选</div>
+        <div class="lcs-stage-hint">拖动元素到任意位置 · 方向键微调 · Shift 点击多选</div>
       </main>
 
       <aside class="lcs-right">
-        <div class="lcs-tabs" id="lcs-tabs">
-          <button class="lcs-tab active" data-tab="design">设计</button>
-          <button class="lcs-tab" data-tab="insert">插入</button>
-          <button class="lcs-tab" data-tab="notes">备注</button>
-          <button class="lcs-tab" data-tab="inspect">检查</button>
+        <div class="lcs-tabs" id="lcs-tabs" role="tablist">
+          <button class="lcs-tab active" data-tab="design" role="tab">设计</button>
+          <button class="lcs-tab" data-tab="insert" role="tab">插入</button>
+          <button class="lcs-tab" data-tab="notes" role="tab">备注</button>
+          <button class="lcs-tab" data-tab="inspect" role="tab">检查</button>
         </div>
         <div class="lcs-panels">
           <section class="lcs-panel active" data-panel="design">
-            <div class="lcs-kicker">主题</div>
-            <div class="lcs-themes" id="lcs-themes"></div>
-            <div class="lcs-kicker">版式 · 本页</div>
-            <div class="lcs-layouts" id="lcs-layouts"></div>
-            <div class="lcs-kicker">本页旋钮</div>
-            <p class="lcs-copy">带 <code>data-knobs</code> 的页面会自动出现滑杆；没有声明时，用版式与组件库先定结构。</p>
-            <div id="lcs-knobs"></div>
-            <div class="lcs-kicker">存储 · 本 deck</div>
-            <select class="lcs-storage" id="lcs-storage" aria-label="Deck 资产存储">
-              <option value="file">文件（默认，权威副本）</option>
-              <option value="plugin-data">Board 数据面（本地缓存保留）</option>
-              <option value="board-card">Board 索引卡（隐藏 doc 卡）</option>
-            </select>
-            <p class="lcs-copy" id="lcs-storage-note">文件始终是构建读取的权威副本；Board 是可选同步面。切换不迁移、不删除本地文件。</p>
+            <div class="lcs-sec">
+              <div class="lcs-kicker">主题</div>
+              <div class="lcs-themes" id="lcs-themes"></div>
+            </div>
+            <div class="lcs-sec">
+              <div class="lcs-kicker">版式</div>
+              <div class="lcs-layouts" id="lcs-layouts"></div>
+            </div>
+            <div class="lcs-sec" id="lcs-knob-sec" hidden>
+              <div class="lcs-kicker">本页参数</div>
+              <div id="lcs-knobs"></div>
+            </div>
           </section>
 
           <section class="lcs-panel" data-panel="insert">
-            <div class="lcs-kicker">版式库</div>
-            <p class="lcs-copy">插入的是一页可继续编辑的语义 HTML，不是截图。先用版式，再改文案。</p>
+            <div class="lcs-kicker">插入页面</div>
+            <p class="lcs-copy">插入后可继续编辑的页面模板，文案与版式都能再改。</p>
             <div class="lcs-template-grid" id="lcs-templates"></div>
           </section>
 
           <section class="lcs-panel" data-panel="notes">
             <div class="lcs-kicker">讲者备注</div>
-            <p class="lcs-copy">只出现在演讲者模式；观众窗口与导出 HTML 都不会显示。</p>
+            <div class="lcs-notes-context" id="lcs-notes-context"></div>
             <textarea class="lcs-notes" id="lcs-notes" placeholder="写下这一页要讲、但不想放在幻灯片上的内容…"></textarea>
             <div class="lcs-notes-meta"><span id="lcs-notes-count">0 字</span><span>自动保存</span></div>
+            <p class="lcs-copy">只在演讲者模式显示，观众窗口与导出页面都看不到。</p>
           </section>
 
           <section class="lcs-panel" data-panel="inspect">
-            <div class="lcs-kicker">选中对象</div>
-            <div id="lcs-inspect"></div>
+            <div class="lcs-sec">
+              <div class="lcs-kicker">当前页</div>
+              <div id="lcs-pageinfo"></div>
+            </div>
+            <div class="lcs-sec">
+              <div class="lcs-kicker">选中对象</div>
+              <div id="lcs-inspect"></div>
+            </div>
+            <div class="lcs-sec" id="lcs-storage-sec" hidden>
+              <div class="lcs-kicker">存储</div>
+              <select class="lcs-storage" id="lcs-storage" aria-label="Deck 资产存储">
+                <option value="file">文件（默认，权威副本）</option>
+                <option value="plugin-data">Board 数据面（本地缓存保留）</option>
+                <option value="board-card">Board 索引卡（隐藏 doc 卡）</option>
+              </select>
+              <p class="lcs-copy" id="lcs-storage-note">文件是权威副本；build.py 直接读取。</p>
+            </div>
           </section>
         </div>
       </aside>
 
       <footer class="lcs-bottom">
-        <span><b id="lcs-bottom-slide">1 / 1</b> · <span id="lcs-bottom-layout">默认</span></span>
+        <span class="lcs-foot-page"><b id="lcs-bottom-slide">1 / 1</b> · <span id="lcs-bottom-layout">默认</span></span>
         <span class="grow"></span>
         <span class="lcs-zoom">
           <button data-act="zoom-out" title="缩小舞台">−</button>
-          <span id="lcs-zoom-label">适应</span>
+          <button class="lcs-zoom-label" id="lcs-zoom-label" data-act="zoom-fit" title="恢复适应窗口">适应</button>
           <button data-act="zoom-in" title="放大舞台">＋</button>
         </span>
-        <span>E 退出 · ⌘K 命令 · H 帮助</span>
+        <span class="lcs-foot-links">
+          <button class="lcs-foot-btn" data-act="help">快捷键</button>
+          <span class="lcs-foot-dot">·</span>
+          <button class="lcs-foot-btn" data-act="exit">退出编辑</button>
+        </span>
       </footer>
     `;
     document.body.appendChild(shell);
@@ -256,6 +299,8 @@
       'new-slide': () => { addSlide(); sync(); },
       'zoom-in': () => nudgeStageZoom(.05),
       'zoom-out': () => nudgeStageZoom(-.05),
+      'zoom-fit': () => resetStageZoom(),
+      help: () => openHelp(),
     };
     (actions[act] || (() => {}))();
   }
@@ -270,54 +315,140 @@
   // -------------------------------------------------------------------------
   // left rail
   // -------------------------------------------------------------------------
+  function makeThumbClone(slide) {
+    const clone = slide.cloneNode(true);
+    clone.removeAttribute('id');
+    clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+    clone.querySelectorAll('.edit-overlay, aside.notes, .notes-handle, [data-editor-chrome], .eb-guide').forEach((n) => n.remove());
+    clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
+    clone.querySelectorAll('.promoted-hidden').forEach((n) => n.classList.remove('promoted-hidden'));
+    clone.querySelectorAll('.eb-selected').forEach((n) => n.classList.remove('eb-selected'));
+    clone.classList.remove('active');
+    clone.style.width = window.innerWidth + 'px';
+    clone.style.height = window.innerHeight + 'px';
+    clone.style.zoom = '';
+    clone.style.transformOrigin = '0 0';
+    return clone;
+  }
+
+  // Render one thumbnail from the live slide. Kept separate from the DOM so a
+  // 100-page deck can paint only the rail thumbnails near the viewport first.
+  function paintThumb(thumb, slide, idx) {
+    if (!thumb || !slide) return;
+    const frame = thumb.querySelector('.lcs-thumb-frame');
+    if (!frame) return;
+    thumb._painted = true;
+    frame.innerHTML = '';
+    const clone = makeThumbClone(slide);
+    frame.appendChild(clone);
+    const fit = () => {
+      if (!frame.isConnected) return;
+      const w = frame.clientWidth;
+      if (!w) return;
+      clone.style.transform = `scale(${Math.max(0.01, w / Math.max(1, window.innerWidth))})`;
+    };
+    fit();
+    requestAnimationFrame(fit);
+  }
+
+  function scrollToCurrentThumb(slides, center) {
+    if (!thumbsEl) return;
+    const cur = thumbsEl.querySelector('.lcs-thumb.current');
+    if (!cur) return;
+    const r = thumbsEl.getBoundingClientRect();
+    const c = cur.getBoundingClientRect();
+    if (center) {
+      thumbsEl.scrollTop += (c.top - r.top) - Math.max(0, (r.height - c.height) / 2);
+    } else if (c.top < r.top + 4 || c.bottom > r.bottom - 4) {
+      thumbsEl.scrollTop += (c.top - r.top) - 6;
+    }
+    if (!cur._painted) {
+      const idx = parseInt(cur.dataset.idx, 10);
+      paintThumb(cur, slides[idx], idx);
+    }
+  }
+
+  function refreshCurrentThumb() {
+    if (!thumbsEl) return;
+    const cur = thumbsEl.querySelector('.lcs-thumb.current');
+    const slide = currentSlide();
+    if (!cur || !slide || !cur._painted) return;
+    paintThumb(cur, slide, editIdx);
+  }
+
+  function startThumbRename(thumb, slide, titleEl) {
+    if (!titleEl || thumb.querySelector('.lcs-thumb-rename')) return;
+    const sid = sidOf(slide);
+    const oldTitle = (store.slides[sid] && store.slides[sid].title) || slide.dataset.title || slideTitle(slide);
+    const input = document.createElement('input');
+    input.className = 'lcs-thumb-rename';
+    input.value = oldTitle;
+    input.maxLength = 80;
+    input.setAttribute('aria-label', '页面标题');
+    titleEl.style.display = 'none';
+    titleEl.after(input);
+    input.focus(); input.select();
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      const val = input.value.trim();
+      input.remove();
+      titleEl.style.display = '';
+      if (commit && val && val !== oldTitle) {
+        slide.dataset.title = val;
+        slideStoreBySid(sid).title = val;
+        saveNow();
+        sync();
+      } else {
+        sync();
+      }
+    };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
   function buildThumbs(force) {
     if (!thumbsEl) return;
     const slides = liveSlides();
     const sig = slides.map((s) => (sidOf(s) || '') + ':' + slideTitle(s)).join('|');
     if (!force && sig === thumbSig) {
       $$('.lcs-thumb', thumbsEl).forEach((n, i) => n.classList.toggle('current', i === editIdx));
+      if (lastThumbIdx !== editIdx) {
+        scrollToCurrentThumb(slides, false);
+        lastThumbIdx = editIdx;
+      }
       return;
     }
     thumbSig = sig;
+    if (thumbIO) { thumbIO.disconnect(); thumbIO = null; }
     thumbsEl.innerHTML = '';
+    const lazy = slides.length > LAZY_THUMBS_AT && typeof IntersectionObserver === 'function';
+    const built = [];
     slides.forEach((slide, i) => {
       const thumb = el('div', 'lcs-thumb' + (i === editIdx ? ' current' : ''));
       thumb.draggable = true;
       thumb.dataset.idx = String(i);
       const frame = el('div', 'lcs-thumb-frame');
-      const clone = slide.cloneNode(true);
-      clone.removeAttribute('id');
-      clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
-      clone.querySelectorAll('.edit-overlay, aside.notes, .notes-handle, [data-editor-chrome]').forEach((n) => n.remove());
-      clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
-      clone.querySelectorAll('.promoted-hidden').forEach((n) => n.classList.remove('promoted-hidden'));
-      clone.classList.remove('active');
-      clone.style.width = window.innerWidth + 'px';
-      clone.style.height = window.innerHeight + 'px';
-      clone.style.zoom = '';
-      clone.style.transformOrigin = '0 0';
-      frame.appendChild(clone);
-      requestAnimationFrame(() => {
-        if (!frame.isConnected) return;
-        const scale = frame.clientWidth / Math.max(1, window.innerWidth);
-        clone.style.transform = `scale(${scale})`;
-      });
+      frame.dataset.ph = String(i + 1).padStart(2, '0');
       const meta = el('div', 'lcs-thumb-meta');
       meta.innerHTML = `<span class="n">${String(i + 1).padStart(2, '0')}</span><span class="t">${escapeHtml(slideTitle(slide))}</span>`;
       const ops = el('div', 'lcs-thumb-ops');
-      ops.innerHTML = '<button data-op="dup" title="复制">⧉</button><button data-op="del" title="删除">✕</button>';
+      ops.innerHTML = '<button data-op="dup" title="复制此页">⧉</button><button data-op="del" title="删除此页">✕</button>';
       thumb.append(frame, meta, ops);
       thumb.addEventListener('click', (e) => {
-        if (e.target.closest('[data-op]')) return;
-        showSlide(i);
+        if (e.target.closest('[data-op]') || e.target.closest('.lcs-thumb-rename')) return;
+        if (i !== editIdx) showSlide(i);
       });
       thumb.addEventListener('dblclick', (e) => {
         if (e.target.closest('[data-op]')) return;
-        const next = prompt('页面标题（data-title）', slide.dataset.title || slideTitle(slide));
-        if (next != null && next.trim()) {
-          slide.dataset.title = next.trim();
-          markDirty(); saveNow(); sync();
-        }
+        startThumbRename(thumb, slide, meta.querySelector('.t'));
       });
       ops.querySelector('[data-op="dup"]').addEventListener('click', (e) => { e.stopPropagation(); duplicateSlide(i); });
       ops.querySelector('[data-op="del"]').addEventListener('click', (e) => { e.stopPropagation(); deleteSlide(i); });
@@ -341,8 +472,27 @@
         thumb.classList.remove('drop-before', 'drop-after');
         reorderSlide(from, i + (after ? 1 : 0));
       });
+      built.push(thumb);
       thumbsEl.appendChild(thumb);
     });
+    if (lazy) {
+      thumbIO = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const t = entry.target;
+          const idx = parseInt(t.dataset.idx, 10);
+          if (!t._painted) paintThumb(t, slides[idx], idx);
+          thumbIO.unobserve(t);
+        });
+      }, { root: thumbsEl, rootMargin: '320px 0px' });
+      built.forEach((t) => thumbIO.observe(t));
+    } else {
+      built.forEach((t, i) => paintThumb(t, slides[i], i));
+    }
+    lastThumbIdx = editIdx;
+    // The current page may be #98: bring it into view first, then paint it
+    // immediately so the active thumb never waits on the observer.
+    scrollToCurrentThumb(slides, true);
   }
 
   // -------------------------------------------------------------------------
@@ -355,9 +505,9 @@
     themeList().forEach((t) => {
       const b = el('button', 'lcs-theme');
       b.dataset.theme = t.id;
+      b.title = t.sub ? `${t.title} · ${t.sub}` : t.title;
       b.innerHTML = `<span class="lcs-theme-swatch" style="--sw:${t.bg};--sw-accent:${t.accent}"></span>
-        <span class="lcs-theme-name">${escapeHtml(t.title)}</span>
-        <span class="lcs-theme-sub">${escapeHtml(t.sub || '')}</span>`;
+        <span class="lcs-theme-name">${escapeHtml(t.title)}</span>`;
       b.addEventListener('click', () => { applyTheme(t.id); sync(); });
       host.appendChild(b);
     });
@@ -429,12 +579,11 @@
   function buildKnobs() {
     const host = $('#lcs-knobs', shell);
     if (!host) return;
+    const sec = $('#lcs-knob-sec', shell);
     const s = currentSlide();
     const knobs = s ? parseKnobs(s) : [];
-    if (!knobs.length) {
-      host.innerHTML = '<div class="lcs-empty" style="margin:0;padding:10px">这一页没有声明 <code>data-knobs</code>。需要可调结构时，在 section 上加旋钮声明。</div>';
-      return;
-    }
+    if (sec) sec.hidden = !knobs.length;
+    if (!knobs.length) { host.innerHTML = ''; return; }
     const sid = currentSid();
     host.innerHTML = '';
     knobs.forEach((k) => {
@@ -495,9 +644,11 @@
 
   function syncNotes() {
     if (!shell) return;
+    const s = currentSlide();
+    const ctx = $('#lcs-notes-context', shell);
+    if (ctx) ctx.textContent = s ? `第 ${editIdx + 1} 页 · ${slideTitle(s)}` : '';
     const ta = $('#lcs-notes', shell);
     if (!ta || document.activeElement === ta) return;
-    const s = currentSlide();
     ta.value = s ? noteText(s) : '';
     const c = $('#lcs-notes-count', shell);
     if (c) c.textContent = `${ta.value.length} 字`;
@@ -516,22 +667,42 @@
   // -------------------------------------------------------------------------
   // inspect + selection bar
   // -------------------------------------------------------------------------
+  function updatePageInfo() {
+    const host = $('#lcs-pageinfo', shell);
+    if (!host) return;
+    const slides = liveSlides();
+    const s = currentSlide();
+    if (!s) { host.innerHTML = ''; return; }
+    const sid = sidOf(s);
+    const blocks = (store.slides[sid] && store.slides[sid].blocks) || [];
+    const layout = LAYOUT_LABEL[layoutOf(s)] || layoutOf(s) || '默认';
+    host.innerHTML = `
+      <div class="lcs-info-card">
+        <div class="lcs-inspect-row"><b>页码</b><span>第 ${editIdx + 1} / ${slides.length} 页</span></div>
+        <div class="lcs-inspect-row"><b>标题</b><span>${escapeHtml(slideTitle(s))}</span></div>
+        <div class="lcs-inspect-row"><b>版式</b><span>${escapeHtml(layout)}</span></div>
+        <div class="lcs-inspect-row"><b>自由块</b><span>${blocks.length} 个</span></div>
+      </div>`;
+  }
+
   function updateInspect() {
     const host = $('#lcs-inspect', shell);
     if (!host) return;
     const info = selectedInfo();
     if (!info) {
-      host.innerHTML = `<div class="lcs-empty">没有选中自由块。点幻灯片里的自由块（虚线框）后，这里会出现位置、尺寸与层叠操作。<br><br>要改正文，直接双击文字；要加组件，用左侧「插入」。</div>`;
+      host.innerHTML = '<div class="lcs-empty">在画布上点选自由块，可调整位置、尺寸与层级；双击正文可直接改写。</div>';
       hideSelbar();
       return;
     }
     const m = info.model;
+    const typeLabel = { markdown: 'Markdown 文字块', image: '图片', html: 'HTML 块' }[m.type] || m.type || '自由块';
     host.innerHTML = `
-      <div class="lcs-inspect-row"><b>类型</b><span>${escapeHtml(m.type || 'html')}</span></div>
-      <div class="lcs-inspect-row"><b>块 id</b><span>${escapeHtml(m.id || '')}</span></div>
-      <div class="lcs-inspect-row"><b>位置</b><span>x ${Math.round(m.x || 0)} · y ${Math.round(m.y || 0)}</span></div>
-      <div class="lcs-inspect-row"><b>尺寸</b><span>${Math.round(m.w || 0)} × ${Math.round(m.h || 0)}</span></div>
-      <div class="lcs-inspect-row"><b>锁定</b><span>${m.locked ? '是' : '否'}</span></div>
+      <div class="lcs-info-card">
+        <div class="lcs-inspect-row"><b>类型</b><span>${escapeHtml(typeLabel)}</span></div>
+        <div class="lcs-inspect-row"><b>位置</b><span>x ${Math.round(m.x || 0)} · y ${Math.round(m.y || 0)}</span></div>
+        <div class="lcs-inspect-row"><b>尺寸</b><span>${Math.round(m.w || 0)} × ${Math.round(m.h || 0)}</span></div>
+        <div class="lcs-inspect-row"><b>状态</b><span>${m.locked ? '已锁定' : '可移动'}</span></div>
+      </div>
       <div class="lcs-inspect-actions">
         <button class="lcs-btn" data-sact="front">置顶</button>
         <button class="lcs-btn" data-sact="back">置底</button>
@@ -585,8 +756,12 @@
     if (r.width === 0 || r.height === 0) { hideSelbar(); return; }
     selbar.classList.add('show');
     const w = selbar.offsetWidth || 240;
-    const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2));
-    const top = Math.max(62, r.top - 34);
+    const leftPanel = $('.lcs-left', shell);
+    const rightPanel = $('.lcs-right', shell);
+    const minLeft = (leftPanel ? leftPanel.getBoundingClientRect().right : 0) + 8;
+    const maxRight = (rightPanel && rightPanel.offsetParent ? rightPanel.getBoundingClientRect().left : window.innerWidth) - 8;
+    const left = Math.max(minLeft, Math.min(Math.max(minLeft, maxRight - w), r.left + r.width / 2 - w / 2));
+    const top = Math.max(64, Math.min(window.innerHeight - 46, r.top - 38));
     selbar.style.left = left + 'px';
     selbar.style.top = top + 'px';
     const lock = selbar.querySelector('[data-sb="lock"]');
@@ -627,7 +802,8 @@
       { kind: '动作', label: '导出 standalone HTML', run: () => exportHtml() },
       { kind: '动作', label: '导出 edits JSON', run: () => exportJson() },
       { kind: '动作', label: '导入 edits JSON', run: () => importJson() },
-      { kind: '动作', label: '打开本页控制台', run: () => { const p = document.getElementById('deck-knobs'); if (p) p.style.display = 'block'; } },
+      { kind: '动作', label: '打开讲者备注', run: () => setTab('notes') },
+      { kind: '动作', label: '打开编辑快捷键', run: () => openHelp() },
       { kind: '动作', label: '重置全部编辑（危险）', run: () => resetEdits() },
     ];
     themeList().forEach((t) => cmds.push({ kind: '主题', label: `切换到主题：${t.title}`, run: () => { applyTheme(t.id); sync(); } }));
@@ -705,22 +881,11 @@
   }
 
   // -------------------------------------------------------------------------
-  // stage zoom (editor's updateStage owns fit; this nudges the stage scale)
+  // stage zoom — updateStage() owns fit + scaling; these only nudge stageZoom
+  // so zoom stays centred and survives slide changes without drifting.
   // -------------------------------------------------------------------------
-  let stageBoost = 1;
   function nudgeStageZoom(delta) {
-    stageBoost = Math.max(.75, Math.min(1.25, stageBoost + delta));
-    const slide = currentSlide();
-    if (!slide) return;
-    // updateStage() writes a transform; apply a second scale around the stage
-    // centre without touching content fit. It is a presentational nudge only.
-    const base = slide.style.transform.match(/scale\\(([\\d.]+)\\)/);
-    if (base) {
-      const s = parseFloat(base[1]) * stageBoost;
-      slide.style.transform = slide.style.transform.replace(/scale\\([\\d.]+\\)/, `scale(${s})`);
-    }
-    const label = $('#lcs-zoom-label', shell);
-    if (label) label.textContent = Math.round(stageBoost * 100) + '%';
+    setStageZoom(stageZoom + delta);
   }
 
   // -------------------------------------------------------------------------
@@ -730,13 +895,18 @@
     const note = $('#lcs-storage-note', shell);
     if (!note) return;
     note.textContent = storageMode === 'file'
-      ? '文件是权威副本；build.py 直接读它。切到 Board 时仍保留本地缓存。'
+      ? '文件是权威副本，build.py 直接读取；切换存储不会迁移或删除本地文件。'
       : storageMode === 'plugin-data'
-        ? '每次保存写 Board 数据面，同时保留本地 edits.json 供 build.py 烘焙；断网自动回退。'
-        : '写 Board 索引卡（kind: doc + deck_asset 元数据），二进制仍走数据面；卡默认 gtd=someday，不进任务队列。';
+        ? '写入 Board 数据面，同时保留本地 edits.json 供构建读取；离线自动回退。'
+        : '写入 Board 索引卡（doc + deck_asset），二进制仍走数据面。';
   }
 
   async function loadStorage() {
+    // Storage mode only exists under serve.py; keep the whole section out of the
+    // way for file:// decks (the common authoring path) instead of showing
+    // developer-only Board options in the design inspector.
+    const sec = $('#lcs-storage-sec', shell);
+    if (sec) sec.hidden = !/^https?:$/.test(location.protocol);
     if (!/^https?:$/.test(location.protocol)) return;
     try {
       const r = await fetch('api/deck/storage', { cache: 'no-store' });
@@ -774,6 +944,71 @@
   }
 
   // -------------------------------------------------------------------------
+  // shortcut help + undo/redo state
+  // -------------------------------------------------------------------------
+  function updateHistoryButtons() {
+    if (!shell) return;
+    const canU = histIdx > 0;
+    const canR = histIdx < history.length - 1;
+    const u = shell.querySelector('[data-act="undo"]');
+    const r = shell.querySelector('[data-act="redo"]');
+    if (u) { u.disabled = !canU; u.classList.toggle('is-disabled', !canU); }
+    if (r) { r.disabled = !canR; r.classList.toggle('is-disabled', !canR); }
+  }
+
+  function buildHelp() {
+    if (helpEl) return helpEl;
+    helpEl = el('div', 'lcs-modal');
+    helpEl.id = 'lcs-help';
+    helpEl.dataset.editorChrome = '1';
+    helpEl.innerHTML = `<div class="lcs-modal-box" role="dialog" aria-modal="true" aria-label="编辑快捷键">
+      <header class="lcs-modal-head">
+        <div><b>编辑快捷键</b><span>在画布上工作更快</span></div>
+        <button class="lcs-btn quiet" data-help-close title="关闭 (Esc)">Esc</button>
+      </header>
+      <div class="lcs-help-cols">
+        <section>
+          <h4>页面与文件</h4>
+          <dl>
+            <dt>← / →</dt><dd>上一页 / 下一页</dd>
+            <dt>⌘Z · ⇧⌘Z</dt><dd>撤销 / 重做上一次修改</dd>
+            <dt>⌘K</dt><dd>打开命令面板（跳页、主题、版式）</dd>
+            <dt>E</dt><dd>退出编辑并进入放映</dd>
+            <dt>Esc</dt><dd>取消选中 / 关闭浮层</dd>
+          </dl>
+        </section>
+        <section>
+          <h4>画布编辑</h4>
+          <dl>
+            <dt>双击文字</dt><dd>直接改写正文</dd>
+            <dt>点击自由块</dt><dd>选中后拖动移动、拖边角缩放</dd>
+            <dt>方向键</dt><dd>微调 1px（Shift 为 10px）</dd>
+            <dt>Shift + 点击</dt><dd>多选自由块后对齐或置顶</dd>
+            <dt>⌘C / ⌘V</dt><dd>复制 / 粘贴选中的自由块</dd>
+            <dt>Delete</dt><dd>删除选中的自由块</dd>
+            <dt>拖动缩略图</dt><dd>调整页序；双击缩略图重命名</dd>
+          </dl>
+        </section>
+      </div>
+      <footer class="lcs-modal-foot">讲者备注在右侧「备注」面板里写——它不会挤占画布，也不会出现在放映和导出页中。</footer>
+    </div>`;
+    document.body.appendChild(helpEl);
+    helpEl.addEventListener('click', (e) => {
+      if (e.target === helpEl || e.target.closest('[data-help-close]')) closeHelp();
+    });
+    return helpEl;
+  }
+
+  function openHelp() {
+    const node = buildHelp();
+    node.classList.add('open');
+  }
+
+  function closeHelp() {
+    if (helpEl) helpEl.classList.remove('open');
+  }
+
+  // -------------------------------------------------------------------------
   // lifecycle
   // -------------------------------------------------------------------------
   function sync() {
@@ -781,25 +1016,29 @@
     const slides = liveSlides();
     const s = currentSlide();
     const doc = $('#lcs-doc-title', shell);
-    if (doc) doc.textContent = DECK_TITLE || 'Untitled deck';
+    if (doc) { doc.textContent = DECK_TITLE || 'Untitled deck'; doc.title = DECK_TITLE || ''; }
     const count = $('#lcs-count', shell);
-    if (count) count.textContent = String(slides.length);
-    const [state, label] = saveLabel();
-    const save = $('#lcs-save', shell);
-    if (save) { save.className = 'lcs-save ' + state; save.textContent = label; }
+    if (count) count.textContent = `${slides.length} 页`;
+    updateSaveBadge();
+    updateHistoryButtons();
     buildThumbs(false);
     updateThemes();
     updateLayouts();
     buildKnobs();
     syncNotes();
+    updatePageInfo();
     updateInspect();
     const n = editIdx + 1;
+    const layoutId = s ? layoutOf(s) : 'default';
+    const layoutLabel = LAYOUT_LABEL[layoutId] || layoutId;
     const stage = $('#lcs-stage-label', shell);
-    if (stage) stage.innerHTML = `<b>${String(n).padStart(2, '0')}</b> / ${String(slides.length).padStart(2, '0')} · ${escapeHtml((s && layoutOf(s)) || 'default')}`;
+    if (stage) stage.innerHTML = `<b>${String(n).padStart(2, '0')}</b> / ${String(slides.length).padStart(2, '0')} 页 · ${escapeHtml(layoutLabel)}`;
     const bs = $('#lcs-bottom-slide', shell);
-    if (bs) bs.textContent = `${n} / ${slides.length}`;
+    if (bs) bs.textContent = `第 ${n} / ${slides.length} 页`;
     const bl = $('#lcs-bottom-layout', shell);
-    if (bl) bl.textContent = s ? (LAYOUT_LABEL[layoutOf(s)] || layoutOf(s)) : '—';
+    if (bl) bl.textContent = s ? layoutLabel : '—';
+    const zl = $('#lcs-zoom-label', shell);
+    if (zl) zl.textContent = stageZoom === 1 ? '适应' : Math.round(stageZoom * 100) + '%';
     if (s) positionSelbar(selectedInfo()?.el);
   }
 
@@ -815,9 +1054,11 @@
     } else {
       document.documentElement.classList.remove('lc-studio-on');
       if (shell) shell.style.display = 'none';
+      if (thumbIO) { thumbIO.disconnect(); thumbIO = null; }
       hideSelbar();
       closePalette();
       closeMenu();
+      closeHelp();
     }
   }
 
@@ -841,13 +1082,15 @@
       return;
     }
     if (e.key === 'Escape') {
+      if (helpEl && helpEl.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closeHelp(); return; }
       if (palette && palette.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
       if (menu) { e.preventDefault(); e.stopPropagation(); closeMenu(); return; }
       if (selbar && selbar.classList.contains('show')) { hideSelbar(); return; }
     }
     if (typing) return;
     if (e.key === '?' || e.key === 'h' || e.key === 'H') {
-      // editor.js owns the real help overlay; let its capture handler run.
+      e.preventDefault(); e.stopPropagation();
+      if (helpEl && helpEl.classList.contains('open')) closeHelp(); else openHelp();
       return;
     }
   }, true);
@@ -859,7 +1102,18 @@
     if (!on && document.documentElement.classList.contains('lc-studio-on')) setEditing(false);
   }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 
-  window.__lcDeckStudio = { setEditing, sync, selectionChanged, themeChanged };
+  document.addEventListener('lc-deck-changed', () => {
+    if (!shell || !document.documentElement.classList.contains('lc-studio-on')) return;
+    updateSaveBadge();
+    updateHistoryButtons();
+    clearTimeout(thumbRefreshTimer);
+    thumbRefreshTimer = setTimeout(refreshCurrentThumb, 360);
+  });
+
+  window.__lcDeckStudio = {
+    setEditing, sync, selectionChanged, themeChanged,
+    saveStateChanged: updateSaveBadge,
+  };
   window.__lcDeckStudioVersion = 2;
 
   // If the editor booted straight into edit mode (session resume / ?selftest),
