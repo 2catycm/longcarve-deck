@@ -25,6 +25,7 @@ best-practices/CITATION.md)。作者侧最省事的流程不是手算 clip, 而�
 """
 import argparse
 import html as _html
+import json
 import re
 import shutil
 import subprocess
@@ -277,6 +278,63 @@ def load_registry(deck_dir) -> dict:
     return reg
 
 
+def _lock_file(deck_dir):
+    return Path(deck_dir) / "cites.lock.json"
+
+
+def load_lock(deck_dir) -> dict:
+    """读 <deck>/cites.lock.json —— 本机定位好的 {key: {kind, spec}}。
+
+    给没有论文 PDF 的构建环境（CI / 另一台机器）用：有 lock 时登记项直接
+    展开成 spec，再由 build.py 从 assets/cite-cache/ 取已渲染好的截图。
+    """
+    f = _lock_file(deck_dir)
+    if not f.exists():
+        return {}
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"WARNING: cites.lock.json 读不了, 本次忽略: {e}")
+        return {}
+    ent = doc.get("entries") if isinstance(doc, dict) else None
+    return ent if isinstance(ent, dict) else {}
+
+
+def write_lock(deck_dir, extra_pdf_dirs=()) -> dict:
+    """在本机解析 cites.toml 的每一条（可读 PDF），把结果写进 cites.lock.json。"""
+    import tomllib
+    deck_dir = Path(deck_dir)
+    reg = load_registry(deck_dir)
+    cfg, cite_cfg = {}, {}
+    deck_toml = deck_dir / "deck.toml"
+    if deck_toml.exists():
+        try:
+            doc = tomllib.loads(deck_toml.read_text(encoding="utf-8"))
+            cfg = doc.get("deck", {}) or {}
+            cite_cfg = doc.get("cite", {}) or {}
+        except Exception as e:
+            print(f"WARNING: deck.toml 读不了 ({e})")
+    pdf_dirs = [deck_dir / "assets"]
+    pdf_dir = cfg.get("_cite_pdf_dir") or cite_cfg.get("pdf_dir")
+    if pdf_dir:
+        pdf_dirs.append((deck_dir / str(pdf_dir)).resolve())
+    for d in extra_pdf_dirs or ():
+        pdf_dirs.append(Path(d))
+    entries = {}
+    for key, ent in reg.items():
+        try:
+            r = resolve_entry(key, ent, pdf_dirs, deck_dir, use_lock=False)
+        except CiteError as e:
+            print(f"WARNING: {e}")
+            continue
+        entries[key] = {"kind": r["kind"], "spec": r["spec"]}
+    out = {"schema": 1, "deck": cfg.get("id", ""), "entries": entries}
+    f = _lock_file(deck_dir)
+    f.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"cites.lock.json: {len(entries)}/{len(reg)} 条 → {f}")
+    return entries
+
+
 def locate_pdf(name: str, pdf_dirs, deck_dir=None):
     p = Path(str(name))
     if p.is_absolute() and p.exists():
@@ -305,10 +363,14 @@ def _clip_str(clip) -> str:
     raise CiteError(f"clip {clip!r} 形状不对(要 'l,t,w,h' 四个百分比)")
 
 
-def resolve_entry(key: str, entry: dict, pdf_dirs, deck_dir):
+def resolve_entry(key: str, entry: dict, pdf_dirs, deck_dir, use_lock: bool = True):
     """一条 cites.toml 登记项 → {'kind': 'src'|'img', 'spec': str, …}。失败抛 CiteError。"""
     if not isinstance(entry, dict):
         raise CiteError(f"cites.toml [{key}]: 不是表")
+    le = load_lock(deck_dir).get(key) if use_lock else None
+    if (isinstance(le, dict) and le.get("kind") in ("src", "img")
+            and le.get("spec")):
+        return {"kind": le["kind"], "spec": str(le["spec"]), "locked": True}
     img = entry.get("img")
     if img:
         spec = str(img)
@@ -674,7 +736,13 @@ def main(argv=None) -> int:
                     help="体检整份讲稿的引文, 不找原文")
     ap.add_argument("--strict", action="store_true",
                     help="与 --verify 连用: 有裸引文也判失败 (CI 用)")
+    ap.add_argument("--write-lock", metavar="DECK_DIR",
+                    help="在本机解析 cites.toml 并写 <deck>/cites.lock.json（给 CI/无 PDF 环境用）")
     a = ap.parse_args(argv)
+
+    if a.write_lock:
+        write_lock(Path(a.write_lock), a.pdf_dir)
+        return 0
 
     if a.verify:
         return verify(Path(a.verify), a.pdf_dir, strict=a.strict)

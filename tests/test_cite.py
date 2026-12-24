@@ -181,6 +181,22 @@ class RegistryExpandTest(unittest.TestCase):
         out, st = self._expand('<span class="cite">[Unknown §9]</span>')
         self.assertNotIn("data-cite-src", out)
 
+    def test_lock_resolves_without_pdf_and_cache_build(self):
+        import json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            deck = Path(td)
+            (deck / "cites.toml").write_text('[k]\npdf = "missing.pdf"\npage = 2\n', encoding="utf-8")
+            (deck / "cites.lock.json").write_text(json.dumps(
+                {"schema": 1, "entries": {"k": {"kind": "src", "spec": "missing.pdf#page=2&clip=1,2,3,4"}}}),
+                encoding="utf-8")
+            reg = cite_find.load_registry(deck)
+            html, st = cite_find.expand_cites_html(
+                '<p data-cite-key="k">x</p>', reg, [deck / "assets"], deck)
+            self.assertEqual(st["resolved"], 1, st)
+            self.assertIn('data-cite-src="missing.pdf#page=2&clip=1,2,3,4"', html)
+            self.assertNotIn("data-cite-key", html)
+
     def test_missing_key_and_bad_quote_are_reported(self):
         out, st = self._expand('<span class="cite" data-cite-key="nope">[x]</span>')
         self.assertEqual(len(st["errors"]), 1)

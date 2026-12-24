@@ -41,12 +41,12 @@ concurrency:
 jobs:
   decks:
     # 建议钉 tag（或 commit SHA）；改成 @main 会跟随引擎最新提交。
-    uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.2
+    uses: 2catycm/longcarve-deck/.github/workflows/deck-pages.yml@v0.4.3
     # secrets:
     #   engine_token: ${{ secrets.ENGINE_TOKEN }}
     with:
       pages_root: pages
-      engine_ref: v0.4.2
+      engine_ref: v0.4.3
       site_title: "我的 longcarve decks"
       # base_url: https://example.github.io/repo   # 默认按仓库自动推断
       # release: 20260101T000000Z                 # 默认当前 UTC 时间

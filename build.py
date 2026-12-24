@@ -348,10 +348,19 @@ def cite_evidence_map(deck_dir: Path, cfg: dict, body_html: str) -> str:
             continue
         name, page, clip = parsed
         pdf = next((d / name for d in pdf_dirs if (d / name).exists()), None)
-        if pdf is None:
-            print(f"WARNING: {name} not in {[str(d) for d in pdf_dirs]} — skipped")
-            continue
         img = cache / _cite_cache_key(kind, spec)
+        if pdf is None:
+            # 没有原 PDF（CI / 另一台机器）但 cite-cache 里有本机渲染好的截图
+            # → 照样内嵌；cites.lock.json 负责在无 PDF 时给出 spec。
+            if img.exists():
+                out[key] = ("data:image/jpeg;base64,"
+                            + base64.b64encode(img.read_bytes()).decode("ascii"))
+                print(f"cite evidence (cache): {name} p{page}"
+                      + (f" clip={clip}" if clip else "")
+                      + f"  [{img.stat().st_size // 1024}KB]")
+                continue
+            print(f"WARNING: {name} not in {[str(d) for d in pdf_dirs]} (no cite-cache either) — skipped")
+            continue
         if not img.exists() and not _render_pdf_page(pdf, page, clip, img):
             continue
         out[key] = ("data:image/jpeg;base64,"
