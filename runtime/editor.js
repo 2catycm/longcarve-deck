@@ -1824,7 +1824,7 @@ document.addEventListener('paste', (e) => {
   if (!dt) return;
   const parts = readClipboardPartsSync(dt);
   // Only intercept when there is something meaningful on the clipboard (or internal model fallback).
-  if (!parts.html && !parts.plain.trim() && !parts.imgBlob && !parts.payload && !parts.slidePayload && !parts.pptxFile && !clipboardModel && !clipboardSlidePayload) return;
+  if (!parts.html && !parts.plain.trim() && !rtfParsedOf(parts) && !parts.imgBlob && !parts.payload && !parts.slidePayload && !parts.pptxFile && !clipboardModel && !clipboardSlidePayload) return;
   e.preventDefault();
   e.stopPropagation();
   doPasteParts(parts);
@@ -7906,6 +7906,31 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         const lastH = blkH[blkH.length - 1] || {};
         t('clip: HTML still wins over RTF when both are present', nHtmlWins === 1 && /HTML_WINS_PROBE/.test(lastH.content || '') && !/中文/.test(lastH.content || '') && lastClipPaste && lastClipPaste.kind === 'html');
         undo();
+        // pure text/rtf (no html, no plain) via a real document paste event must be intercepted & pasted
+        try {
+          const bEv0 = (slideStoreBySid(sidR).blocks || []).length;
+          const dtEv = new DataTransfer();
+          dtEv.setData('text/rtf', rtfSample);
+          const evR = new ClipboardEvent('paste', { clipboardData: dtEv, bubbles: true, cancelable: true });
+          if (!evR.clipboardData || !evR.clipboardData.getData('text/rtf')) { try { Object.defineProperty(evR, 'clipboardData', { value: dtEv }); } catch (_) {} }
+          document.body.dispatchEvent(evR);
+          await new Promise((r) => setTimeout(r, 250));
+          const blkEv = (slideStoreBySid(sidR).blocks || []);
+          const lastEv = blkEv[blkEv.length - 1] || {};
+          t('clip: pure text/rtf paste event is preventDefault-ed and pastes one RTF block',
+            evR.defaultPrevented === true && blkEv.length === bEv0 + 1 && lastEv.type === 'html' && /中文/.test(lastEv.content || '') && /<strong>|font-size:16pt/.test(lastEv.content || '') && lastClipPaste && lastClipPaste.kind === 'rtf',
+            JSON.stringify({ prev: evR.defaultPrevented, delta: blkEv.length - bEv0, kind: lastClipPaste && lastClipPaste.kind }));
+          undo();
+          t('clip: one undo removes the RTF-pasted block from the pure text/rtf paste event', (slideStoreBySid(sidR).blocks || []).length === bEv0, String((slideStoreBySid(sidR).blocks || []).length));
+          // garbage-only rtf must not swallow a plain browser paste event
+          const dtBad = new DataTransfer();
+          dtBad.setData('text/rtf', 'not an rtf');
+          const evBad = new ClipboardEvent('paste', { clipboardData: dtBad, bubbles: true, cancelable: true });
+          if (!evBad.clipboardData || !evBad.clipboardData.getData('text/rtf')) { try { Object.defineProperty(evBad, 'clipboardData', { value: dtBad }); } catch (_) {} }
+          document.body.dispatchEvent(evBad);
+          await new Promise((r) => setTimeout(r, 120));
+          t('clip: garbage-only text/rtf paste event is not intercepted', evBad.defaultPrevented === false && (slideStoreBySid(sidR).blocks || []).length === bEv0, String(evBad.defaultPrevented));
+        } catch (e) { t('clip: pure text/rtf paste event path', false, String(e)); }
         // eligiblePromote must reject static decor (element itself and descendants)
         const fakePn = document.createElement('div');
         fakePn.className = 'thu-pagenum'; fakePn.dataset.pid = 'p99001'; fakePn.textContent = '2'; fakePn.style.cssText = 'position:absolute;left:10px;top:10px;width:40px;height:20px;';

@@ -217,7 +217,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   info/pict/object/header/footer/listtable/...` 与 `{\*\...}` 组，文本一律 `escapeHtml`。
   RTF 只走对象管线 `doPasteObjects`（单个可编辑 html 块，字号按 `slideLocalScale` 适配，单次 undo），
   不进入 `detectExternalSlide`；`pasteClipboard()` 与 `DataTransfer` 两条路径都读 `text/rtf`；
-  html 路径产不出对象时也回退 RTF。
+  html 路径产不出对象时也回退 RTF；`document paste` 入口的「有意义剪贴板」guard 必须包含可解析的
+  `text/rtf`（纯 `text/rtf` 事件要 `preventDefault` 并粘贴，空/垃圾 RTF 不得吞掉普通 paste 事件）。
 - **粘贴选择器键盘焦点**：`#lc-paste-chooser` 打开时聚焦对话框容器（非按钮）；焦点在
   select/input/textarea/contenteditable 内不劫持 Enter/数字（Esc 仍关闭）；焦点在 button 上时
   Enter/Space 走原生 click；仅焦点不在交互控件上时 Enter=首个可用按钮、1-9=对应项；解析中吞
