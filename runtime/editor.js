@@ -6254,6 +6254,57 @@ function lcPptxXfrmOf(containerEl) {
   return lcPptxXfrmParse(xf);
 }
 function lcPptxR2(v) { return Math.round(v * 100) / 100; }
+function lcPptxGeomParse(spPr) {
+  if (!spPr) return null;
+  const pg = Array.from(spPr.children || []).find((c) => c.localName === 'prstGeom');
+  if (!pg) return null;
+  const prst = pg.getAttribute('prst') || '';
+  if (prst === 'ellipse') return { prst: 'ellipse' };
+  if (prst === 'roundRect') {
+    let n = 16667; // OOXML default adj
+    const av = Array.from(pg.children || []).find((c) => c.localName === 'avLst');
+    const gd = av ? Array.from(av.children || []).find((c) => c.localName === 'gd' && (c.getAttribute('name') || '') === 'adj') : null;
+    const m = gd ? /val\s+(-?\d+(?:\.\d+)?)/.exec(gd.getAttribute('fmla') || '') : null;
+    if (m) { const v = parseFloat(m[1]); if (isFinite(v)) n = v; }
+    const closed = Math.max(0, Math.min(50000, n));
+    const frac = Math.round((closed / 100000) * 10000) / 10000;
+    if (frac > 0) return { prst: 'roundRect', adj: frac };
+  }
+  return null; // rect / other presets → no geom (plain rectangle)
+}
+// Shared a:blipFill parser for p:pic and p:sp picture fills. Returns
+// { unsupported:true } for a:tile without a:stretch, { src, crop, opacity } on success, null otherwise.
+async function lcPptxBlipFillParse(blipFill, ctx) {
+  if (!blipFill) return null;
+  const kids = Array.from(blipFill.children || []);
+  const hasTile = kids.some((c) => c.localName === 'tile');
+  const hasStretch = kids.some((c) => c.localName === 'stretch');
+  if (hasTile && !hasStretch) return { unsupported: true };
+  const blip = blipFill.getElementsByTagNameNS('*', 'blip')[0] || kids.find((c) => c.localName === 'blip');
+  const rid = blip ? lcXmlAttr(blip, 'embed') : null;
+  if (!rid) return null;
+  const rel = ctx.srels.get(rid);
+  if (!rel || rel.external) return null;
+  const mediaPath = lcNormZipPath(ctx.sdir, rel.target);
+  const dataUrl = await ctx.readMediaDataUrl(mediaPath);
+  if (!dataUrl) return null;
+  // a:srcRect crop (ST_Percentage 1/1000 % → fraction; negatives clamp to 0; invisible crop ignored)
+  let crop = null;
+  const srcRect = kids.find((c) => c.localName === 'srcRect');
+  if (srcRect) {
+    const pct = (a) => { const v = parseFloat(srcRect.getAttribute(a) || '0'); return (isFinite(v) && v > 0) ? Math.round((v / 100000) * 10000) / 10000 : 0; };
+    const cl = pct('l'), ct = pct('t'), cr = pct('r'), cb = pct('b');
+    if ((cl > 0 || ct > 0 || cr > 0 || cb > 0) && (cl + cr < 0.98) && (ct + cb < 0.98)) crop = { l: cl, t: ct, r: cr, b: cb };
+  }
+  // a:alphaModFix (1/1000 %; 100000 = opaque)
+  let opacity = 1;
+  const alphaFix = blip ? Array.from(blip.children || []).find((c) => c.localName === 'alphaModFix') : null;
+  if (alphaFix) {
+    const amt = parseFloat(alphaFix.getAttribute('amt') || '100000');
+    if (isFinite(amt)) opacity = Math.round(Math.max(0, Math.min(1, amt / 100000)) * 1000) / 1000;
+  }
+  return { src: dataUrl, crop, opacity };
+}
 
 async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
   for (const el of Array.from(treeEl.children || [])) {
@@ -6310,8 +6361,21 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
           font: tb.font || '', ...(fillCol ? { bg: fillCol } : {}), ...(isTitlePh ? { isTitle: true } : {}),
         });
-      } else if (fillCol) {
-        out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol });
+      } else {
+        // p:sp picture fill (a:blipFill + a:stretch) when the shape has no text. tile-only blipFill is
+        // unsupported and falls back to the existing solidFill / empty path.
+        const spBfEl = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'blipFill') : null;
+        const spBf = spBfEl ? await lcPptxBlipFillParse(spBfEl, ctx) : null;
+        const geom = lcPptxGeomParse(spPr);
+        if (spBf && spBf.src) {
+          out.shapes.push({
+            kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: spBf.src,
+            ...(spBf.crop ? { crop: spBf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
+            ...(spBf.opacity < 0.999 ? { opacity: spBf.opacity } : {}), ...(geom ? { geom } : {}),
+          });
+        } else if (fillCol) {
+          out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}) });
+        }
       }
       // empty shape (no text, no visible fill) → no block
       continue;
@@ -6321,36 +6385,16 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const xf = lcPptxXfrmOf(spPr);
       if (!xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; }
       const blipFill = Array.from(el.children || []).find((c) => c.localName === 'blipFill');
-      const blip = blipFill ? blipFill.getElementsByTagNameNS('*', 'blip')[0] : null;
-      const rid = blip ? lcXmlAttr(blip, 'embed') : null;
-      if (!rid) { out.skipped++; continue; }
-      const rel = ctx.srels.get(rid);
-      if (!rel || rel.external) { out.skipped++; continue; }
-      const mediaPath = lcNormZipPath(ctx.sdir, rel.target);
-      const dataUrl = await ctx.readMediaDataUrl(mediaPath);
-      if (!dataUrl) { out.skipped++; continue; }
+      const bf = await lcPptxBlipFillParse(blipFill, ctx);
+      if (!bf || bf.unsupported || !bf.src) { out.skipped++; continue; } // includes a:tile-only fills (unsupported)
       const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
       const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
       if (w < 0.5 || h < 0.5) continue;
-      // a:srcRect crop (ST_Percentage 1/1000 % → fraction; negatives clamp to 0; invisible crop ignored)
-      let crop = null;
-      const srcRect = blipFill ? Array.from(blipFill.children || []).find((c) => c.localName === 'srcRect') : null;
-      if (srcRect) {
-        const pct = (a) => { const v = parseFloat(srcRect.getAttribute(a) || '0'); return (isFinite(v) && v > 0) ? Math.round((v / 100000) * 10000) / 10000 : 0; };
-        const cl = pct('l'), ct = pct('t'), cr = pct('r'), cb = pct('b');
-        if ((cl > 0 || ct > 0 || cr > 0 || cb > 0) && (cl + cr < 0.98) && (ct + cb < 0.98)) crop = { l: cl, t: ct, r: cr, b: cb };
-      }
-      // a:alphaModFix (1/1000 %; 100000 = opaque)
-      let opacity = 1;
-      const alphaFix = blip ? Array.from(blip.children || []).find((c) => c.localName === 'alphaModFix') : null;
-      if (alphaFix) {
-        const amt = parseFloat(alphaFix.getAttribute('amt') || '100000');
-        if (isFinite(amt)) opacity = Math.round(Math.max(0, Math.min(1, amt / 100000)) * 1000) / 1000;
-      }
+      const geom = lcPptxGeomParse(spPr);
       out.shapes.push({
-        kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: dataUrl,
-        ...(crop ? { crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
-        ...(opacity < 0.999 ? { opacity } : {}),
+        kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: bf.src,
+        ...(bf.crop ? { crop: bf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
+        ...(bf.opacity < 0.999 ? { opacity: bf.opacity } : {}), ...(geom ? { geom } : {}),
       });
       continue;
     }
@@ -6502,6 +6546,19 @@ async function parsePptxBytes(input) {
 // opts: { title, srcW, srcH, originX, originY, bg, reason, kind, flowHtml, batch }
 //   - batch:true → caller owns history/save/toast (returns {sid, blocks});
 //   - otherwise saves one history entry, shows the page, toasts with undo, returns sid.
+function lcGeomCss(geom, w, h) {
+  if (!geom || typeof geom !== 'object') return '';
+  if (geom.prst === 'ellipse') return 'border-radius:50%;';
+  if (geom.prst === 'roundRect') {
+    const adj = Math.max(0, Math.min(0.5, +geom.adj || 0));
+    const w0 = +w || 0, h0 = +h || 0;
+    if (adj > 0 && w0 > 0 && h0 > 0) {
+      const rad = adj * Math.min(w0, h0);
+      return `border-radius:${(rad / w0 * 100).toFixed(3)}% / ${(rad / h0 * 100).toFixed(3)}%;`;
+    }
+  }
+  return '';
+}
 async function pasteShapeListAsNewSlide(shapes, opts) {
   opts = opts || {};
   const title = opts.title || '粘贴的幻灯片';
@@ -6543,7 +6600,8 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
             const flipH = !!p.flipH, flipV = !!p.flipV;
             const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
             const useOp = op < 0.999;
-            if (!useCrop && !flipH && !flipV && !useOp) {
+            const geomCss = lcGeomCss(p.geom, p.w, p.h);
+            if (!useCrop && !flipH && !flipV && !useOp && !geomCss) {
               content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
             } else {
               const f3 = (n) => n.toFixed(3);
@@ -6552,12 +6610,15 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
                 : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
               const opCss = useOp ? `;opacity:${f3(op)}` : '';
               const flCss = flipH && flipV ? 'transform:scaleX(-1) scaleY(-1);' : flipH ? 'transform:scaleX(-1);' : flipV ? 'transform:scaleY(-1);' : '';
-              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
+              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
             }
             fixedH = true;
           } else { skippedImgs++; return; }
         } else if (kind === 'fill') {
-          content = `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
+          const geomCss = lcGeomCss(p.geom, p.w, p.h);
+          content = geomCss
+            ? `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};${geomCss}"></div>`
+            : `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
           fixedH = true;
         } else if (kind === 'table') {
           content = `<div style="font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3">${p.html || ''}</div>`;
@@ -7852,6 +7913,128 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: pasted geometry-fixture blocks stay inside the slide canvas', gIn);
           undo();
           t('clip: one undo removes the pasted geometry-fixture page', liveSlides().length === npG, `pages=${liveSlides().length}`);
+          showSlide(0);
+        }
+
+        // --- PPTX p:sp picture fill (a:blipFill + stretch) + preset geometry (roundRect / ellipse) ---
+        {
+          const fPx = (pt) => Math.round(pt * 12700);
+          const fXf = (x, y, w, h, attrs) => `<a:xfrm${attrs || ''}><a:off x="${fPx(x)}" y="${fPx(y)}"/><a:ext cx="${fPx(w)}" cy="${fPx(h)}"/></a:xfrm>`;
+          const fGeom = (kind, adj) => (kind === 'roundRect' && typeof adj === 'number')
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : `<a:prstGeom prst="${kind || 'rect'}"><a:avLst/></a:prstGeom>`;
+          const FSTR = '<a:stretch><a:fillRect/></a:stretch>';
+          const FTILE = '<a:tile tx="0" ty="0" sx="100000" sy="100000"/>';
+          const fPicXml = (id, nm, x, y, w, h, o) => {
+            o = o || {};
+            return `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${nm}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${o.bf || ('<a:blip r:embed="rId2"/>' + FSTR)}</p:blipFill><p:spPr>${fXf(x, y, w, h)}${fGeom(o.geom, o.adj)}</p:spPr></p:pic>`;
+          };
+          const fSpXml = (id, nm, x, y, w, h, fill, o) => {
+            o = o || {};
+            return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${nm}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${fXf(x, y, w, h, o.xfrm)}${fGeom(o.geom, o.adj)}${fill || ''}</p:spPr>${o.txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="2000"/><a:t>${o.txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          };
+          const fSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + fPicXml(2, 'PicRoundRect', 40, 40, 200, 150, { geom: 'roundRect', adj: 25000 })
+            + fPicXml(3, 'PicEllipse', 260, 40, 200, 150, { geom: 'ellipse' })
+            + fSpXml(4, 'SpBlipCrop', 480, 40, 200, 150, '<a:blipFill><a:blip r:embed="rId2"/><a:srcRect l="10000" t="10000" r="20000" b="10000"/>' + FSTR + '</a:blipFill>')
+            + fSpXml(5, 'SpBlipFlip', 700, 40, 180, 150, '<a:blipFill><a:blip r:embed="rId2"/>' + FSTR + '</a:blipFill>', { xfrm: ' flipH="1" flipV="1"' })
+            + fSpXml(6, 'SpBlipAlphaRound', 40, 230, 200, 150, '<a:blipFill><a:blip r:embed="rId2"><a:alphaModFix amt="40000"/></a:blip>' + FSTR + '</a:blipFill>', { geom: 'roundRect' })
+            + fSpXml(7, 'SpSolidEllipse', 260, 230, 200, 150, '<a:solidFill><a:srgbClr val="3366CC"/></a:solidFill>', { geom: 'ellipse' })
+            + fSpXml(8, 'SpSolidRect', 480, 230, 200, 150, '<a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill>')
+            + fSpXml(9, 'SpSolidRoundClamp', 700, 230, 180, 150, '<a:solidFill><a:srgbClr val="EE8822"/></a:solidFill>', { geom: 'roundRect', adj: 90000 })
+            + fPicXml(10, 'PicRoundZero', 40, 420, 160, 80, { geom: 'roundRect', adj: 0 })
+            + fPicXml(11, 'PicTile', 220, 420, 160, 80, { bf: '<a:blip r:embed="rId2"/>' + FTILE })
+            + fSpXml(12, 'SpTileFallback', 400, 420, 160, 80, '<a:blipFill><a:blip r:embed="rId2"/>' + FTILE + '</a:blipFill><a:solidFill><a:srgbClr val="22AA66"/></a:solidFill>')
+            + fSpXml(13, 'Caption', 600, 420, 300, 60, '', { txt: '填充与几何对照' })
+            + '</p:spTree></p:cSld></p:sld>';
+          const fPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const fPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const fSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const fPptx = zipStore([
+            ['ppt/presentation.xml', fPres], ['ppt/_rels/presentation.xml.rels', fPresRels],
+            ['ppt/slides/slide1.xml', fSlide], ['ppt/slides/_rels/slide1.xml.rels', fSlideRels],
+            ['ppt/media/quad.png', png1x1],
+          ]);
+          const fParsed = await parsePptxBytes(fPptx);
+          const fS0 = fParsed.slides[0] || {};
+          const fSl = fS0.shapes || [];
+          const fImgs = fSl.filter((x) => x.kind === 'img');
+          const fFills = fSl.filter((x) => x.kind === 'fill');
+          const fText = fSl.find((x) => x.kind === 'text') || {};
+          const fI1 = fImgs[0] || {}, fI2 = fImgs[1] || {}, fI3 = fImgs[2] || {}, fI4 = fImgs[3] || {}, fI5 = fImgs[4] || {}, fI9 = fImgs[5] || {};
+          const fF6 = fFills[0] || {}, fF7 = fFills[1] || {}, fF8 = fFills[2] || {}, fF11 = fFills[3] || {};
+          t('clip: PPTX preset geometry parses ellipse + roundRect adj (default 16667, clamp 0..50000)',
+            !!fI1.geom && fI1.geom.prst === 'roundRect' && fI1.geom.adj === 0.25
+              && !!fI2.geom && fI2.geom.prst === 'ellipse' && !('adj' in fI2.geom)
+              && fI1.x === 40 && fI1.y === 40 && fI1.w === 200 && fI1.h === 150
+              && !!fF8.geom && fF8.geom.prst === 'roundRect' && fF8.geom.adj === 0.5
+              && !!fF6.geom && fF6.geom.prst === 'ellipse'
+              && !('geom' in fI9) && !('geom' in fF7),
+            JSON.stringify({ i1: fI1.geom, i2: fI2.geom, f6: fF6.geom, f8: fF8.geom, i9: fI9.geom }));
+          t('clip: p:sp blipFill parses as img with srcRect crop / flip / alphaModFix + roundRect (default adj)',
+            fImgs.length === 6 && fFills.length === 4 && fS0.skipped === 1 && fText.text === '填充与几何对照'
+              && fI3.src === fI1.src && fI3.x === 480 && fI3.y === 40 && fI3.w === 200 && fI3.h === 150
+              && !!fI3.crop && fI3.crop.l === 0.1 && fI3.crop.t === 0.1 && fI3.crop.r === 0.2 && fI3.crop.b === 0.1 && !('geom' in fI3)
+              && fI4.flipH === true && fI4.flipV === true && !('geom' in fI4) && !('crop' in fI4)
+              && fI5.opacity === 0.4 && !!fI5.geom && fI5.geom.prst === 'roundRect' && fI5.geom.adj === 0.1667 && !('crop' in fI5),
+            JSON.stringify({ n: fSl.length, imgs: fImgs.length, fills: fFills.length, sk: fS0.skipped, g5: fI5.geom }));
+          t('clip: a:tile-only blipFill is unsupported (p:pic skipped; p:sp falls back to solidFill/text)',
+            fF11.kind === 'fill' && fF11.bg === '#22AA66' && !('geom' in fF11) && fF7.bg === '#AABBCC'
+              && !('kind' in fI9) === false && fI9.kind === 'img' && !('geom' in fI9) && !('crop' in fI9) && !('opacity' in fI9),
+            JSON.stringify({ f11: fF11, i9: fI9 }).slice(0, 120));
+          const npF = liveSlides().length;
+          const sidF = await pastePptxSlideAsNewSlide(fParsed, 0);
+          const fBlocks = sidF ? (slideStoreBySid(sidF).blocks || []) : [];
+          const fEl = liveSlides().find((s) => sidOf(s) === sidF);
+          const fbRound = fBlocks.find((b) => /border-radius:18\.750% \/ 25\.000%;/.test(b.content || '')) || {};
+          const fbEllipsePic = fBlocks.find((b) => /<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:50%;"><img /.test(b.content || '')) || {};
+          const fbCrop = fBlocks.find((b) => /position:absolute;width:142\.857%;height:125\.000%;left:-14\.286%;top:-12\.500%;/.test(b.content || '')) || {};
+          const fbFlip = fBlocks.find((b) => /display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(b.content || '')) || {};
+          const rad5 = 0.1667 * 150;
+          const f5Exp = `border-radius:${(rad5 / 200 * 100).toFixed(3)}% / ${(rad5 / 150 * 100).toFixed(3)}%;`;
+          const fbAlphaRound = fBlocks.find((b) => /;opacity:0\.400;/.test(b.content || '') && (b.content || '').includes(f5Exp)) || {};
+          const fbFillEllipse = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#3366CC;border-radius:50%;"></div>') || {};
+          const fbFillRect = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#AABBCC;border-radius:2px"></div>') || {};
+          const fbFillClamp = fBlocks.find((b) => /border-radius:41\.667% \/ 50\.000%;/.test(b.content || '')) || {};
+          const fbFillTile = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#22AA66;border-radius:2px"></div>') || {};
+          t('clip: pasted preset-geometry pics/fills render border-radius (50% ellipse, roundRect % from adj)',
+            !!sidF && liveSlides().length === npF + 1 && fBlocks.length === 11
+              && !!fbRound.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:18\.750% \/ 25\.000%;"><img src="data:image\/png/.test(fbRound.content || '')
+              && !!fbEllipsePic.id && !!fbFillEllipse.id && !!fbFillRect.id && !!fbFillClamp.id && !!fbFillTile.id
+              && fbAlphaRound.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:[^"]+"><img /.test(fbAlphaRound.content || ''),
+            `pages=${liveSlides().length} blocks=${fBlocks.length} round=${(fbRound.content || '').slice(0, 96)}`);
+          t('clip: sp blipFill keeps crop/flip/alphaModFix rendering; plain pic markup unchanged',
+            !!fbCrop.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img src="data:image\/png;base64,[^"]+" style="position:absolute;width:142\.857%;height:125\.000%;left:-14\.286%;top:-12\.500%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill;" alt=""><\/div>$/.test(fbCrop.content || '')
+              && !!fbFlip.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(fbFlip.content || '')
+              && fBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1,
+            `crop=${!!fbCrop.id} flip=${!!fbFlip.id}`);
+          let fDomOk = false, fIn = false;
+          if (fEl && fbRound.id && fbEllipsePic.id && fbFillEllipse.id) {
+            try {
+              const rBe = fEl.querySelector(`.edit-block[data-bid="${fbRound.id}"]`);
+              const rWrap = rBe && rBe.querySelector('div[style*="position:relative"]');
+              const rBr = rWrap ? getComputedStyle(rWrap).borderTopLeftRadius : '';
+              const eBe = fEl.querySelector(`.edit-block[data-bid="${fbEllipsePic.id}"]`);
+              const eWrap = eBe && eBe.querySelector('div[style*="position:relative"]');
+              const eBr = eWrap ? getComputedStyle(eWrap).borderTopLeftRadius : '';
+              const feBe = fEl.querySelector(`.edit-block[data-bid="${fbFillEllipse.id}"]`);
+              const feEl = feBe && feBe.querySelector('div[style*="border-radius:50%"]');
+              const feBr = feEl ? getComputedStyle(feEl).borderTopLeftRadius : '';
+              const frBe = fEl.querySelector(`.edit-block[data-bid="${fbFillRect.id}"]`);
+              const frEl = frBe && frBe.querySelector('div[style*="border-radius:2px"]');
+              fDomOk = !!rWrap && !!rBr && rBr !== '0px' && !!eWrap && !!eBr && eBr !== '0px' && !!feEl && !!feBr && feBr !== '0px' && !!frEl;
+              const srF = slideCanvasScreenRect(fEl);
+              fIn = fBlocks.every((b) => {
+                const be = fEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
+                if (!be) return false;
+                const r = screenRectOf(be);
+                return r.w > 0 && r.h > 0 && r.x >= srF.x - 8 && r.y >= srF.y - 8 && r.x + r.w <= srF.x + srF.w + 8 && r.y + r.h <= srF.y + srF.h + 10;
+              });
+            } catch (_) {}
+          }
+          t('clip: preset-geometry DOM has non-zero computed border-radius; all blocks inside canvas', fDomOk && fIn);
+          undo();
+          t('clip: one undo removes the pasted fill/geometry fixture page', liveSlides().length === npF, `pages=${liveSlides().length}`);
           showSlide(0);
         }
 

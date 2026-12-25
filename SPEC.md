@@ -211,7 +211,15 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   overflow:hidden` div，裁剪按 `vw=1-l-r`、`vh=1-t-b` 拉伸填满（img `position:absolute; width:(100/vw)%;
   height:(100/vh)%; left:-(l/vw*100)%; top:-(t/vh*100)%`，3 位小数），flip 用 wrapper 的 `transform:scaleX(-1)` /
   `scaleY(-1)`（同时 `scaleX(-1) scaleY(-1)`），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
-  解析字段由 `parsePptxBytes` 返回（无新增导出）；`a:xfrm@rot` 旋转、`p:sp` 图片填充、tile 填充、链接图片不做。
+  **p:sp 图片填充与预设几何**：共用 `a:blipFill` 解析（`a:stretch` 支持；`a:tile` 无 `a:stretch` 不支持：
+  `p:pic` 计 skipped，`p:sp` 回退 solidFill/text）；`p:sp` 无文字且有有效图片填充 → `kind:'img'`（同带
+  src/crop/flipH/flipV/opacity + geom），有文字仍走 text 路径（不叠图片）。`lcPptxGeomParse(spPr)`：
+  `ellipse` → `geom:{prst:'ellipse'}`；`roundRect` → `a:gd[@name="adj"]/@fmla` 的 `val N`（缺省 16667，
+  clamp 0..50000，4 位小数 frac，仅 >0 写入 `{prst:'roundRect',adj}`）；`rect`/其它不写。渲染时 img
+  wrapper 追加 `border-radius`（ellipse `50%`；roundRect `rad=adj*min(p.w,p.h)` →
+  `border-radius:(rad/w*100)%.3f / (rad/h*100)%.3f`）；fill 有 geom 时替换 `border-radius:2px`，无 geom 保持原
+  markup；crop/flip/opacity 规则不变。解析字段由 `parsePptxBytes` 返回（无新增导出）；
+  `a:xfrm@rot` 旋转、`a:tile` 平铺、图片填充形状上的文字叠加、链接图片不做。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
@@ -242,6 +250,9 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；
   `tools/pptx_geom_probe.json`（`tests/fixtures/clip_geom_fixture.pptx`，由 `tests/make_pptx_geom_fixture.py` 生成：
   裁剪/翻转/透明/普通/非法裁剪图 + 文本的解析字段、DOM 计算几何、未裁剪 markup 不变、undo）；
+  `tools/pptx_fill_probe.json`（`tests/fixtures/clip_fill_fixture.pptx`，由 `tests/make_pptx_fill_fixture.py` 生成：
+  roundRect/ellipse pic、p:sp blipFill+crop/flip/alphaModFix+roundRect、solidFill ellipse/rect/roundRect clamp、
+  tile pic skipped / tile sp 回退、border-radius 百分比与 50%、计算样式、画布内、undo）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。
