@@ -1633,8 +1633,16 @@ function clearAuthoredSelection(silent) {
   paintSelLayer();
   if (!silent && typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
 }
+// Static decor (page numbers, data-lc-static elements) belongs to the slide design: it keeps
+// its eid (assignEids unchanged) but is never object-selectable / editable / copyable.
+// Whole-slide copy still includes it.
+function isStaticDecorEl(el) {
+  if (!el || typeof el.closest !== 'function') return false;
+  return !!(el.closest('.thu-pagenum') || el.closest('[data-lc-static]'));
+}
 function selectAuthored(el, opts) {
-  if (!el || !editing) return;
+  if (!el || !editing) return false;
+  if (isStaticDecorEl(el)) return false;
   if (textEditEl && textEditEl !== el) endTextEdit(true);
   if (opts && opts.add) {
     if (el === selectedAuthoredEl) {
@@ -1656,10 +1664,12 @@ function selectAuthored(el, opts) {
   updateStageHint();
   paintSelLayer();
   if (!(opts && opts.silent) && typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+  return true;
 }
 function beginTextEdit(target, x, y) {
-  if (!target || !editing) return;
-  if (target.tagName === 'TABLE' || target.tagName === 'FIGURE') { selectAuthored(target); return; }
+  if (!target || !editing) return false;
+  if (isStaticDecorEl(target)) return false;
+  if (target.tagName === 'TABLE' || target.tagName === 'FIGURE') { selectAuthored(target); return true; }
   if (textEditEl === target) { try { target.focus({ preventScroll: true }); } catch (_) {} return; }
   if (textEditEl) endTextEdit(true);
   const inBlock = target.classList.contains('eb-body');
@@ -1688,6 +1698,7 @@ function beginTextEdit(target, x, y) {
   } catch (_) {}
   updateStageHint();
   if (typeof window.__lcDeckStudio?.selectionChanged === 'function') window.__lcDeckStudio.selectionChanged();
+  return true;
 }
 function endTextEdit(reselect = true) {
   const el = textEditEl;
@@ -1796,6 +1807,15 @@ document.addEventListener('input', (e) => {
 // Cross-app paste: PowerPoint / WPS / browser / longcarve payload, unified through system clipboard.
 document.addEventListener('paste', (e) => {
   if (!editing) return;
+  if (lcPasteChooserOpen()) {
+    // A paste chooser is already waiting for a decision: never stack/replace it (the second
+    // paste must not reset the selected page or the parsing state). Flash + toast instead.
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    lcNotifyPasteChooserBusy();
+    return;
+  }
   const tgt = e.target;
   const typing = textEditEl || (tgt && tgt.closest && tgt.closest('[contenteditable="true"], [contenteditable=""], textarea, input'));
   if (typing) return; // native text paste when editing text
@@ -3390,6 +3410,7 @@ function selectableObjectsOnActiveSlide() {
   const out = [];
   slide.querySelectorAll('.edit-overlay .edit-block').forEach((el) => out.push(el));
   slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (isStaticDecorEl(el)) return;
     if (el.closest('.edit-overlay, aside.notes, .promoted-hidden') || el.classList.contains('promoted-hidden')) return;
     if (/^(TD|TH)$/.test(el.tagName)) return;
     const r = el.getBoundingClientRect();
@@ -3710,6 +3731,7 @@ function marqueeCandidates(slide) {
   const els = [];
   slide.querySelectorAll('.edit-overlay .edit-block').forEach((el) => els.push(el));
   slide.querySelectorAll('[data-eid]').forEach((el) => {
+    if (isStaticDecorEl(el)) return;
     if (el.closest('.edit-overlay, aside.notes, .promoted-hidden') || el.classList.contains('promoted-hidden')) return;
     if (/^(TD|TH)$/.test(el.tagName)) return;
     const r = el.getBoundingClientRect();
@@ -4156,7 +4178,10 @@ window.addEventListener('pointerdown', (e) => {
     const slide = e.target.closest('section.slide');
     if (!slide || slide !== liveSlides()[editIdx]) { pend = null; return; }
     const cellEl = e.target.closest('td, th');
-    const eidEl = cellEl || e.target.closest('[data-eid]');
+    let eidEl = cellEl || e.target.closest('[data-eid]');
+    // Static decor (page number etc.) is not an object target: a click on it behaves like empty
+    // slide background (clears selection, can start a marquee), never selects or drags it.
+    if (eidEl && (isStaticDecorEl(eidEl) || isStaticDecorEl(e.target))) eidEl = null;
     const isCell = !!(cellEl || (eidEl && /^(TD|TH)$/.test(eidEl.tagName)));
     const selTarget = eidEl || null;
     // Non-cell authored text boxes, shapes and images drag directly (transform offset, never cloned).
@@ -4268,6 +4293,7 @@ window.addEventListener('pointerdown', (e) => {
 
   document.addEventListener('dblclick', (e) => {
     if (!editing || pickMode || inChrome(e.target)) return;
+    if (isStaticDecorEl(e.target)) return;
     const blk = e.target.closest('.edit-block');
     if (blk) {
       e.preventDefault();
@@ -4529,6 +4555,7 @@ function collectSelectionClipboardPayload() {
   if (!itemsEls.length) return null;
   const outItems = [];
   itemsEls.forEach((el) => {
+    if (isStaticDecorEl(el)) return;   // page numbers / static decor never copied as objects
     if (el.classList.contains('edit-block')) {
       const m = modelOfBlock(el);
       if (!m) return;
@@ -4976,6 +5003,7 @@ function readClipboardPartsSync(dt) {
 // Menu / toolbar paste: reads real system clipboard asynchronously (user gesture on menu click).
 async function pasteClipboard() {
   if (!editing) return false;
+  if (lcPasteChooserOpen()) { lcNotifyPasteChooserBusy(); return false; }
   if (navigator.clipboard && navigator.clipboard.read) {
     try {
       const citems = await navigator.clipboard.read();
@@ -6384,8 +6412,64 @@ function ensurePasteChooserCss() {
   #lc-paste-chooser .lcp-error { color:#f87171; font-size:12px; line-height:1.55; padding:10px 12px; word-break:break-word; }
   #lc-paste-chooser .lcp-spin { color:#94a3b8; font-size:12px; }
   #lc-paste-chooser .lcp-actions button:disabled { opacity:.45; cursor:default; background:#151b26; border-color:rgba(148,163,184,.18); }
+  #lc-paste-chooser:focus { outline:none; }
+  @keyframes lcpFlash { 0% { box-shadow:0 24px 70px rgba(0,0,0,.55), 0 0 0 0 rgba(251,191,36,.85); } 100% { box-shadow:0 24px 70px rgba(0,0,0,.55), 0 0 0 14px rgba(251,191,36,0); } }
+  #lc-paste-chooser.lcp-flash { animation:lcpFlash .45s ease-out; }
   `;
   document.head.appendChild(st);
+}
+function lcPasteChooserOpen() {
+  return !!(document.getElementById('lc-paste-chooser') || pendingPasteChooser);
+}
+function lcNotifyPasteChooserBusy() {
+  const box = document.getElementById('lc-paste-chooser');
+  if (box) {
+    box.classList.remove('lcp-flash');
+    try { void box.offsetWidth; } catch (_) {}
+    box.classList.add('lcp-flash');
+    box.dataset.lcpBusyAt = String(Date.now());
+  }
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('请先处理当前粘贴选择器（Enter / Esc）');
+}
+// Which keyboard context owns this keydown? 'field' = select/input/textarea/contenteditable
+// (native Enter/digit behaviour matters: picking a PPTX page must never paste), 'button' =
+// a focused button (native Enter/Space click; we must not fire the first action instead).
+function lcPasteChooserKeyContext(ev) {
+  const inter = 'select, input, textarea, [contenteditable="true"], [contenteditable=""]';
+  const t = (ev && ev.target && ev.target.nodeType === 1 && typeof ev.target.closest === 'function') ? ev.target : null;
+  const ae = (document.activeElement && document.activeElement.nodeType === 1 && typeof document.activeElement.closest === 'function') ? document.activeElement : null;
+  if ((t && t.closest(inter)) || (ae && ae.closest(inter))) return 'field';
+  if ((t && t.closest('button')) || (ae && ae.closest('button'))) return 'button';
+  return '';
+}
+function lcFocusChooserBox(box) {
+  if (!box || !box.isConnected) return;
+  const ae = document.activeElement;
+  if (ae && ae !== box && box.contains(ae)) return;   // user already moved focus inside the dialog
+  try { box.focus({ preventScroll: true }); } catch (_) { try { box.focus(); } catch (__) {} }
+}
+// Shared key handler for both choosers (normal + PPTX):
+//   Esc always closes (even from a select/input);
+//   focus in a field → Enter/digits are left to the control (no paste);
+//   focus on a button → Enter/Space/Spacebar left to the native click (no hijack);
+//   otherwise Enter = first enabled action, 1-9 = the matching action;
+//   while a PPTX is still parsing Enter/digits are swallowed.
+function attachPasteChooserKeys(actions) {
+  const keyHandler = (ev) => {
+    if (!document.getElementById('lc-paste-chooser')) { document.removeEventListener('keydown', keyHandler, true); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); closePasteChooser(true); return; }
+    const fk = lcPasteChooserKeyContext(ev);
+    if (fk === 'field') return;
+    if (pendingPasteChooser && pendingPasteChooser.parsing) {
+      if (ev.key === 'Enter' || /^[1-9]$/.test(ev.key)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+      return;
+    }
+    if (fk === 'button') return;
+    if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); const b = actions.find((x) => !x.disabled); if (b) b.click(); }
+    else if (/^[1-9]$/.test(ev.key)) { const b = actions[Number(ev.key) - 1]; if (b && !b.disabled) { ev.preventDefault(); ev.stopImmediatePropagation(); b.click(); } }
+  };
+  document.addEventListener('keydown', keyHandler, true);
+  return keyHandler;
 }
 function closePasteChooser(canceled) {
   const el = document.getElementById('lc-paste-chooser');
@@ -6406,6 +6490,7 @@ function openPptxChooser(cls, parts) {
   const fname = (file && file.name) || (cls && cls.ext && cls.ext.name) || '演示文稿.pptx';
   const box = document.createElement('div');
   box.id = 'lc-paste-chooser'; box.dataset.editorChrome = '1'; box.setAttribute('role', 'dialog');
+  box.tabIndex = -1;
   box.setAttribute('aria-label', '粘贴 PPTX 文件');
   box.innerHTML = `<div class="lcp-head"><span class="lcp-title">检测到 PPTX 文件</span><span class="lcp-sub">文件：${escapeHtml(fname)} · 解析中…</span></div>
     <div class="lcp-preview"><span class="lcp-spin">解析中…</span></div>
@@ -6426,20 +6511,9 @@ function openPptxChooser(cls, parts) {
   const actions = [bOne, bAll, bCancel];
   bCancel.addEventListener('click', () => closePasteChooser(true));
   document.body.appendChild(box);
-  const keyHandler = (ev) => {
-    if (!document.getElementById('lc-paste-chooser')) { document.removeEventListener('keydown', keyHandler, true); return; }
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); closePasteChooser(true); return; }
-    if (pendingPasteChooser && pendingPasteChooser.parsing) {
-      // Parsing not finished: insert buttons are disabled; swallow Enter/digits so nothing misfires.
-      if (ev.key === 'Enter' || /^[1-9]$/.test(ev.key)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
-      return;
-    }
-    if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); const b = actions.find((x) => !x.disabled); if (b) b.click(); }
-    else if (/^[1-9]$/.test(ev.key)) { const b = actions[Number(ev.key) - 1]; if (b && !b.disabled) { ev.preventDefault(); ev.stopImmediatePropagation(); b.click(); } }
-  };
-  document.addEventListener('keydown', keyHandler, true);
+  const keyHandler = attachPasteChooserKeys(actions);
   pendingPasteChooser = { keyHandler, url: '', parsing: true };
-  try { bCancel.focus(); } catch (_) {}
+  lcFocusChooserBox(box);
   (async () => {
     try {
       let bytes = null;
@@ -6490,7 +6564,7 @@ function openPptxChooser(cls, parts) {
       lastPptxParsed = parsed;   // debug handle for probes (kept in memory only)
       box.dataset.pptxCount = String(parsed.count);
       box.dataset.pptxState = 'ready';
-      try { bOne.focus(); } catch (_) {}
+      lcFocusChooserBox(box);
     } catch (err) {
       if (document.getElementById('lc-paste-chooser') !== box) return;
       if (pendingPasteChooser) pendingPasteChooser.parsing = false;
@@ -6503,7 +6577,7 @@ function openPptxChooser(cls, parts) {
       e.textContent = '无法解析该 PPTX：' + msg;
       prev.appendChild(e);
       if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('PPTX 解析失败：' + msg);
-      try { bCancel.focus(); } catch (_) {}
+      lcFocusChooserBox(box);
     }
   })();
   return box;
@@ -6518,6 +6592,7 @@ function openPasteChooser(cls, parts) {
   const hasEditable = cls.kind === 'ext-slide' && !!(parts && parts.html && parts.html.trim());
   const box = document.createElement('div');
   box.id = 'lc-paste-chooser'; box.dataset.editorChrome = '1'; box.setAttribute('role', 'dialog');
+  box.tabIndex = -1;
   box.setAttribute('aria-label', '粘贴为幻灯片');
   const titleTxt = isImgSlide ? (imgStd ? '检测到 16:9 整页图片' : '检测到 16:9 图片（可能是整页截图）') : '检测到整页幻灯片（PowerPoint / WPS）';
   const subTxt = isImgSlide ? `图片尺寸 ${ext.imgW || ''}×${ext.imgH || ''}${imgStd ? '' : ' · 可贴到当前页，或作为新页插入'}` : `${escapeHtml(ext.reason || '')}`;
@@ -6567,15 +6642,9 @@ function openPasteChooser(cls, parts) {
   if (isImgSlide && imgStd) curPageBtn();
   addBtn('取消', 'Esc', '', async () => { closePasteChooser(true); });
   document.body.appendChild(box);
-  const keyHandler = (ev) => {
-    if (!document.getElementById('lc-paste-chooser')) { document.removeEventListener('keydown', keyHandler, true); return; }
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); closePasteChooser(true); }
-    else if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); const b = actions.find((x) => !x.disabled); if (b) b.click(); }
-    else if (/^[1-9]$/.test(ev.key)) { const b = actions[Number(ev.key) - 1]; if (b && !b.disabled) { ev.preventDefault(); ev.stopImmediatePropagation(); b.click(); } }
-  };
-  document.addEventListener('keydown', keyHandler, true);
+  const keyHandler = attachPasteChooserKeys(actions);
   pendingPasteChooser = { keyHandler, url };
-  try { const b0 = actions.find((x) => !x.disabled); if (b0) b0.focus(); } catch (_) {}
+  lcFocusChooserBox(box);
   return box;
 }
 
@@ -6583,6 +6652,7 @@ function openPasteChooser(cls, parts) {
 async function doPasteParts(parts) {
   if (!editing) return 0;
   parts = parts || {};
+  if (lcPasteChooserOpen()) { lcNotifyPasteChooserBusy(); return 0; }
   const cls = classifyClipboardParts(parts);
   let kind = cls.kind;
   // Promote a 16:9 landscape image (no text/html) to a slide-image candidate → chooser.
@@ -7336,6 +7406,121 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         }
         t('clip: object-level copy html keeps style intact with quoted computed font-family',
           !objCopyHtml || (!bad7 && objStyleOk), bad7 ? objCopyHtml.slice(0, 80) : `len=${(objCopyHtml || '').length}`);
+
+        // --- chooser keyboard / anti-stacking (DOM level, normal + PPTX paths) ---
+        {
+          const key = (el, k) => {
+            const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+            (el || document.body).dispatchEvent(ev);
+            return ev;
+          };
+          const npC0 = liveSlides().length;
+          const fakeHtml = '<div style="position:relative;width:960pt;height:540pt"><div style="position:absolute;left:40pt;top:40pt;width:500pt;height:60pt;font-size:28pt">T1</div><div style="position:absolute;left:40pt;top:140pt;width:500pt;height:40pt;font-size:18pt">B2</div></div>';
+          const boxN = openPasteChooser({ kind: 'ext-slide', ext: { reason: 'selftest' } }, { html: fakeHtml, plain: 'T1 B2' });
+          t('clip: chooser opens with focus on the dialog box (not on a button)',
+            document.activeElement === boxN && boxN.tagName === 'DIV', `active=${document.activeElement && document.activeElement.tagName}`);
+          const cancelN = [...boxN.querySelectorAll('.lcp-actions button')].pop();
+          cancelN.focus();
+          const evBtnEnter = key(cancelN, 'Enter');
+          t('clip: Enter on a focused chooser button is left to the native click (no paste, no hijack)',
+            !evBtnEnter.defaultPrevented && document.getElementById('lc-paste-chooser') === boxN && liveSlides().length === npC0,
+            `prevented=${evBtnEnter.defaultPrevented}`);
+          key(document.body, 'Escape');
+          t('clip: Esc closes the chooser even from a focused button',
+            !document.getElementById('lc-paste-chooser') && !pendingPasteChooser);
+          const boxN2 = openPasteChooser({ kind: 'ext-slide', ext: { reason: 'selftest' } }, { html: fakeHtml, plain: 'T1 B2' });
+          const evPaste2 = new Event('paste', { bubbles: true, cancelable: true });
+          document.body.dispatchEvent(evPaste2);
+          t('clip: a second paste while a chooser is open does not stack/replace it (flash + preventDefault)',
+            document.getElementById('lc-paste-chooser') === boxN2 && evPaste2.defaultPrevented && !!boxN2.dataset.lcpBusyAt && boxN2.classList.contains('lcp-flash') && liveSlides().length === npC0,
+            `same=${document.getElementById('lc-paste-chooser') === boxN2} prevented=${evPaste2.defaultPrevented}`);
+          closePasteChooser(false);
+
+          const fP2 = new File([pptxFixture], '夹具.pptx', { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+          const boxP = openPasteChooser({ kind: 'pptx-file', file: fP2 }, { pptxFile: fP2 });
+          const evPEnter = key(document.body, 'Enter');
+          const evP2Key = key(document.body, '2');
+          t('clip: PPTX chooser swallows Enter/digits while parsing',
+            evPEnter.defaultPrevented && evP2Key.defaultPrevented && document.getElementById('lc-paste-chooser') === boxP && liveSlides().length === npC0 && boxP.dataset.pptxState !== 'ready',
+            `enterPrev=${evPEnter.defaultPrevented} state=${boxP.dataset.pptxState || 'parsing'}`);
+          const evPasteP = new Event('paste', { bubbles: true, cancelable: true });
+          document.body.dispatchEvent(evPasteP);
+          t('clip: a paste event during PPTX parsing is ignored (same dialog, not reset)',
+            evPasteP.defaultPrevented && document.getElementById('lc-paste-chooser') === boxP && boxP.dataset.pptxState !== 'ready' && !!pendingPasteChooser && pendingPasteChooser.parsing === true,
+            `same=${document.getElementById('lc-paste-chooser') === boxP}`);
+          for (let i = 0; i < 40 && boxP.dataset.pptxState !== 'ready'; i++) await new Promise((r) => setTimeout(r, 25));
+          const selP = boxP.querySelector('.lcp-select');
+          selP.value = '1'; selP.dispatchEvent(new Event('change'));
+          selP.focus();
+          const evSelEnter = key(selP, 'Enter');
+          t('clip: Enter inside the PPTX page <select> is not hijacked (no paste)',
+            !evSelEnter.defaultPrevented && document.getElementById('lc-paste-chooser') === boxP && liveSlides().length === npC0 && selP.value === '1' && boxP.dataset.pptxState === 'ready',
+            `prevented=${evSelEnter.defaultPrevented} pages=${liveSlides().length}`);
+          const evPasteReady = new Event('paste', { bubbles: true, cancelable: true });
+          document.body.dispatchEvent(evPasteReady);
+          t('clip: paste while PPTX chooser is ready keeps the same node and selected page',
+            evPasteReady.defaultPrevented && document.getElementById('lc-paste-chooser') === boxP && boxP.dataset.pptxState === 'ready' && selP.value === '1' && boxP.querySelectorAll('.lcp-select').length === 1,
+            `sel=${selP.value} state=${boxP.dataset.pptxState}`);
+          const npBeforeDigit = liveSlides().length;
+          boxP.focus();
+          key(boxP, '2');
+          for (let i = 0; i < 40 && liveSlides().length < npBeforeDigit + 2; i++) await new Promise((r) => setTimeout(r, 25));
+          t('clip: digit 2 in the PPTX chooser triggers the 2nd action (insert all pages)',
+            liveSlides().length === npBeforeDigit + 2 && !document.getElementById('lc-paste-chooser'), `pages=${npBeforeDigit}→${liveSlides().length}`);
+          undo();
+          t('clip: selftest undoes the keyboard-inserted PPTX batch', liveSlides().length === npBeforeDigit, `pages=${liveSlides().length}`);
+          showSlide(0);
+        }
+      }
+
+      // --- static decor (.thu-pagenum): never object-selectable / editable / copyable ---
+      {
+        showSlide(0);
+        const s0 = liveSlides()[0];
+        let pn = s0.querySelector('.thu-pagenum');
+        const pnTempId = sidOf(s0) + ':99001';
+        if (!pn) {
+          pn = document.createElement('div'); pn.className = 'thu-pagenum'; pn.textContent = '2';
+          pn.style.cssText = 'position:absolute;left:20px;top:20px;width:48px;height:24px;font-size:14px;';
+          pn.dataset.eid = pnTempId;
+          s0.appendChild(pn);
+        }
+        const pnOrigText = pn.textContent;
+        try {
+          clearSelection(true); clearAuthoredSelection(true);
+          const pOther = Array.from(s0.querySelectorAll('[data-eid]')).find((el) => el !== pn && !isStaticDecorEl(el) && el.tagName !== 'IMG' && el.tagName !== 'TABLE' && !el.closest('.edit-overlay, aside.notes, table'));
+          if (pOther) selectAuthored(pOther);
+          const beforeSel = selectedAuthoredEl;
+          const rSel = selectAuthored(pn);
+          t('clip: .thu-pagenum is not object-selectable (selectAuthored → false, keeps prior selection)',
+            rSel === false && !pn.classList.contains('lc-authored-sel') && (!pOther || selectedAuthoredEl === beforeSel),
+            `ret=${rSel} priorKept=${!pOther || selectedAuthoredEl === beforeSel}`);
+          const rEdit = beginTextEdit(pn, 0, 0);
+          t('clip: .thu-pagenum cannot enter inline text editing',
+            rEdit === false && !pn.hasAttribute('contenteditable') && !pn.classList.contains('editable-text'), `ret=${rEdit}`);
+          clearSelection(true); clearAuthoredSelection(true); updateStageHint();
+          const sels = selectableObjectsOnActiveSlide();
+          const mq = marqueeCandidates(s0).map((c) => c.el);
+          t('clip: .thu-pagenum is excluded from selectable/marquee candidates',
+            sels.indexOf(pn) < 0 && mq.indexOf(pn) < 0, `selectable=${sels.length} marquee=${mq.length}`);
+          pn.textContent = 'LCSTATIC7';
+          selectAllObjects();
+          const selAllHasPn = allSelectedAuthored().indexOf(pn) >= 0;
+          const pcAll = collectSelectionClipboardPayload();
+          const pnInPayload = !!(pcAll && (pcAll.items || []).some((it) => (it.plain || '').indexOf('LCSTATIC7') >= 0 || (it.html || '').indexOf('LCSTATIC7') >= 0));
+          t('clip: select-all + object copy payload skip .thu-pagenum', !selAllHasPn && !pnInPayload, `selHas=${selAllHasPn} payloadHas=${pnInPayload}`);
+          clearSelection(true); clearAuthoredSelection(true);
+          selectedAuthoredEl = pn; pn.classList.add('lc-authored-sel');
+          const pcForce = collectSelectionClipboardPayload();
+          t('clip: collectSelectionClipboardPayload defensively drops .thu-pagenum',
+            !pcForce || !(pcForce.items || []).length, `items=${pcForce ? (pcForce.items || []).length : 0}`);
+        } finally {
+          try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+          pn.textContent = pnOrigText;
+          pn.classList.remove('lc-authored-sel');
+          if (pn.dataset.eid === pnTempId) pn.remove();
+          updateStageHint();
+        }
       }
     }
   } catch (err) {

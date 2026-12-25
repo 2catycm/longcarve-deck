@@ -203,9 +203,20 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   自由块 `.eb-body` 撑满块盒（`width/height:100%`），填充块与 `object-fit:contain` 图片依赖它。
 - 对象级复制 HTML 必须转义 `font-family` 中的双引号（`cssFontFamily`，改单引号），否则
   `style="…"` 会被截断；整页 Office HTML 与对象级 HTML 都有 selftest/探针断言。
+- **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
+  但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
+  选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
+  `collectSelectionClipboardPayload` 均跳过）；整页复制仍保留页码。
+- **粘贴选择器键盘焦点**：`#lc-paste-chooser` 打开时聚焦对话框容器（非按钮）；焦点在
+  select/input/textarea/contenteditable 内不劫持 Enter/数字（Esc 仍关闭）；焦点在 button 上时
+  Enter/Space 走原生 click；仅焦点不在交互控件上时 Enter=首个可用按钮、1-9=对应项；解析中吞
+  Enter/数字、失败态仅取消可点。**选择器打开时再粘贴不叠加重开**：`document paste` 事件、
+  `pasteClipboard()`、`doPasteParts()` 均直接忽略并保留同一节点/当前选页/解析状态（轻闪 + toast
+  「请先处理当前粘贴选择器（Enter / Esc）」）。
 - 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
   外部整页嗅探、贴新页 + 一次撤销、页面内 stored-ZIP PPTX 解析/分类/贴页/整批撤销/坏文件报错、
   对象级复制 HTML 的 font-family 断言）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
   `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
-  贴单页→undo→插入全部→undo→坏文件诊断）；CDP 探针 `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下
-  可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。
+  贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
+  焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；CDP 探针
+  `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。
