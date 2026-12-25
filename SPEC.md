@@ -190,8 +190,22 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
 - **粘外部整页**（PowerPoint/WPS 幻灯片 HTML，或 WPS 实机的 960×540 整页 PNG）：
   先分类再弹 `#lc-paste-chooser`；标准 16:9 整页图片默认「贴成新页（整页图片）」，
   非标准 16:9 图片（如 1768×1004 选区截图）默认「只贴到当前页」。
-- 新页统一带 `.lc-imported-slide`；thu-ppt 固定舞台保持 16:9 1280×720 舞台坐标系，
-  流式主题整页图片铺满整页（清 padding，不触发 fit-zoom）。`.pptx` 文件仅检测提示，下一轮解析。
+- **粘 PPTX 文件**（剪贴板里的 `.pptx` 文件 / `pptxFile`）：纯浏览器解析（不引第三方库）：
+  ZIP 手读 EOCD+中央目录+本地头，method 0 直取、method 8 `DecompressionStream('deflate-raw')`；
+  按 `p:sldIdLst` + `presentation.xml.rels` 顺序读页；`p:sp`/`p:pic`/`p:graphicFrame`(a:tbl)/
+  `p:grpSp`(按 chOff/chExt 展平) 转纯 JSON shape（pt 坐标、文字/表格/图片 data URL/填充块），
+  `p:cxnSp`/图表计入 skipped；`p:bg` 作页背景。选择器内完成「解析中 → 页选择 + 贴成新页 /
+  插入全部 N 页（单次历史，整批一次撤销）/ 取消」，失败在框内红色诊断 + toast；
+  `pasteClipboard()` 读 pptx 文件口味并走同一链路。`__lcDeckEditor.parsePptxBytes` /
+  `pastePptxSlideAsNewSlide` / `pastePptxSlidesAsNewSlides` 为调试/验收入口。
+- 新页统一带 `.lc-imported-slide`；thu-ppt 固定舞台保持 16:9 1280×720 舞台坐标系（页背景写
+  `.stage-canvas`），流式主题整页图片/形状铺满整页（清 padding，不触发 fit-zoom）；
+  自由块 `.eb-body` 撑满块盒（`width/height:100%`），填充块与 `object-fit:contain` 图片依赖它。
+- 对象级复制 HTML 必须转义 `font-family` 中的双引号（`cssFontFamily`，改单引号），否则
+  `style="…"` 会被截断；整页 Office HTML 与对象级 HTML 都有 selftest/探针断言。
 - 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
-  外部整页嗅探、贴新页 + 一次撤销）；CDP 探针 `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予
-  剪贴板权限做真实 `navigator.clipboard` 读写验证。
+  外部整页嗅探、贴新页 + 一次撤销、页面内 stored-ZIP PPTX 解析/分类/贴页/整批撤销/坏文件报错、
+  对象级复制 HTML 的 font-family 断言）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
+  `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
+  贴单页→undo→插入全部→undo→坏文件诊断）；CDP 探针 `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下
+  可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。

@@ -300,6 +300,10 @@ function setSlideLayout(layout) {          // toolbar handler: set current slide
   const structural = `
   .edit-overlay { position:absolute; inset:0; pointer-events:none; z-index:5; }
   .edit-block { position:absolute; top:0; left:0; pointer-events:none; }
+  /* The body fills the block box so pasted shape payloads sized with width/height:100%
+     (fills, object-fit:contain pictures) have a resolved parent height; when the block has
+     no explicit model.h this percentage resolves to auto, preserving the old behaviour. */
+  .edit-block > .eb-body { width:100%; height:100%; }
   .edit-block .eb-body img { max-width:100%; display:block; border-radius:10px; }
   /* an authored element that has been PROMOTED to a free block becomes an invisible,
      SPACE-PRESERVING placeholder in-flow (present + export): its content now lives in
@@ -4544,7 +4548,9 @@ function collectSelectionClipboardPayload() {
       } else {
         const cs = getComputedStyle(el);
         const fsPt = Math.max(9, Math.round((parseFloat(cs.fontSize) || 20) * 0.75));
-        style = `font-size:${fsPt}pt;font-family:${cs.fontFamily};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:1.3;`;
+        // cs.fontFamily on macOS Chrome is `"PingFang SC", "Microsoft YaHei", ...` — raw double
+        // quotes would truncate the enclosing style="…" attribute; normalize them to single quotes.
+        style = `font-size:${fsPt}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:1.3;`;
         html = `<div style="${style}">${cleanInlineCssHtml(el.innerHTML)}</div>`;
         plain = (el.innerText || el.textContent || '').trim();
       }
@@ -4973,7 +4979,7 @@ async function pasteClipboard() {
   if (navigator.clipboard && navigator.clipboard.read) {
     try {
       const citems = await navigator.clipboard.read();
-      let html = '', plain = '', imgBlob = null, payloadObj, slidePayloadObj, typesAll = [];
+      let html = '', plain = '', imgBlob = null, payloadObj, slidePayloadObj, pptxFile = null, typesAll = [];
       for (const ci of citems) {
         const types = ci.types || [];
         typesAll = typesAll.concat(types);
@@ -4981,11 +4987,18 @@ async function pasteClipboard() {
         if (types.includes('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
         if (types.includes(LC_CLIP_MIME_OBJECTS) && !payloadObj) { try { payloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_OBJECTS)).text()); } catch (_) {} }
         if (types.includes(LC_CLIP_MIME_SLIDE) && !slidePayloadObj) { try { slidePayloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_SLIDE)).text()); } catch (_) {} }
+        const pptxT = types.find((t) => /presentationml|powerpoint|pptx/i.test(t) && !/^image\//i.test(t) && t !== 'text/html' && t !== 'text/plain');
+        if (pptxT && !pptxFile) {
+          try {
+            const blob = await ci.getType(pptxT);
+            if (blob && blob.size > 100) pptxFile = new File([blob], '剪贴板演示文稿.pptx', { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+          } catch (_) {}
+        }
         const pngT = types.find((t) => t.startsWith('image/'));
         if (pngT && !imgBlob) imgBlob = await ci.getType(pngT);
       }
-      if (html || (plain && plain.trim()) || imgBlob || payloadObj || slidePayloadObj) {
-        const n = await doPasteParts({ html, plain, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, types: typesAll });
+      if (html || (plain && plain.trim()) || imgBlob || payloadObj || slidePayloadObj || pptxFile) {
+        const n = await doPasteParts({ html, plain, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, pptxFile, types: typesAll });
         // doPasteParts returns 0 both for "nothing usable" and when it opened the
         // paste chooser (waiting for a user decision). Only the former is an error.
         const chooserPending = !!(document.getElementById('lc-paste-chooser') || pendingPasteChooser);
@@ -5016,6 +5029,7 @@ let clipboardSlidePayload = null;
 let lastClipCopy = null;
 let lastClipPaste = null;
 let pendingPasteChooser = null;
+let lastPptxParsed = null;
 
 function parseLcSlideMarker(html) {
   if (!html || html.indexOf('lcdeck-slide:') < 0) return null;
@@ -5561,44 +5575,595 @@ function extractExternalShapePayload(sh) {
   return out;
 }
 
-async function pasteExternalSlideAsNewSlide(cls, parts) {
-  const ext = cls.ext || detectExternalSlide(parts);
-  const title = ext.title || '粘贴的幻灯片';
+// ===========================================================================
+// PPTX file parser (pure browser: ZIP reader + PresentationML → shape payloads)
+// ---------------------------------------------------------------------------
+// No third-party libs: ZIP central directory is parsed by hand; entries stored
+// (method 0) are sliced directly, deflate entries (method 8) go through
+// DecompressionStream('deflate-raw'). PPTX slides are walked in p:sldIdLst order
+// (via presentation.xml.rels), each slide's rels map r:embed → ppt/media/*
+// bytes → data: URL. Shape payloads are plain JSON (same schema as the external
+// HTML slide extractor) so the chooser / CDP probes can inspect them.
+// ===========================================================================
+const LC_PPTX_EMU_PER_PT = 12700;
+const LC_ZIP_LOCAL_SIG = 0x04034b50, LC_ZIP_CD_SIG = 0x02014b50, LC_ZIP_EOCD_SIG = 0x06054b50;
+const LC_PPTX_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', svg: 'image/svg+xml', webp: 'image/webp', bmp: 'image/bmp' };
+
+function lcZipU16(u8, o) { return u8[o] | (u8[o + 1] << 8); }
+function lcZipU32(u8, o) { return (u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16) | (u8[o + 3] << 24)) >>> 0; }
+function lcZipDecodeName(bytes) {
+  try { return new TextDecoder('utf-8').decode(bytes); } catch (_) {
+    let s = ''; for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return s;
+  }
+}
+function lcZipDirectory(u8) {
+  if (!(u8 instanceof Uint8Array)) throw new Error('zip: 输入不是 Uint8Array');
+  if (u8.length < 22) throw new Error('zip: 文件过短，不是有效的 ZIP/PPTX');
+  const minPos = Math.max(0, u8.length - 65557);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= minPos; i--) {
+    if (lcZipU32(u8, i) === LC_ZIP_EOCD_SIG && i + 22 + lcZipU16(u8, i + 20) <= u8.length) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('zip: 找不到 EOCD 结束记录（不是有效的 ZIP/PPTX 文件）');
+  const total = lcZipU16(u8, eocd + 10);
+  const cdSize = lcZipU32(u8, eocd + 12);
+  const cdOff = lcZipU32(u8, eocd + 16);
+  if (total === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) throw new Error('zip: 暂不支持 ZIP64 归档');
+  if (cdOff + cdSize > u8.length) throw new Error('zip: 中央目录越界，文件可能已损坏');
+  const entries = new Map();
+  let p = cdOff, n = 0;
+  while (n < total && p + 46 <= cdOff + cdSize) {
+    if (lcZipU32(u8, p) !== LC_ZIP_CD_SIG) throw new Error('zip: 中央目录条目损坏');
+    const flags = lcZipU16(u8, p + 8);
+    const method = lcZipU16(u8, p + 10);
+    const compSize = lcZipU32(u8, p + 20);
+    const uncompSize = lcZipU32(u8, p + 24);
+    const nameLen = lcZipU16(u8, p + 28);
+    const extraLen = lcZipU16(u8, p + 30);
+    const cmtLen = lcZipU16(u8, p + 32);
+    const localOff = lcZipU32(u8, p + 42);
+    const name = lcZipDecodeName(u8.subarray(p + 46, p + 46 + nameLen)).replace(/\\/g, '/');
+    entries.set(name, { name, flags, method, compSize, uncompSize, localOff });
+    p += 46 + nameLen + extraLen + cmtLen;
+    n++;
+  }
+  if (!entries.size) throw new Error('zip: 归档为空');
+  return { entries, total, cdOff, cdSize };
+}
+function lcZipDataOffset(u8, e) {
+  const o = e.localOff;
+  if (o + 30 > u8.length || lcZipU32(u8, o) !== LC_ZIP_LOCAL_SIG) throw new Error(`zip: 条目 ${e.name} 的本地头损坏`);
+  return o + 30 + lcZipU16(u8, o + 26) + lcZipU16(u8, o + 28);
+}
+async function lcInflateRaw(bytes) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('当前浏览器不支持 DecompressionStream（无法解压 deflate 条目）');
+  let ds;
+  try { ds = new DecompressionStream('deflate-raw'); }
+  catch (_) { throw new Error('当前浏览器不支持 DecompressionStream("deflate-raw")'); }
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+async function lcZipRead(u8, dir, name) {
+  const e = dir.entries.get(name);
+  if (!e) throw new Error(`zip: 找不到条目 ${name}`);
+  if (e.flags & 1) throw new Error(`zip: 条目 ${name} 已加密，无法读取`);
+  const off = lcZipDataOffset(u8, e);
+  if (off + e.compSize > u8.length) throw new Error(`zip: 条目 ${name} 数据越界，文件可能已损坏`);
+  const raw = u8.subarray(off, off + e.compSize);
+  let out;
+  if (e.method === 0) out = raw.slice();
+  else if (e.method === 8) out = await lcInflateRaw(raw);
+  else throw new Error(`zip: 条目 ${name} 使用了不支持的压缩方式 ${e.method}`);
+  if (e.uncompSize && out.length !== e.uncompSize) throw new Error(`zip: 条目 ${name} 解压大小不符（${out.length}≠${e.uncompSize}）`);
+  return out;
+}
+async function lcZipText(u8, dir, name) {
+  return new TextDecoder('utf-8').decode(await lcZipRead(u8, dir, name));
+}
+
+function lcXmlParse(text, what) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  const pe = doc.getElementsByTagName('parsererror')[0];
+  if (pe) throw new Error(`${what}: XML 解析失败`);
+  return doc;
+}
+function lcXmlAttr(el, local) {
+  if (!el || !el.attributes) return null;
+  const want = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  for (const a of Array.from(el.attributes)) {
+    if (a.localName === local && a.namespaceURI === want) return a.value;
+  }
+  for (const a of Array.from(el.attributes)) if (a.localName === local) return a.value;
+  return null;
+}
+function lcNormZipPath(baseDir, target) {
+  let t = String(target || '').replace(/\\/g, '/');
+  if (t.startsWith('/')) t = t.slice(1);
+  const parts = (baseDir ? baseDir.split('/') : []).concat(t.split('/'));
+  const out = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop(); else out.push(seg);
+  }
+  return out.join('/');
+}
+function lcParseRelsXml(text) {
+  const map = new Map();
+  const doc = lcXmlParse(text, 'rels');
+  for (const r of Array.from(doc.getElementsByTagNameNS('*', 'Relationship'))) {
+    const id = r.getAttribute('Id') || r.getAttribute('id');
+    if (!id) continue;
+    map.set(id, { target: r.getAttribute('Target') || '', type: r.getAttribute('Type') || '', external: /^External$/i.test(r.getAttribute('TargetMode') || '') });
+  }
+  return map;
+}
+function lcPptxThemeColors(xmlText) {
+  const out = {};
+  try {
+    const doc = lcXmlParse(xmlText, 'theme');
+    const scheme = doc.getElementsByTagNameNS('*', 'clrScheme')[0];
+    if (!scheme) return out;
+    for (const c of Array.from(scheme.children || [])) {
+      const srgb = c.getElementsByTagNameNS('*', 'srgbClr')[0];
+      const sys = c.getElementsByTagNameNS('*', 'sysClr')[0];
+      let hex = '';
+      if (srgb && /^[0-9a-f]{6}$/i.test(srgb.getAttribute('val') || '')) hex = '#' + String(srgb.getAttribute('val')).toUpperCase();
+      else if (sys) { const v = sys.getAttribute('lastClr') || ''; if (/^[0-9a-f]{6}$/i.test(v)) hex = '#' + v.toUpperCase(); }
+      if (hex) out[c.localName] = hex;
+    }
+  } catch (_) {}
+  const alias = { bg1: 'lt1', tx1: 'dk1', bg2: 'lt2', tx2: 'dk2' };
+  Object.keys(alias).forEach((k) => { if (!out[k] && out[alias[k]]) out[k] = out[alias[k]]; });
+  return out;
+}
+const LC_PPTX_NAMED_COLORS = { black: '#000000', white: '#FFFFFF', red: '#FF0000', green: '#008000', blue: '#0000FF', yellow: '#FFFF00', gray: '#808080', grey: '#808080', orange: '#FFA500', purple: '#800080', cyan: '#00FFFF', magenta: '#FF00FF' };
+function lcPptxColorFromFill(fillEl, theme) {
+  if (!fillEl || !fillEl.children) return '';
+  for (const c of Array.from(fillEl.children)) {
+    if (c.localName === 'srgbClr') {
+      const v = (c.getAttribute('val') || '').trim();
+      const alphas = c.getElementsByTagNameNS('*', 'alpha');
+      if (alphas.length && parseFloat(alphas[0].getAttribute('val') || '100000') < 5000) return '';
+      if (/^[0-9a-f]{6}$/i.test(v)) return '#' + v.toUpperCase();
+      return '';
+    }
+    if (c.localName === 'schemeClr') {
+      const v = (c.getAttribute('val') || '').trim();
+      const m = theme && (theme[v] || theme[{ bg1: 'lt1', tx1: 'dk1', bg2: 'lt2', tx2: 'dk2' }[v]]);
+      return m || '';
+    }
+    if (c.localName === 'sysClr') {
+      const v = c.getAttribute('lastClr') || c.getAttribute('val') || '';
+      if (/^[0-9a-f]{6}$/i.test(v)) return '#' + v.toUpperCase();
+      return '';
+    }
+    if (c.localName === 'prstClr') {
+      const v = (c.getAttribute('val') || '').toLowerCase();
+      return LC_PPTX_NAMED_COLORS[v] || '';
+    }
+  }
+  return '';
+}
+function lcPptxRunProps(rPr, theme) {
+  const out = { sz: 0, bold: false, italic: false, color: '', font: '' };
+  if (!rPr) return out;
+  const sz = parseFloat(rPr.getAttribute('sz') || '0');
+  if (sz > 0) out.sz = sz / 100;
+  if (/^(1|true|on)$/i.test(rPr.getAttribute('b') || '')) out.bold = true;
+  if (/^(1|true|on)$/i.test(rPr.getAttribute('i') || '')) out.italic = true;
+  const sf = Array.from(rPr.children || []).find((x) => x.localName === 'solidFill');
+  out.color = lcPptxColorFromFill(sf, theme);
+  const latin = Array.from(rPr.children || []).find((x) => x.localName === 'latin');
+  if (latin) out.font = latin.getAttribute('typeface') || '';
+  return out;
+}
+function lcPptxTxBodyInfo(txBody, theme, isTitlePh) {
+  const res = { text: '', paras: [], fsPt: 0, color: '', bold: false, italic: false, align: 'left', font: '' };
+  if (!txBody) { res.fsPt = isTitlePh ? 32 : 18; return res; }
+  const pEls = Array.from(txBody.children || []).filter((c) => c.localName === 'p');
+  const paras = [];
+  let firstRun = null;
+  pEls.forEach((pEl) => {
+    const pPr = Array.from(pEl.children || []).find((c) => c.localName === 'pPr');
+    const algnRaw = pPr ? (pPr.getAttribute('algn') || '') : '';
+    const align = /^(l|left)$/.test(algnRaw) ? 'left' : /^(ctr|center)$/.test(algnRaw) ? 'center' : /^(r|right)$/.test(algnRaw) ? 'right' : /^(just|justify|dist)$/.test(algnRaw) ? 'justify' : '';
+    let text = '';
+    let paraSz = 0, paraColor = '', paraBold = false, paraItalic = false, paraFont = '';
+    for (const c of Array.from(pEl.children || [])) {
+      if (c.localName === 'r' || c.localName === 'fld') {
+        const rPrEl = Array.from(c.children || []).find((x) => x.localName === 'rPr');
+        const rp = lcPptxRunProps(rPrEl, theme);
+        if (rp.sz) paraSz = Math.max(paraSz, rp.sz);
+        if (rp.color) paraColor = rp.color;
+        if (rp.bold) paraBold = true;
+        if (rp.italic) paraItalic = true;
+        if (!paraFont && rp.font) paraFont = rp.font;
+        if (!firstRun && (rp.sz || rp.color || rp.bold || rp.italic)) firstRun = rp;
+        const tEl = Array.from(c.children || []).find((x) => x.localName === 't');
+        if (tEl) text += tEl.textContent || '';
+      } else if (c.localName === 'br') {
+        text += '\n';
+      }
+    }
+    if (!paraSz) {
+      const endP = Array.from(pEl.children || []).find((x) => x.localName === 'endParaRPr');
+      const esz = endP ? parseFloat(endP.getAttribute('sz') || '0') : 0;
+      if (esz > 0) paraSz = esz / 100;
+    }
+    if (!paraSz && pPr) {
+      const defR = Array.from(pPr.children || []).find((x) => x.localName === 'defRPr');
+      const dsz = defR ? parseFloat(defR.getAttribute('sz') || '0') : 0;
+      if (dsz > 0) paraSz = dsz / 100;
+    }
+    paras.push({ text, align, fsPt: paraSz || 0, color: paraColor, bold: paraBold, italic: paraItalic, font: paraFont });
+    if (paraSz > res.fsPt) res.fsPt = paraSz;
+  });
+  res.text = paras.map((p) => p.text).join('\n');
+  const aligned = paras.find((p) => p.align);
+  res.align = aligned ? aligned.align : 'left';
+  const firstStyled = paras.find((p) => p.text.trim() && (p.fsPt || p.color || p.bold || p.italic)) || paras.find((p) => p.text.trim()) || paras[0] || null;
+  if (firstRun) { res.color = firstRun.color || res.color; res.bold = firstRun.bold; res.italic = firstRun.italic; res.font = firstRun.font || ''; }
+  if (firstStyled) {
+    if (!res.color) res.color = firstStyled.color || '';
+    if (firstStyled.bold) res.bold = true;
+    if (firstStyled.italic) res.italic = true;
+    if (!res.font) res.font = firstStyled.font || '';
+  }
+  if (!res.fsPt) res.fsPt = isTitlePh ? 32 : 18;
+  res.fsPt = Math.max(6, Math.min(120, res.fsPt));
+  const parasOut = paras.map((p) => ({ text: p.text, align: p.align || '', fsPt: p.fsPt || 0 }));
+  res.paras = parasOut;
+  return res;
+}
+function lcPptxTextHtml(tb) {
+  let paras = (tb.paras || []).slice();
+  while (paras.length > 1 && !(paras[paras.length - 1].text || '').trim()) paras.pop();
+  if (!paras.length) return escapeHtml(tb.text || '').replace(/\n/g, '<br>');
+  if (paras.length === 1) return escapeHtml(paras[0].text || '').replace(/\n/g, '<br>');
+  return paras.map((p) => {
+    const al = p.align ? ` style="text-align:${p.align}"` : '';
+    const t = escapeHtml(p.text || '').replace(/\n/g, '<br>');
+    return `<div${al}>${t || '&nbsp;'}</div>`;
+  }).join('');
+}
+function lcPptxTableHtml(tbl, theme) {
+  const gridCols = Array.from(tbl.getElementsByTagNameNS('*', 'gridCol')).map((c) => parseFloat(c.getAttribute('w') || '0') || 0);
+  const rows = Array.from(tbl.children || []).filter((c) => c.localName === 'tr');
+  if (!rows.length) return { html: '', text: '', fsPt: 0 };
+  const totalW = gridCols.reduce((a, b) => a + b, 0) || 0;
+  let fsPt = 0, firstRun = false;
+  const texts = [];
+  const rowHtml = rows.map((tr) => {
+    const tcs = Array.from(tr.children || []).filter((c) => c.localName === 'tc');
+    const cells = tcs.map((tc) => {
+      const txBody = Array.from(tc.children || []).find((c) => c.localName === 'txBody');
+      const tb = lcPptxTxBodyInfo(txBody, theme, false);
+      const tx = (tb.text || '').trim();
+      if (tx) texts.push(tx.replace(/\s+/g, ' '));
+      if (tx && !firstRun) firstRun = true;
+      if (tx && tb.fsPt > fsPt) fsPt = tb.fsPt;
+      const tcPr = Array.from(tc.children || []).find((c) => c.localName === 'tcPr');
+      let cellStyle = `padding:3px 6px;vertical-align:middle;text-align:${tb.align || 'left'};`;
+      let cellBg = '';
+      if (tcPr) {
+        const sf = Array.from(tcPr.children || []).find((c) => c.localName === 'solidFill');
+        cellBg = lcPptxColorFromFill(sf, theme);
+        const lnB = Array.from(tcPr.children || []).find((c) => c.localName === 'lnB');
+        const sfB = lnB ? Array.from(lnB.children || []).find((c) => c.localName === 'solidFill') : null;
+        const bc = lcPptxColorFromFill(sfB, theme);
+        cellStyle += bc ? `border-bottom:1px solid ${bc};` : 'border-bottom:1px solid #d0d5dd;';
+      } else {
+        cellStyle += 'border-bottom:1px solid #d0d5dd;';
+      }
+      if (cellBg) cellStyle += `background:${cellBg};`;
+      if (tb.color) cellStyle += `color:${tb.color};`;
+      if (tb.bold) cellStyle += 'font-weight:700;';
+      if (tb.italic) cellStyle += 'font-style:italic;';
+      const cellHtml = escapeHtml(tb.text || '').replace(/\n/g, '<br>');
+      return `<td style="${cellStyle}">${cellHtml || '&nbsp;'}</td>`;
+    }).join('');
+    return `<tr>${cells}</tr>`;
+  }).join('');
+  const colgroup = (gridCols.length && totalW > 0)
+    ? '<colgroup>' + gridCols.map((w) => `<col style="width:${(w / totalW * 100).toFixed(2)}%">`).join('') + '</colgroup>'
+    : '';
+  const html = `<table style="border-collapse:collapse;width:100%;table-layout:fixed;">${colgroup}<tbody>${rowHtml}</tbody></table>`;
+  return { html, text: texts.join(' ').slice(0, 800), fsPt: fsPt || 14 };
+}
+function lcPptxXfrmParse(xf) {
+  if (!xf) return null;
+  const off = Array.from(xf.children || []).find((c) => c.localName === 'off');
+  const ext = Array.from(xf.children || []).find((c) => c.localName === 'ext');
+  const chOff = Array.from(xf.children || []).find((c) => c.localName === 'chOff');
+  const chExt = Array.from(xf.children || []).find((c) => c.localName === 'chExt');
+  const num = (el, a) => (el ? parseFloat(el.getAttribute(a) || '0') || 0 : 0);
+  return {
+    x: num(off, 'x'), y: num(off, 'y'), w: num(ext, 'cx'), h: num(ext, 'cy'),
+    chX: num(chOff, 'x'), chY: num(chOff, 'y'), chW: num(chExt, 'cx'), chH: num(chExt, 'cy'),
+    hasChild: !!(chOff && chExt),
+  };
+}
+function lcPptxXfrmOf(containerEl) {
+  if (!containerEl) return null;
+  const xf = Array.from(containerEl.children || []).find((c) => c.localName === 'xfrm');
+  return lcPptxXfrmParse(xf);
+}
+function lcPptxR2(v) { return Math.round(v * 100) / 100; }
+
+async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
+  for (const el of Array.from(treeEl.children || [])) {
+    const ln = el.localName;
+    if (ln === 'nvGrpSpPr' || ln === 'grpSpPr') continue;
+    if (ln === 'AlternateContent') {
+      const pick = Array.from(el.children || []).find((c) => c.localName === 'Choice') || Array.from(el.children || []).find((c) => c.localName === 'Fallback');
+      if (pick) await lcPptxWalkSpTree(pick, tf, ctx, out);
+      continue;
+    }
+    if (ln === 'grpSp') {
+      const gspPr = Array.from(el.children || []).find((c) => c.localName === 'grpSpPr');
+      const gxf = lcPptxXfrmOf(gspPr);
+      let ctf = tf;
+      if (gxf) {
+        if (!(gxf.w > 0 && gxf.h > 0 && gxf.chW > 0 && gxf.chH > 0 && gxf.hasChild)) { out.skipped++; continue; }
+        const sx = gxf.w / gxf.chW, sy = gxf.h / gxf.chH;
+        ctf = {
+          kx: tf.kx * sx, ky: tf.ky * sy,
+          dx: tf.dx + tf.kx * (gxf.x - gxf.chX * sx),
+          dy: tf.dy + tf.ky * (gxf.y - gxf.chY * sy),
+        };
+      }
+      await lcPptxWalkSpTree(el, ctf, ctx, out);
+      continue;
+    }
+    if (ln === 'cxnSp') { out.skipped++; continue; }
+    if (ln === 'sp') {
+      const spPr = Array.from(el.children || []).find((c) => c.localName === 'spPr');
+      const xf = lcPptxXfrmOf(spPr);
+      if (!xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; }
+      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
+      const wEmu = xf.w * tf.kx, hEmu = xf.h * tf.ky;
+      const w = wEmu / LC_PPTX_EMU_PER_PT, h = hEmu / LC_PPTX_EMU_PER_PT;
+      if (w < 0.5 || h < 0.5) continue;
+      const sf = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'solidFill') : null;
+      const fillCol = lcPptxColorFromFill(sf, ctx.theme);
+      const txBody = Array.from(el.children || []).find((c) => c.localName === 'txBody');
+      const nvSpPr = Array.from(el.children || []).find((c) => c.localName === 'nvSpPr');
+      let isTitlePh = false;
+      if (nvSpPr) {
+        const nvPr = Array.from(nvSpPr.children || []).find((c) => c.localName === 'nvPr');
+        if (nvPr) {
+          const ph = Array.from(nvPr.children || []).find((c) => c.localName === 'ph');
+          if (ph && /^(title|ctrTitle)$/.test(ph.getAttribute('type') || '')) isTitlePh = true;
+        }
+      }
+      const tb = lcPptxTxBodyInfo(txBody, ctx.theme, isTitlePh);
+      const txt = (tb.text || '').trim();
+      if (txt) {
+        out.shapes.push({
+          kind: 'text', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h),
+          text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
+          color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
+          font: tb.font || '', ...(fillCol ? { bg: fillCol } : {}), ...(isTitlePh ? { isTitle: true } : {}),
+        });
+      } else if (fillCol) {
+        out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol });
+      }
+      // empty shape (no text, no visible fill) → no block
+      continue;
+    }
+    if (ln === 'pic') {
+      const spPr = Array.from(el.children || []).find((c) => c.localName === 'spPr');
+      const xf = lcPptxXfrmOf(spPr);
+      if (!xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; }
+      const blipFill = Array.from(el.children || []).find((c) => c.localName === 'blipFill');
+      const blip = blipFill ? blipFill.getElementsByTagNameNS('*', 'blip')[0] : null;
+      const rid = blip ? lcXmlAttr(blip, 'embed') : null;
+      if (!rid) { out.skipped++; continue; }
+      const rel = ctx.srels.get(rid);
+      if (!rel || rel.external) { out.skipped++; continue; }
+      const mediaPath = lcNormZipPath(ctx.sdir, rel.target);
+      const dataUrl = await ctx.readMediaDataUrl(mediaPath);
+      if (!dataUrl) { out.skipped++; continue; }
+      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
+      const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
+      if (w < 0.5 || h < 0.5) continue;
+      out.shapes.push({ kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: dataUrl });
+      continue;
+    }
+    if (ln === 'graphicFrame') {
+      const xfEl = Array.from(el.children || []).find((c) => c.localName === 'xfrm');
+      const xf = lcPptxXfrmParse(xfEl);
+      const tbl = el.getElementsByTagNameNS('*', 'tbl')[0];
+      if (!tbl || !xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; } // chart / SmartArt / OLE
+      const info = lcPptxTableHtml(tbl, ctx.theme);
+      if (!info.html) { out.skipped++; continue; }
+      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
+      const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
+      out.shapes.push({ kind: 'table', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), html: info.html, text: info.text, fsPt: info.fsPt });
+      continue;
+    }
+  }
+}
+async function lcPptxParseSlide(sdoc, ctx) {
+  const out = { shapes: [], skipped: 0, bg: '' };
+  const cSld = sdoc.getElementsByTagNameNS('*', 'cSld')[0];
+  if (cSld) {
+    const bg = Array.from(cSld.children || []).find((c) => c.localName === 'bg');
+    if (bg) {
+      const bgPr = Array.from(bg.children || []).find((c) => c.localName === 'bgPr');
+      const bgRef = Array.from(bg.children || []).find((c) => c.localName === 'bgRef');
+      if (bgPr) {
+        const sf = Array.from(bgPr.children || []).find((c) => c.localName === 'solidFill');
+        let col = lcPptxColorFromFill(sf, ctx.theme);
+        if (!col) {
+          const grad = Array.from(bgPr.children || []).find((c) => c.localName === 'gradFill');
+          if (grad) {
+            const gs = grad.getElementsByTagNameNS('*', 'gs')[0];
+            if (gs) col = lcPptxColorFromFill(gs, ctx.theme);
+          }
+        }
+        if (col) out.bg = col;
+      } else if (bgRef) {
+        const col = lcPptxColorFromFill(bgRef, ctx.theme);
+        if (col) out.bg = col;
+      }
+    }
+  }
+  const spTree = sdoc.getElementsByTagNameNS('*', 'spTree')[0];
+  if (!spTree) throw new Error('slide 缺少 p:spTree');
+  await lcPptxWalkSpTree(spTree, { kx: 1, ky: 1, dx: 0, dy: 0 }, ctx, out);
+  return out;
+}
+
+// Pure-browser PPTX parser. input: Uint8Array | ArrayBuffer.
+// Returns { slides:[{index,title,text,bg,shapes,skipped,error?}], count, sizePt:{w,h}, size }.
+async function parsePptxBytes(input) {
+  let u8;
+  if (input instanceof Uint8Array) u8 = input;
+  else if (input instanceof ArrayBuffer) u8 = new Uint8Array(input);
+  else if (ArrayBuffer.isView(input)) u8 = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  else throw new Error('pptx: 需要 Uint8Array 或 ArrayBuffer');
+  const dir = lcZipDirectory(u8);
+  if (!dir.entries.has('ppt/presentation.xml')) throw new Error('pptx: 缺少 ppt/presentation.xml（不是有效的 PowerPoint 文件）');
+  const presDoc = lcXmlParse(await lcZipText(u8, dir, 'ppt/presentation.xml'), 'ppt/presentation.xml');
+  const sldSz = presDoc.getElementsByTagNameNS('*', 'sldSz')[0];
+  let cx = sldSz ? parseFloat(sldSz.getAttribute('cx') || '0') || 0 : 0;
+  let cy = sldSz ? parseFloat(sldSz.getAttribute('cy') || '0') || 0 : 0;
+  if (!(cx > 0 && cy > 0)) { cx = 12192000; cy = 6858000; }
+  const sizePt = { w: cx / LC_PPTX_EMU_PER_PT, h: cy / LC_PPTX_EMU_PER_PT };
+  let presRels = new Map();
+  if (dir.entries.has('ppt/_rels/presentation.xml.rels')) {
+    presRels = lcParseRelsXml(await lcZipText(u8, dir, 'ppt/_rels/presentation.xml.rels'));
+  }
+  let theme = null;
+  try {
+    const themeEntry = Array.from(dir.entries.keys()).find((k) => /^ppt\/theme\/theme\d+\.xml$/i.test(k));
+    if (themeEntry) theme = lcPptxThemeColors(await lcZipText(u8, dir, themeEntry));
+  } catch (_) {}
+  const slidePaths = [];
+  const seen = new Set();
+  for (const sidEl of Array.from(presDoc.getElementsByTagNameNS('*', 'sldId'))) {
+    const rid = lcXmlAttr(sidEl, 'id');
+    if (!rid) continue;
+    const rel = presRels.get(rid);
+    if (!rel || rel.external) continue;
+    const p = lcNormZipPath('ppt', rel.target);
+    if (!dir.entries.has(p) || seen.has(p)) continue;
+    seen.add(p);
+    slidePaths.push(p);
+  }
+  if (!slidePaths.length) {
+    const fallback = Array.from(dir.entries.keys())
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => parseInt(/(\d+)\.xml$/.exec(a)[1], 10) - parseInt(/(\d+)\.xml$/.exec(b)[1], 10));
+    slidePaths.push(...fallback);
+  }
+  if (!slidePaths.length) throw new Error('pptx: 未找到任何幻灯片（ppt/slides/*.xml）');
+  const mediaCache = new Map();
+  const readMediaDataUrl = async (path) => {
+    if (mediaCache.has(path)) return mediaCache.get(path);
+    const m = /\.([a-z0-9]+)$/i.exec(path || '');
+    const mime = m ? (LC_PPTX_MIME[m[1].toLowerCase()] || '') : '';
+    let out = '';
+    if (mime && dir.entries.has(path)) {
+      try {
+        const bytes = await lcZipRead(u8, dir, path);
+        let bin = '';
+        const CH = 0x8000;
+        for (let i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+        out = `data:${mime};base64,` + btoa(bin);
+      } catch (_) { out = ''; }
+    }
+    mediaCache.set(path, out);
+    return out;
+  };
+  const slides = [];
+  for (let si = 0; si < slidePaths.length; si++) {
+    const sp = slidePaths[si];
+    try {
+      const sdoc = lcXmlParse(await lcZipText(u8, dir, sp), sp);
+      const sdir = sp.replace(/[^/]+$/, '');
+      const srelPath = sdir + '_rels/' + sp.slice(sdir.length) + '.rels';
+      let srels = new Map();
+      if (dir.entries.has(srelPath)) srels = lcParseRelsXml(await lcZipText(u8, dir, srelPath));
+      const sh = await lcPptxParseSlide(sdoc, { u8, dir, srels, sdir, theme, readMediaDataUrl, sizePt });
+      const texts = sh.shapes.filter((s) => s.kind === 'text' && s.text && s.text.trim());
+      // Title = title placeholder if present, else the first non-trivial text shape (skip bare
+      // page-number fields like "2"), else the first text shape, else 第 N 页.
+      const normTxt = (s) => s.text.replace(/\s+/g, ' ').trim();
+      const titleShape = texts.find((s) => s.isTitle && normTxt(s)) || texts.find((s) => normTxt(s).length >= 4) || texts[0];
+      const titleSrc = titleShape ? normTxt(titleShape) : '';
+      slides.push({
+        index: si,
+        path: sp,
+        title: titleSrc ? titleSrc.slice(0, 24) : `第 ${si + 1} 页`,
+        text: texts.map((s) => s.text.trim()).join('\n').slice(0, 1200),
+        bg: sh.bg || '',
+        shapes: sh.shapes,
+        skipped: sh.skipped || 0,
+      });
+    } catch (err) {
+      slides.push({ index: si, path: sp, title: `第 ${si + 1} 页`, text: '', bg: '', shapes: [], skipped: 0, error: String((err && err.message) || err) });
+    }
+  }
+  return {
+    slides,
+    count: slides.length,
+    sizePt: { w: Math.round(sizePt.w * 100) / 100, h: Math.round(sizePt.h * 100) / 100 },
+    size: u8.length,
+  };
+}
+
+// Shared placement: put a list of shape payloads (x/y/w/h in source pt) onto a fresh page.
+// opts: { title, srcW, srcH, originX, originY, bg, reason, kind, flowHtml, batch }
+//   - batch:true → caller owns history/save/toast (returns {sid, blocks});
+//   - otherwise saves one history entry, shows the page, toasts with undo, returns sid.
+async function pasteShapeListAsNewSlide(shapes, opts) {
+  opts = opts || {};
+  const title = opts.title || '粘贴的幻灯片';
   const node = createPastedSlideSkeleton(title);
   const sid = 'n' + (++uid).toString(36);
   const patch = { title };
-  if (!isFixedStageDeck() && ext.bg && /color|gradient|rgb|#/.test(ext.bg)) { node.style.background = ext.bg; }
+  const hasBg = !!(opts.bg && /color|gradient|rgb|#/.test(opts.bg));
+  if (hasBg && !isFixedStageDeck()) { node.style.background = opts.bg; }
   const prevSup = suppressHistory; suppressHistory = true;
   let atIdx = -1;
   try {
     atIdx = registerImportedSlide(node, sid, patch, editIdx + 1);
     const slide = liveSlides()[atIdx];
+    // Fixed-stage themes paint the page via .stage-canvas; apply the parsed slide background there.
+    if (hasBg && isFixedStageDeck(slide)) { const cv = slide.querySelector('.stage-canvas'); if (cv) cv.style.background = opts.bg; }
     // Flow themes pad slides for text. Zeroing the padding on an imported full-slide page keeps
-    // contentNeed <= avail (fit-zoom stays 1) so the 0..1 normalized placement below stays 1:1
-    // with the slide box; with padding intact the fit-zoom shrank/offset every pasted block.
+    // contentNeed <= avail (fit-zoom stays 1) so the normalized placement below stays 1:1 with
+    // the slide box; with padding intact the fit-zoom shrank/offset every pasted block.
     if (!isFixedStageDeck(slide)) { slide.style.padding = '0'; updateStage(); }
     const sr = slideCanvasScreenRect(slide);
     const sc = slideLocalScale(slide) || 1;
-    const skel = slide.querySelector('.stage-canvas') || slide;
-    const nShapes = (ext.shapes || []).length;
-    if (nShapes >= 1 && ext.srcW && ext.srcH) {
-      const srcW = ext.srcW, srcH = ext.srcH, ox = ext.originX || 0, oy = ext.originY || 0;
+    const srcW = opts.srcW, srcH = opts.srcH, ox = opts.originX || 0, oy = opts.originY || 0;
+    const list = (shapes || []).filter(Boolean);
+    if (list.length >= 1 && srcW && srcH) {
       let skippedImgs = 0;
-      (ext.shapes || []).forEach((sh) => {
-        const p = extractExternalShapePayload(sh);
-        const nx = (sh.x - ox) / srcW, ny = (sh.y - oy) / srcH, nw = sh.w / srcW, nh = sh.h / srcH;
-        if (nw < 0.01 || nh < 0.005) return;
-        let content = '', fixedH = false, isImg = false;
-        if (p.kind === 'img') {
-          if (/^(data:|https?:|blob:)/i.test(p.imgSrc)) { content = `<img src="${escapeHtml(p.imgSrc)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`; fixedH = true; isImg = true; }
-          else { skippedImgs++; return; }
-        } else if (p.kind === 'fill') {
-          content = `<div style="width:100%;height:100%;background:${escapeHtml(p.bg)};border-radius:2px"></div>`; fixedH = true;
-        } else if (p.kind === 'table') {
-          content = `<div style="font-size:${Math.max(10, Math.round(p.fsPt * 1.333))}px;line-height:1.3">${p.html}</div>`;
+      list.forEach((p) => {
+        const nx = (p.x - ox) / srcW, ny = (p.y - oy) / srcH, nw = p.w / srcW, nh = p.h / srcH;
+        if (!(nw >= 0.01) || !(nh >= 0.005)) return;
+        const kind = p.kind || 'text';
+        let content = '', fixedH = false;
+        if (kind === 'img') {
+          const src = p.src || p.imgSrc || '';
+          if (/^(data:|https?:|blob:)/i.test(src)) {
+            content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
+            fixedH = true;
+          } else { skippedImgs++; return; }
+        } else if (kind === 'fill') {
+          content = `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
+          fixedH = true;
+        } else if (kind === 'table') {
+          content = `<div style="font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3">${p.html || ''}</div>`;
         } else {
-          const fsLocal = Math.max(12, Math.round(p.fsPt * (sr.w / srcW) / sc));
-          content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}text-align:${p.align};">${p.html}</div>`;
+          const fsLocal = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
+          const bgCss = p.bg ? 'background:' + p.bg + ';' : '';
+          content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
         }
         const wScreen = Math.max(24, nw * sr.w);
         const cx = sr.x + (nx + nw / 2) * sr.w;
@@ -5606,16 +6171,16 @@ async function pasteExternalSlideAsNewSlide(cls, parts) {
         const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)) };
         // Set the final box height up front for fills / asynchronously-decoded images so
         // the placement maths measures the real footprint (not a not-yet-loaded img).
-        if (fixedH || p.kind === 'fill') model.h = Math.max(12, Math.round((nh * sr.h) / sc));
+        if (fixedH) model.h = Math.max(12, Math.round((nh * sr.h) / sc));
         placeModelAtScreen(slide, sid, model, wScreen, cx, cy, false);
       });
       if (skippedImgs && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`${skippedImgs} 张原图未随剪贴板传入，已跳过（可用「贴成整页图片」保留整页外观）`);
-    } else {
+    } else if (opts.flowHtml) {
       // No absolute geometry: flow the cleaned HTML into readable stacked text/table blocks.
-      const clean = cleanHtmlFragmentForPaste(parts.html || '', 20);
+      const clean = cleanHtmlFragmentForPaste(opts.flowHtml, 20);
       const groups = splitExternalHtmlGroups(clean.html || '');
       let ny = 0.08;
-      groups.forEach((g, i) => {
+      groups.forEach((g) => {
         const isTbl = /<table[\s>]/i.test(g);
         const nw = isTbl ? 0.86 : 0.82;
         const nx = 0.07;
@@ -5628,15 +6193,73 @@ async function pasteExternalSlideAsNewSlide(cls, parts) {
     }
     updateStage();
   } finally { suppressHistory = prevSup; }
+  const blocks = (slideStoreBySid(sid).blocks || []).length;
+  if (opts.batch) return { sid, blocks };
   saveNow();
   const newIdx = liveSlides().findIndex((s) => sidOf(s) === sid);
   if (newIdx >= 0) showSlide(newIdx);
   updateStage();
   if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
-  const st = slideStoreBySid(sid);
-  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· ${(st.blocks || []).length} 个可编辑对象`, { label: '撤销', run: undo });
-  lastClipPaste = { kind: 'ext-slide', at: Date.now(), sid, blocks: (st.blocks || []).length, reason: ext.reason };
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· ${blocks} 个可编辑对象`, { label: '撤销', run: undo });
+  lastClipPaste = { kind: opts.kind || 'ext-slide', at: Date.now(), sid, blocks, reason: opts.reason || '' };
   return sid;
+}
+
+async function pasteExternalSlideAsNewSlide(cls, parts) {
+  const ext = cls.ext || detectExternalSlide(parts);
+  const domShapes = (ext.shapes || []).map((sh) => {
+    const p = extractExternalShapePayload(sh);
+    p.x = sh.x; p.y = sh.y; p.w = sh.w; p.h = sh.h;
+    if (p.kind === 'img' && !p.src) p.src = p.imgSrc || '';
+    return p;
+  });
+  return pasteShapeListAsNewSlide(domShapes, {
+    title: ext.title, srcW: ext.srcW, srcH: ext.srcH, originX: ext.originX, originY: ext.originY,
+    bg: ext.bg, reason: ext.reason, kind: 'ext-slide', flowHtml: (parts && parts.html) || '',
+  });
+}
+
+// Paste one parsed PPTX slide (parsed comes from parsePptxBytes) as a new editable page.
+// opts.batch → returns {sid, blocks} without saving/toasting (used by paste-all).
+async function pastePptxSlideAsNewSlide(parsed, idx, opts) {
+  if (!parsed || !Array.isArray(parsed.slides)) throw new Error('pptx: 无效的解析结果');
+  const i = Math.max(0, Math.min(parsed.slides.length - 1, idx == null ? 0 : Number(idx) | 0));
+  const s = parsed.slides[i];
+  if (!s) throw new Error('pptx: 页序号越界');
+  if (s.error) throw new Error(`第 ${i + 1} 页解析失败：${s.error}`);
+  const sizePt = parsed.sizePt || { w: 960, h: 540 };
+  return pasteShapeListAsNewSlide(s.shapes || [], {
+    title: s.title || `第 ${i + 1} 页`,
+    srcW: sizePt.w, srcH: sizePt.h, originX: 0, originY: 0,
+    bg: s.bg || '', reason: 'pptx-file', kind: 'pptx-slide',
+    batch: !!(opts && opts.batch),
+  });
+}
+// Paste several parsed PPTX slides at once under a single undo entry.
+async function pastePptxSlidesAsNewSlides(parsed, indices) {
+  if (!parsed || !Array.isArray(parsed.slides) || !parsed.slides.length) throw new Error('pptx: 没有可插入的页');
+  const list = (indices && indices.length ? indices : parsed.slides.map((_, i) => i))
+    .filter((i) => parsed.slides[i] && !parsed.slides[i].error);
+  if (!list.length) throw new Error('pptx: 所选页均解析失败，无法插入');
+  const prevSup = suppressHistory; suppressHistory = true;
+  const sids = [];
+  let totalBlocks = 0;
+  try {
+    for (const i of list) {
+      const r = await pastePptxSlideAsNewSlide(parsed, i, { batch: true });
+      if (r && r.sid) { sids.push(r.sid); totalBlocks += r.blocks || 0; }
+    }
+  } finally { suppressHistory = prevSup; }
+  if (!sids.length) throw new Error('pptx: 未能插入任何页');
+  saveNow();
+  const lastSid = sids[sids.length - 1];
+  const newIdx = liveSlides().findIndex((s) => sidOf(s) === lastSid);
+  if (newIdx >= 0) showSlide(newIdx);
+  updateStage();
+  if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已插入 ${sids.length} 页（可编辑）· 共 ${totalBlocks} 个对象`, { label: '撤销', run: undo });
+  lastClipPaste = { kind: 'pptx-slides', at: Date.now(), sids, blocks: totalBlocks };
+  return sids;
 }
 
 function imageBlobDims(blob) {
@@ -5756,6 +6379,11 @@ function ensurePasteChooserCss() {
   #lc-paste-chooser .lcp-actions button.primary:hover { background:#0891b2; }
   #lc-paste-chooser .lcp-actions button small { color:#94a3b8; font-weight:400; font-size:11px; }
   #lc-paste-chooser .lcp-hint { margin-top:9px; font-size:11px; color:#64748b; }
+  #lc-paste-chooser .lcp-select { width:100%; margin:0 0 10px; padding:8px 10px; border-radius:8px; background:#1a2230; color:#e8ecf3; border:1px solid rgba(148,163,184,.28); font-size:13px; }
+  #lc-paste-chooser .lcp-select:disabled { opacity:.55; }
+  #lc-paste-chooser .lcp-error { color:#f87171; font-size:12px; line-height:1.55; padding:10px 12px; word-break:break-word; }
+  #lc-paste-chooser .lcp-spin { color:#94a3b8; font-size:12px; }
+  #lc-paste-chooser .lcp-actions button:disabled { opacity:.45; cursor:default; background:#151b26; border-color:rgba(148,163,184,.18); }
   `;
   document.head.appendChild(st);
 }
@@ -5769,19 +6397,130 @@ function closePasteChooser(canceled) {
   }
   if (canceled && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('已取消粘贴');
 }
+// PPTX-file chooser: opens immediately with a parsing state, then turns into a page picker
+// (select + 贴成新页 / 插入全部 / 取消). Parse errors stay visible in the dialog (red text) + toast.
+function openPptxChooser(cls, parts) {
+  closePasteChooser(false);
+  ensurePasteChooserCss();
+  const file = (cls && cls.file) || (parts && parts.pptxFile) || null;
+  const fname = (file && file.name) || (cls && cls.ext && cls.ext.name) || '演示文稿.pptx';
+  const box = document.createElement('div');
+  box.id = 'lc-paste-chooser'; box.dataset.editorChrome = '1'; box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-label', '粘贴 PPTX 文件');
+  box.innerHTML = `<div class="lcp-head"><span class="lcp-title">检测到 PPTX 文件</span><span class="lcp-sub">文件：${escapeHtml(fname)} · 解析中…</span></div>
+    <div class="lcp-preview"><span class="lcp-spin">解析中…</span></div>
+    <select class="lcp-select" aria-label="选择要粘贴的页" disabled hidden></select>
+    <div class="lcp-actions"></div><div class="lcp-hint">Enter 选第一项 · Esc 取消（仅本次生效，不改写剪贴板）</div>`;
+  const actWrap = box.querySelector('.lcp-actions');
+  const mkBtn = (label, hint, clsName) => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.innerHTML = `<span>${label}</span>${hint ? `<small>${hint}</small>` : ''}`;
+    if (clsName) b.className = clsName;
+    actWrap.appendChild(b);
+    return b;
+  };
+  const bOne = mkBtn('贴成新页（可编辑）', '插入所选页 · 文字/表格/图片保留为可编辑块', 'primary');
+  const bAll = mkBtn('插入全部页（可编辑）', '一次撤销整批', '');
+  const bCancel = mkBtn('取消', 'Esc', '');
+  bOne.disabled = true; bAll.disabled = true;
+  const actions = [bOne, bAll, bCancel];
+  bCancel.addEventListener('click', () => closePasteChooser(true));
+  document.body.appendChild(box);
+  const keyHandler = (ev) => {
+    if (!document.getElementById('lc-paste-chooser')) { document.removeEventListener('keydown', keyHandler, true); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); closePasteChooser(true); return; }
+    if (pendingPasteChooser && pendingPasteChooser.parsing) {
+      // Parsing not finished: insert buttons are disabled; swallow Enter/digits so nothing misfires.
+      if (ev.key === 'Enter' || /^[1-9]$/.test(ev.key)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+      return;
+    }
+    if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); const b = actions.find((x) => !x.disabled); if (b) b.click(); }
+    else if (/^[1-9]$/.test(ev.key)) { const b = actions[Number(ev.key) - 1]; if (b && !b.disabled) { ev.preventDefault(); ev.stopImmediatePropagation(); b.click(); } }
+  };
+  document.addEventListener('keydown', keyHandler, true);
+  pendingPasteChooser = { keyHandler, url: '', parsing: true };
+  try { bCancel.focus(); } catch (_) {}
+  (async () => {
+    try {
+      let bytes = null;
+      if (parts && parts.pptxBytes) bytes = parts.pptxBytes;
+      else if (file && typeof file.arrayBuffer === 'function') bytes = new Uint8Array(await file.arrayBuffer());
+      else throw new Error('没有可读取的 PPTX 字节');
+      const parsed = await parsePptxBytes(bytes);
+      if (document.getElementById('lc-paste-chooser') !== box) return;   // superseded / closed meanwhile
+      if (!parsed || !Array.isArray(parsed.slides) || !parsed.slides.length) throw new Error('未找到任何幻灯片');
+      pendingPasteChooser.parsing = false;
+      const kb = parsed.size ? ` · ${Math.max(1, Math.round(parsed.size / 1024))} KB` : '';
+      const sz = parsed.sizePt ? `${Math.round(parsed.sizePt.w)}×${Math.round(parsed.sizePt.h)}pt` : '';
+      box.querySelector('.lcp-sub').textContent = `文件：${fname} · 共 ${parsed.count} 页 · ${sz}${kb}`;
+      const sel = box.querySelector('.lcp-select');
+      sel.innerHTML = parsed.slides.map((s, i) => `<option value="${i}">${i + 1} · ${escapeHtml(String(s.title || `第 ${i + 1} 页`).slice(0, 28))}${s.error ? '（解析失败）' : ''}</option>`).join('');
+      sel.disabled = false; sel.hidden = false;
+      const prev = box.querySelector('.lcp-preview');
+      const renderPrev = (i) => {
+        const s = parsed.slides[i];
+        prev.innerHTML = '';
+        if (!s) return;
+        if (s.error) {
+          const e = document.createElement('div'); e.className = 'lcp-error';
+          e.textContent = `第 ${i + 1} 页解析失败：${s.error}`;
+          prev.appendChild(e);
+          return;
+        }
+        const flow = document.createElement('div'); flow.className = 'lcp-flow';
+        if (s.bg && /^#[0-9a-f]{6}$/i.test(s.bg)) flow.style.background = s.bg;
+        flow.textContent = (s.text || '').slice(0, 700) || '（此页无可提取文字）';
+        prev.appendChild(flow);
+      };
+      renderPrev(0);
+      sel.addEventListener('change', () => renderPrev(Math.max(0, Number(sel.value) | 0)));
+      bAll.innerHTML = `<span>插入全部 ${parsed.count} 页（可编辑）</span><small>一次撤销整批</small>`;
+      bOne.disabled = false; bAll.disabled = false;
+      bOne.addEventListener('click', async () => {
+        const i = Math.max(0, Math.min(parsed.count - 1, Number(sel.value) | 0));
+        closePasteChooser(false);
+        try { await pastePptxSlideAsNewSlide(parsed, i); }
+        catch (e) { if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('PPTX 粘贴失败：' + ((e && e.message) || e)); }
+      });
+      bAll.addEventListener('click', async () => {
+        closePasteChooser(false);
+        try { await pastePptxSlidesAsNewSlides(parsed); }
+        catch (e) { if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('PPTX 粘贴失败：' + ((e && e.message) || e)); }
+      });
+      lastPptxParsed = parsed;   // debug handle for probes (kept in memory only)
+      box.dataset.pptxCount = String(parsed.count);
+      box.dataset.pptxState = 'ready';
+      try { bOne.focus(); } catch (_) {}
+    } catch (err) {
+      if (document.getElementById('lc-paste-chooser') !== box) return;
+      if (pendingPasteChooser) pendingPasteChooser.parsing = false;
+      const msg = String((err && err.message) || err);
+      box.dataset.pptxState = 'error';
+      box.querySelector('.lcp-sub').textContent = `文件：${fname} · 解析失败`;
+      const prev = box.querySelector('.lcp-preview');
+      prev.innerHTML = '';
+      const e = document.createElement('div'); e.className = 'lcp-error';
+      e.textContent = '无法解析该 PPTX：' + msg;
+      prev.appendChild(e);
+      if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('PPTX 解析失败：' + msg);
+      try { bCancel.focus(); } catch (_) {}
+    }
+  })();
+  return box;
+}
 function openPasteChooser(cls, parts) {
+  if (cls && cls.kind === 'pptx-file') return openPptxChooser(cls, parts);
   closePasteChooser(false);
   ensurePasteChooserCss();
   const ext = cls.ext || {};
   const isImgSlide = cls.kind === 'slide-image';
-  const isPptxFile = cls.kind === 'pptx-file';
   const imgStd = isImgSlide && !!ext.stdSlide;
   const hasEditable = cls.kind === 'ext-slide' && !!(parts && parts.html && parts.html.trim());
   const box = document.createElement('div');
   box.id = 'lc-paste-chooser'; box.dataset.editorChrome = '1'; box.setAttribute('role', 'dialog');
   box.setAttribute('aria-label', '粘贴为幻灯片');
-  const titleTxt = isImgSlide ? (imgStd ? '检测到 16:9 整页图片' : '检测到 16:9 图片（可能是整页截图）') : isPptxFile ? '检测到 PPTX 文件' : '检测到整页幻灯片（PowerPoint / WPS）';
-  const subTxt = isImgSlide ? `图片尺寸 ${ext.imgW || ''}×${ext.imgH || ''}${imgStd ? '' : ' · 可贴到当前页，或作为新页插入'}` : isPptxFile ? `文件：${escapeHtml(ext.name || '')}` : `${escapeHtml(ext.reason || '')}`;
+  const titleTxt = isImgSlide ? (imgStd ? '检测到 16:9 整页图片' : '检测到 16:9 图片（可能是整页截图）') : '检测到整页幻灯片（PowerPoint / WPS）';
+  const subTxt = isImgSlide ? `图片尺寸 ${ext.imgW || ''}×${ext.imgH || ''}${imgStd ? '' : ' · 可贴到当前页，或作为新页插入'}` : `${escapeHtml(ext.reason || '')}`;
   box.innerHTML = `<div class="lcp-head"><span class="lcp-title">${titleTxt}</span><span class="lcp-sub">${subTxt}</span></div>
     <div class="lcp-preview"></div><div class="lcp-actions"></div><div class="lcp-hint">Enter 选第一项 · Esc 取消（仅本次生效，不改写剪贴板）</div>`;
   const prev = box.querySelector('.lcp-preview');
@@ -5789,7 +6528,7 @@ function openPasteChooser(cls, parts) {
   if (parts && parts.imgBlob) {
     url = URL.createObjectURL(parts.imgBlob);
     const im = document.createElement('img'); im.src = url; im.alt = '幻灯片预览'; prev.appendChild(im);
-  } else if (parts && parts.html && !isPptxFile) {
+  } else if (parts && parts.html) {
     const flow = document.createElement('div'); flow.className = 'lcp-flow';
     try {
       const clean = cleanHtmlFragmentForPaste(parts.html, 12);
@@ -5815,8 +6554,7 @@ function openPasteChooser(cls, parts) {
     (isImgSlide && !imgStd) ? 'primary' : '', () => doPasteObjects(parts));
   if (isImgSlide && !imgStd) curPageBtn();
   if (hasEditable) addBtn('贴成新页（可编辑）', '文字/表格/图片保留为可编辑块', 'primary', () => pasteExternalSlideAsNewSlide(cls, parts));
-  if (isPptxFile) addBtn('解析 PPTX 为新页（下一轮支持）', '本轮请改从 WPS/PPT 复制整页', 'primary', () => {}, true);
-  if (!isPptxFile) addBtn('贴成新页（整页图片）', '版式 100% 保真、不可编辑文字', (isImgSlide && !imgStd) ? '' : (hasEditable ? '' : 'primary'), async () => {
+  addBtn('贴成新页（整页图片）', '版式 100% 保真、不可编辑文字', (isImgSlide && !imgStd) ? '' : (hasEditable ? '' : 'primary'), async () => {
     if (parts && parts.imgBlob) return pasteImageAsSlide(parts.imgBlob, '粘贴的幻灯片');
     if (cls.kind === 'ext-slide' && parts.html) {
       // no bitmap on clipboard: render current cleaned html as a data-URL image? fall back to editable instead
@@ -5825,7 +6563,7 @@ function openPasteChooser(cls, parts) {
     }
     return null;
   }, !(parts && parts.imgBlob) && cls.kind !== 'ext-slide');
-  if (!isImgSlide && !isPptxFile) curPageBtn();
+  if (!isImgSlide) curPageBtn();
   if (isImgSlide && imgStd) curPageBtn();
   addBtn('取消', 'Esc', '', async () => { closePasteChooser(true); });
   document.body.appendChild(box);
@@ -6233,7 +6971,9 @@ window.__lcDeckEditor = {
   promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
   copySlideToClipboard, copySlideAsImage, buildCopiedSlidePayload, buildOfficeSlideHtml, rasterizeSlideToPng,
   classifyClipboardParts, detectExternalSlide, pasteSlidePayloadAsNewSlide, pasteExternalSlideAsNewSlide, pasteImageAsSlide,
-  openPasteChooser, closePasteChooser,
+  parsePptxBytes, pastePptxSlideAsNewSlide, pastePptxSlidesAsNewSlides,
+  openPasteChooser, openPptxChooser, closePasteChooser,
+  get lastPptxParsed() { return lastPptxParsed; },
   get clipboardSlidePayload() { return clipboardSlidePayload; },
   get lastClipCopy() { return lastClipCopy; }, get lastClipPaste() { return lastClipPaste; },
   get store() { return store; }, get editIdx() { return editIdx; },
@@ -6258,7 +6998,7 @@ console.info('[editor] ready — "e" edit · "t" theme · deck="%s" · %d slides
 // so a delivered deck never runs it. It mutates the store, hence the reset at
 // the end — never point it at a deck whose edits you care about.
 // ===========================================================================
-if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
+if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () => {
   const results = [];
   const t = (name, ok, detail) => results.push(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
   try {
@@ -6463,6 +7203,140 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
       undo();
       t('clip: one undo removes the pasted page', liveSlides().length === np0, `pages=${liveSlides().length}`);
       showSlide(0);
+
+      // --- clipboard v2 / PPTX file: in-page stored-ZIP fixture → parse → classify → paste ---
+      {
+        const enc = new TextEncoder();
+        const abs64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const zipStore = (files) => {
+          const u16 = (a, v) => { a.push(v & 255, (v >> 8) & 255); };
+          const u32 = (a, v) => { a.push(v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >>> 24) & 255); };
+          const parts = [], central = [];
+          let off = 0;
+          files.forEach(([name, data]) => {
+            const nb = enc.encode(name);
+            const db = (data instanceof Uint8Array) ? data : enc.encode(String(data));
+            const lh = []; u32(lh, 0x04034b50); u16(lh, 20); u16(lh, 0); u16(lh, 0); u16(lh, 0); u16(lh, 0);
+            u32(lh, 0); u32(lh, db.length); u32(lh, db.length); u16(lh, nb.length); u16(lh, 0);
+            parts.push(new Uint8Array(lh), nb, db);
+            const ch = []; u32(ch, 0x02014b50); u16(ch, 20); u16(ch, 20); u16(ch, 0); u16(ch, 0); u16(ch, 0); u16(ch, 0);
+            u32(ch, 0); u32(ch, db.length); u32(ch, db.length); u16(ch, nb.length); u16(ch, 0); u16(ch, 0); u16(ch, 0); u16(ch, 0);
+            u32(ch, 0); u32(ch, off);
+            central.push(new Uint8Array(ch), nb);
+            off += lh.length + nb.length + db.length;
+          });
+          let cdSize = 0; central.forEach((c) => { cdSize += c.length; });
+          const eo = []; u32(eo, 0x06054b50); u16(eo, 0); u16(eo, 0); u16(eo, files.length); u16(eo, files.length);
+          u32(eo, cdSize); u32(eo, off); u16(eo, 0);
+          const chunks = parts.concat(central, [new Uint8Array(eo)]);
+          let total = 0; chunks.forEach((c) => { total += c.length; });
+          const out = new Uint8Array(total); let p = 0;
+          chunks.forEach((c) => { out.set(c, p); p += c.length; });
+          return out;
+        };
+        const NS = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+        const presXml = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+        const presRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>';
+        const slide1Xml = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></p:bgPr></p:bg><p:spTree>' +
+          '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Fill"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="AABBCC"/></a:solidFill></p:spPr></p:sp>' +
+          '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="304800" y="228600"/><a:ext cx="6096000" cy="762000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="3200" b="1"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Microsoft YaHei"/></a:rPr><a:t>标题页一</a:t></a:r></a:p></p:txBody></p:sp>' +
+          '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="304800" y="1524000"/><a:ext cx="2540000" cy="635000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="1270000"/><a:gridCol w="1270000"/></a:tblGrid><a:tr h="635000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:rPr><a:t>甲</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"/><a:t>乙</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>' +
+          '</p:spTree></p:cSld></p:sld>';
+        const slide2Xml = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>' +
+          '<p:pic><p:nvPicPr><p:cNvPr id="2" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="1270000" y="635000"/><a:ext cx="2540000" cy="1270000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>' +
+          '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="381000" y="3048000"/><a:ext cx="5080000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="2000"/><a:t>第二页文字</a:t></a:r></a:p></p:txBody></p:sp>' +
+          '</p:spTree></p:cSld></p:sld>';
+        const slide2Rels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/img1.png"/></Relationships>';
+        const png1x1 = abs64('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==');
+        const pptxFixture = zipStore([
+          ['ppt/presentation.xml', presXml],
+          ['ppt/_rels/presentation.xml.rels', presRels],
+          ['ppt/slides/slide1.xml', slide1Xml],
+          ['ppt/slides/slide2.xml', slide2Xml],
+          ['ppt/slides/_rels/slide2.xml.rels', slide2Rels],
+          ['ppt/media/img1.png', png1x1],
+        ]);
+        const parsedP = await parsePptxBytes(pptxFixture);
+        const s2 = parsedP.slides[0], s1 = parsedP.slides[1];
+        t('clip: parsePptxBytes reads a stored-ZIP PPTX in sldIdLst order (2 slides, 960×540pt)',
+          parsedP.count === 2 && s2.path === 'ppt/slides/slide2.xml' && s1.path === 'ppt/slides/slide1.xml' && Math.round(parsedP.sizePt.w) === 960 && Math.round(parsedP.sizePt.h) === 540,
+          `count=${parsedP.count} ${parsedP.slides.map((s) => s.path).join(',')} ${parsedP.sizePt.w}×${parsedP.sizePt.h}`);
+        const s2img = s2.shapes.find((x) => x.kind === 'img');
+        const s2txt = s2.shapes.find((x) => x.kind === 'text');
+        t('clip: PPTX picture resolves its media rel to a data URL with pt geometry',
+          !!s2img && /^data:image\/png;base64,/.test(s2img.src || '') && s2img.x === 100 && s2img.y === 50 && s2img.w === 200 && s2img.h === 100,
+          s2img ? `${s2img.x},${s2img.y} ${s2img.w}×${s2img.h} ${String(s2img.src).slice(0, 30)}` : 'none');
+        t('clip: PPTX text shape keeps run size/coords and paragraph text',
+          !!s2txt && s2txt.text === '第二页文字' && s2txt.fsPt === 20 && s2txt.x === 30 && s2txt.y === 240 && s2txt.w === 400 && s2txt.h === 50,
+          s2txt ? `${s2txt.text} ${s2txt.fsPt}pt @${s2txt.x},${s2txt.y}` : 'none');
+        const s1txt = s1.shapes.find((x) => x.kind === 'text');
+        const s1fill = s1.shapes.find((x) => x.kind === 'fill');
+        const s1tbl = s1.shapes.find((x) => x.kind === 'table');
+        t('clip: PPTX rect fill + styled title + table parse with slide background',
+          !!s1txt && s1txt.text === '标题页一' && s1txt.fsPt === 32 && s1txt.bold === true && s1txt.color === '#112233' && s1txt.x === 24 && s1txt.y === 18 && s1txt.w === 480 && s1txt.h === 60
+            && !!s1fill && s1fill.bg === '#AABBCC' && s1fill.w === 100 && s1fill.h === 50
+            && !!s1tbl && /<td/.test(s1tbl.html || '') && s1tbl.text === '甲 乙' && s1.bg === '#FFFFFF',
+          `txt=${s1txt && s1txt.text} fill=${s1fill && s1fill.bg} tbl=${s1tbl ? 'ok' : 'no'} bg=${s1.bg}`);
+        t('clip: PPTX slide title comes from the first text shape',
+          s2.title === '第二页文字' && s1.title === '标题页一', `${s2.title} | ${s1.title}`);
+        const fP = new File([pptxFixture], '夹具.pptx', { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+        t('clip: a .pptx File classifies as pptx-file', classifyClipboardParts({ pptxFile: fP }).kind === 'pptx-file');
+        let badErr = '';
+        try { await parsePptxBytes(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])); } catch (e) { badErr = String((e && e.message) || e); }
+        t('clip: corrupt PPTX bytes reject with a diagnostic error', /zip|pptx/i.test(badErr), badErr.slice(0, 60));
+        const npP = liveSlides().length;
+        const sidP = await pastePptxSlideAsNewSlide(parsedP, 0);
+        const pBlocks = sidP ? (slideStoreBySid(sidP).blocks || []) : [];
+        t('clip: pastePptxSlideAsNewSlide appends a page with one editable block per shape',
+          !!sidP && liveSlides().length === npP + 1 && pBlocks.length === s2.shapes.length && pBlocks.some((b) => /第二页文字/.test(b.content || '')),
+          `pages=${liveSlides().length} blocks=${pBlocks.length}/${s2.shapes.length}`);
+        let allIn = false;
+        const pEl = liveSlides().find((s) => sidOf(s) === sidP);
+        if (pEl && pBlocks.length) {
+          const srP = slideCanvasScreenRect(pEl);
+          allIn = pBlocks.every((b) => {
+            const be = pEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
+            if (!be) return false;
+            const r = screenRectOf(be);
+            return r.w > 0 && r.h > 0 && r.x >= srP.x - 8 && r.y >= srP.y - 8 && r.x + r.w <= srP.x + srP.w + 8 && r.y + r.h <= srP.y + srP.h + 10;
+          });
+        }
+        t('clip: pasted PPTX blocks stay inside the slide canvas', allIn);
+        undo();
+        t('clip: one undo removes the pasted PPTX page', liveSlides().length === npP, `pages=${liveSlides().length}`);
+        const sidsAll = await pastePptxSlidesAsNewSlides(parsedP);
+        t('clip: pastePptxSlidesAsNewSlides inserts every page in one batch',
+          Array.isArray(sidsAll) && sidsAll.length === 2 && liveSlides().length === npP + 2,
+          `pages=${liveSlides().length} sids=${sidsAll && sidsAll.length}`);
+        undo();
+        t('clip: one undo removes the whole pasted PPTX batch', liveSlides().length === npP, `pages=${liveSlides().length}`);
+        showSlide(0);
+
+        // object-level copy HTML must keep style attributes intact when the computed font stack has quotes
+        const cff = cssFontFamily(getComputedStyle(document.body).fontFamily || '');
+        t('clip: cssFontFamily strips double quotes from computed font stacks', cff.length > 0 && !/"/.test(cff), cff.slice(0, 48));
+        let objCopyHtml = '';
+        try {
+          const ae7 = Array.from(liveSlides()[0].querySelectorAll('[data-eid]')).find((el) => el.tagName !== 'IMG' && el.tagName !== 'TABLE');
+          if (ae7) {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(ae7);
+            const pc7 = collectSelectionClipboardPayload();
+            objCopyHtml = (pc7 && pc7.items && pc7.items[0] && pc7.items[0].html) || '';
+          }
+        } catch (_) {}
+        try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+        const bad7 = /style="[^"]*font-family:"/.exec(objCopyHtml || '');
+        let objStyleOk = false;
+        if (objCopyHtml) {
+          const d7 = new DOMParser().parseFromString(objCopyHtml, 'text/html');
+          const dv = d7.body.querySelector('div');
+          const st7 = dv ? (dv.getAttribute('style') || '') : '';
+          objStyleOk = !!dv && /\d+pt/.test(st7) && !/"/.test(st7);
+        }
+        t('clip: object-level copy html keeps style intact with quoted computed font-family',
+          !objCopyHtml || (!bad7 && objStyleOk), bad7 ? objCopyHtml.slice(0, 80) : `len=${(objCopyHtml || '').length}`);
+      }
     }
   } catch (err) {
     t('suite ran without throwing', false, String(err && err.message || err));
