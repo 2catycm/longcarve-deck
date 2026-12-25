@@ -1094,11 +1094,12 @@ function localRectOf(slide, el) {
 // the nearest ancestor-or-self carrying a data-pid (top-level el of slide/col).
 function eligiblePromote(start) {
   if (!editing || !start || !start.closest) return null;
+  if (isStaticDecorEl(start)) return null;   // .thu-pagenum / [data-lc-static] incl. descendants
   if (start.closest('.edit-overlay') || start.closest('aside.notes') ||
       start.closest('#deck-toolbar') || start.closest('#deck-filmstrip') ||
       start.closest('#deck-blockedit') || start.closest('#deck-promote-btn')) return null;
   const el = start.closest('[data-pid]');
-  if (!el || el.classList.contains('promoted-hidden')) return null;
+  if (!el || el.classList.contains('promoted-hidden') || isStaticDecorEl(el)) return null;
   return el;
 }
 
@@ -4900,6 +4901,36 @@ async function doPasteObjects(parts) {
           if (el) newEls.push(el);
         }
       }
+      // 2b) RTF fallback (WPS/Word/WordPad rich text when HTML produced nothing usable):
+      //     one editable html block with bold/italic/color/size/alignment, base font adapted
+      //     to the slide scale like the plain-text path (≈20px on screen). RTF is never fed
+      //     to detectExternalSlide (that classifier only looks at text/html).
+      if (!newEls.length && parts.rtf) {
+        const rp = rtfParsedOf(parts);
+        if (rp && rp.plain && rp.plain.trim() && rp.html) {
+          const sc = slideLocalScale(slide) || 1;
+          const baseFs = Math.max(12, Math.round(20 / sc));
+          const screenFs = baseFs * sc;
+          const sr = slideCanvasScreenRect(slide);
+          const target = groupTargetScreenCenter(slide);
+          const txt = rp.plain.replace(/\r\n?/g, '\n');
+          const cjkCount = (txt.match(/[\u3000-\u9fff\uff00-\uffef]/g) || []).length;
+          const nonCjk = Math.max(0, txt.replace(/\n/g, '').length - cjkCount);
+          const textW = cjkCount * screenFs + nonCjk * screenFs * 0.58;
+          const desiredW = Math.min(sr.w * 0.68, Math.max(280, Math.min(960, textW + 40)));
+          const estLines = txt.split(/\n+/).reduce((acc, line) => {
+            const lc = (line.match(/[\u3000-\u9fff\uff00-\uffef]/g) || []).length;
+            const lw = lc * screenFs + Math.max(0, line.length - lc) * screenFs * 0.58;
+            return acc + Math.max(1, Math.ceil(lw / Math.max(120, desiredW - 28)));
+          }, 0);
+          const estH = estLines * screenFs * 1.45 + 16;
+          const pos = avoidLastTextPaste(slide, target, desiredW, estH);
+          const content = `<div style="font-size:${baseFs}px;line-height:1.38;">${rp.html}</div>`;
+          const model = { id: nextId(), type: 'html', content, w: Math.round(desiredW / sc) };
+          const el = placeModelAtScreen(slide, sid, model, desiredW, pos.x, pos.y);
+          if (el) { newEls.push(el); recordTextPasteBox(slide, newEls); }
+        }
+      }
       // 3) Pure plain text (any text, not just markdown!)
       if (!newEls.length && parts.plain && parts.plain.trim()) {
         const txt = parts.plain.replace(/\r\n?/g, '\n').trim();
@@ -4969,6 +5000,308 @@ async function doPasteObjects(parts) {
   }
   return newEls.length;
 }
+// ---- RTF fallback (WPS / Word / WordPad rich text when HTML is absent or unusable) ----
+// Pure, dependency-free RTF subset → { html, plain, paraCount }. Never throws; empty/invalid
+// input returns an empty result so callers can fall back to plain text. Covers: group/state
+// stack, \b \i \ul \strike \fs \cf \highlight \plain \pard, \par \line \tab, paragraph
+// alignment (\ql/\qc/\qr/\qj), \colortbl (\redN\greenN\blueN;), \ansicpg with \'hh byte
+// decoding via TextDecoder (936→GBK, 950→Big5, 1252 default), \uN (signed 16-bit + fallback
+// swallow), escapes (\\ \{ \} \~ \- \_), and destination groups to skip (fonttbl/colortbl/
+// stylesheet/info/pict/object/header/footer/list* etc. and {\*\...}). Simple tables: \cell →
+// tab, \row → line break (no <table> reconstruction).
+const RTF_SKIP_DESTS = new Set([
+  'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object', 'objdata', 'header', 'footer',
+  'headerl', 'headerr', 'headerf', 'footerl', 'footerr', 'footerf', 'listtable', 'listoverridetable',
+  'listtext', 'listshadow', 'listpicture', 'listnumbering', 'listlevel', 'leveltext', 'levelnumbers',
+  'xmlnstbl', 'themedata', 'colorschememapping', 'datastore', 'latentstyles', 'rsidtbl', 'rsid',
+  'generator', 'pgdsctbl', 'filetbl', 'revtbl', 'mmathPr', 'mmathPict', 'fldinst', 'fldpriv',
+  'datafield', 'bkmkstart', 'bkmkend', 'footnote', 'annotation', 'atnid', 'atnauthor', 'atnref',
+  'atnparent', 'pn', 'pntxta', 'pntxtb', 'docvar', 'userprops', 'template', 'operator', 'pnseclvl',
+  'shppict', 'nonshppict', 'sp', 'sv', 'picprop', 'blipuid', 'xe', 'tc', 'txe', 'private',
+]);
+function rtfCharsetLabel(cpg) {
+  switch (cpg) {
+    case 936: return 'gbk';
+    case 950: return 'big5';
+    case 932: return 'shift_jis';
+    case 949: return 'euc-kr';
+    case 1250: return 'windows-1250';
+    case 1251: return 'windows-1251';
+    case 1252: return 'windows-1252';
+    case 1253: return 'windows-1253';
+    case 1254: return 'windows-1254';
+    case 1255: return 'windows-1255';
+    case 1256: return 'windows-1256';
+    case 1257: return 'windows-1257';
+    case 1258: return 'windows-1258';
+    case 874: return 'windows-874';
+    case 65001: return 'utf-8';
+    default: return 'windows-1252';
+  }
+}
+function rtfDecodeBytes(bytes, label) {
+  if (!bytes || !bytes.length) return '';
+  try {
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder(label, { fatal: false }).decode(new Uint8Array(bytes));
+  } catch (_) {}
+  try { return bytes.map((b) => String.fromCharCode(b & 255)).join(''); } catch (_) { return ''; }
+}
+function parseRtfToHtml(rtf) {
+  const empty = { html: '', plain: '', paraCount: 0, colorCount: 0, chars: 0 };
+  try {
+    if (typeof rtf !== 'string') return empty;
+    let src = rtf.replace(/^\uFEFF/, '').trim();
+    if (!src || src.indexOf('{\\rtf') !== 0) return empty;
+
+    // Skip an entire balanced group starting right after its opening '{'.
+    const skipGroupAt = (start) => {
+      let depth = 1, j = start;
+      while (j < src.length) {
+        const ch = src[j];
+        if (ch === '\\') {
+          if (src[j + 1] === "'") { j += 4; continue; }
+          j += 2; continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') { depth--; if (depth === 0) return j + 1; }
+        j++;
+      }
+      return src.length;
+    };
+
+    // Codepage (header): \ansicpgN
+    let cpg = 1252;
+    const cpgM = /\\ansicpg(\d+)/.exec(src);
+    if (cpgM) cpg = parseInt(cpgM[1], 10) || 1252;
+    const csLabel = rtfCharsetLabel(cpg);
+
+    // Color table: {\colortbl;\red0\green0\blue0;...} → colors[1..] = '#rrggbb' | null
+    const colors = [null];
+    {
+      const cm = /\{\\colortbl\b/.exec(src);
+      if (cm) {
+        const start = cm.index + 1;
+        // find matching close brace from the group's opening '{'
+        let depth = 0, j = cm.index, end = -1;
+        while (j < src.length) {
+          const ch = src[j];
+          if (ch === '\\') {
+            if (src[j + 1] === "'") { j += 4; continue; }
+            j += 2; continue;
+          }
+          if (ch === '{') depth++;
+          else if (ch === '}') { depth--; if (depth === 0) { end = j; break; } }
+          j++;
+        }
+        if (end > start) {
+          const body = src.slice(start, end).replace(/^\\colortbl\b/, '');
+          // Entries are ';'-terminated; Word writes a leading ';' right after \colortbl
+          // (that empty segment is not a color). Entry k (1-based) ↔ \cfk / \highlight k.
+          const segs = body.split(';');
+          if (segs.length && !segs[0].trim()) segs.shift();
+          if (segs.length && !segs[segs.length - 1].trim()) segs.pop();
+          segs.forEach((seg, k) => {
+            const r = /\\red(\d+)/.exec(seg), g = /\\green(\d+)/.exec(seg), b = /\\blue(\d+)/.exec(seg);
+            let col = null;
+            if (r || g || b) {
+              const cv = (v) => Math.max(0, Math.min(255, v ? parseInt(v, 10) : 0)).toString(16).padStart(2, '0');
+              col = '#' + cv(r && r[1]) + cv(g && g[1]) + cv(b && b[1]);
+            }
+            colors[1 + k] = col;
+          });
+        }
+      }
+    }
+
+    const escH = (str) => escapeHtml(str);
+    const wrapRun = (text, st) => {
+      if (!text) return '';
+      let inner = escH(text).replace(/\t/g, '&nbsp;&nbsp;&nbsp;&nbsp;').replace(/\n/g, '<br>');
+      if (st.strike) inner = `<s>${inner}</s>`;
+      if (st.underline) inner = `<u>${inner}</u>`;
+      if (st.italic) inner = `<em>${inner}</em>`;
+      if (st.bold) inner = `<strong>${inner}</strong>`;
+      const css = [];
+      if (st.fs) css.push(`font-size:${st.fs}pt`);
+      if (st.color) css.push(`color:${st.color}`);
+      if (st.bg) css.push(`background-color:${st.bg}`);
+      if (css.length) inner = `<span style="${css.join(';')}">${inner}</span>`;
+      return inner;
+    };
+
+    let cur = { bold: false, italic: false, underline: false, strike: false, fs: null, cf: null, highlight: null, align: null, uc: 1 };
+    const stack = [];
+    let pendingBytes = [];
+    let p = { align: null, runs: [], plain: '' };
+    const paras = [];
+
+    const styleOf = () => ({
+      bold: cur.bold, italic: cur.italic, underline: cur.underline, strike: cur.strike,
+      fs: cur.fs || 0, color: (cur.cf || 0) > 0 ? (colors[cur.cf] || '') : '',
+      bg: (cur.highlight || 0) > 0 ? (colors[cur.highlight] || '') : '',
+    });
+    const sigOf = (st) => `${st.bold ? 1 : 0}${st.italic ? 1 : 0}${st.underline ? 1 : 0}${st.strike ? 1 : 0}|${st.fs}|${st.color}|${st.bg}`;
+    const pushText = (str) => {
+      if (!str) return;
+      const st = styleOf();
+      const sig = sigOf(st);
+      const last = p.runs[p.runs.length - 1];
+      if (last && last.sig === sig) last.text += str;
+      else p.runs.push({ text: str, st, sig });
+      p.plain += str;
+    };
+    const flushBytes = () => {
+      if (!pendingBytes.length) return;
+      const bytes = pendingBytes; pendingBytes = [];
+      pushText(rtfDecodeBytes(bytes, csLabel));
+    };
+    const endPara = () => {
+      paras.push(p);
+      p = { align: cur.align, runs: [], plain: '' };
+    };
+
+    const n = src.length;
+    let i = 0;
+    while (i < n) {
+      const ch = src[i];
+      if (ch === '{') {
+        flushBytes();
+        let j = i + 1;
+        while (j < n && (src[j] === '\n' || src[j] === '\r' || src[j] === ' ' || src[j] === '\t')) j++;
+        let isSkip = false;
+        if (src[j] === '\\') {
+          if (src[j + 1] === '*') isSkip = true;
+          else {
+            const wm = /^\\([a-zA-Z]+)/.exec(src.slice(j, j + 40));
+            if (wm && RTF_SKIP_DESTS.has(wm[1])) isSkip = true;
+          }
+        }
+        if (isSkip) { i = skipGroupAt(i + 1); continue; }
+        stack.push(Object.assign({}, cur));
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        flushBytes();
+        if (stack.length) cur = stack.pop();
+        i++;
+        continue;
+      }
+      if (ch === '\r' || ch === '\n') { i++; continue; }
+      if (ch !== '\\') {
+        flushBytes();
+        pushText(ch);
+        i++;
+        continue;
+      }
+      // backslash
+      const nx = src[i + 1];
+      if (nx === "'") {
+        const hex = src.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) pendingBytes.push(parseInt(hex, 16));
+        i += 4;
+        continue;
+      }
+      flushBytes();
+      if (nx === '*' || nx === undefined) { i += 2; continue; }
+      if (!/[a-zA-Z]/.test(nx)) {
+        // control symbols: \\ \{ \} \~ \- \_ plus \<newline> = \par
+        if (nx === '\\' || nx === '{' || nx === '}') { pushText(nx); i += 2; continue; }
+        if (nx === '~') { pushText('\u00a0'); i += 2; continue; }
+        if (nx === '-') { i += 2; continue; }
+        if (nx === '_') { pushText('\u2011'); i += 2; continue; }
+        if (nx === '\n' || nx === '\r') { if (nx === '\r' && src[i + 2] === '\n') i++; endPara(); i += 2; continue; }
+        i += 2; continue;
+      }
+      // control word
+      let j = i + 1;
+      while (j < n && /[a-zA-Z]/.test(src[j])) j++;
+      const word = src.slice(i + 1, j);
+      let param = null;
+      let k = j;
+      if (src[k] === '-') k++;
+      let digStart = k;
+      while (k < n && /[0-9]/.test(src[k])) k++;
+      if (k > digStart) {
+        const rawNum = src.slice((src[j] === '-' ? j : digStart), k);
+        param = parseInt(rawNum, 10);
+        if (isNaN(param)) param = null;
+      }
+      i = k;
+      if (src[i] === ' ') i++;   // one delimiter space
+      const pv = param;
+      switch (word) {
+        case 'bin':
+          if (pv && pv > 0) i = Math.min(n, i + pv);
+          break;
+        case 'par': endPara(); break;
+        case 'line': pushText('\n'); break;
+        case 'tab': pushText('\t'); break;
+        case 'cell': pushText('\t'); break;
+        case 'row': pushText('\n'); break;
+        case 'pard': cur.align = null; p.align = null; break;
+        case 'plain': cur.bold = cur.italic = cur.underline = cur.strike = false; cur.fs = null; cur.cf = null; cur.highlight = null; break;
+        case 'b': cur.bold = pv !== 0; break;
+        case 'i': cur.italic = pv !== 0; break;
+        case 'ul': cur.underline = pv !== 0; break;
+        case 'strike': cur.strike = pv !== 0; break;
+        case 'ulnone': cur.underline = false; break;
+        case 'fs':
+          if (pv != null && pv > 0) { const pt = pv / 2; cur.fs = (pt >= 1 && pt <= 400) ? Math.round(pt * 100) / 100 : null; }
+          else if (pv === 0) cur.fs = null;
+          break;
+        case 'cf': cur.cf = (pv != null && pv > 0) ? pv : null; break;
+        case 'highlight': cur.highlight = (pv != null && pv > 0) ? pv : null; break;
+        case 'ql': cur.align = 'left'; p.align = 'left'; break;
+        case 'qc': cur.align = 'center'; p.align = 'center'; break;
+        case 'qr': cur.align = 'right'; p.align = 'right'; break;
+        case 'qj': cur.align = 'justify'; p.align = 'justify'; break;
+        case 'uc': cur.uc = (pv != null && pv >= 0) ? pv : 1; break;
+        case 'u': {
+          if (pv != null) {
+            let code = pv;
+            if (code < 0) code += 65536;
+            if (code >= 0 && code <= 65535) pushText(String.fromCharCode(code));
+            let skip = Math.max(0, cur.uc == null ? 1 : cur.uc);
+            while (skip > 0 && i < n) {
+              if (src[i] === '\\') {
+                if (src[i + 1] === "'") i += 4;
+                else i += 2;
+              } else i += 1;
+              skip--;
+            }
+          }
+          break;
+        }
+        default: break;
+      }
+    }
+    flushBytes();
+    if (p.plain.length || p.runs.length) paras.push(p);
+    while (paras.length && !paras[paras.length - 1].plain.length && !paras[paras.length - 1].runs.length) paras.pop();
+    if (!paras.length) return empty;
+    const html = paras.map((pp) => {
+      const inner = pp.runs.map((r) => wrapRun(r.text, r.st)).join('');
+      const alignCss = pp.align ? `text-align:${pp.align};` : '';
+      return `<p style="margin:0 0 6px 0;${alignCss}">${inner || '<br>'}</p>`;
+    }).join('');
+    const plain = paras.map((pp) => pp.plain).join('\n');
+    return {
+      html, plain, paraCount: paras.length,
+      colorCount: Math.max(0, colors.length - 1), chars: plain.length,
+    };
+  } catch (_) {
+    return empty;
+  }
+}
+function rtfParsedOf(parts) {
+  if (!parts || !parts.rtf) return null;
+  if (parts._rtfParsed !== undefined) return parts._rtfParsed;
+  let parsed = null;
+  try { parsed = parseRtfToHtml(parts.rtf); } catch (_) { parsed = null; }
+  parts._rtfParsed = (parsed && parsed.plain && parsed.plain.trim()) ? parsed : null;
+  return parts._rtfParsed;
+}
 function readClipboardPartsSync(dt) {
   const html = dt.getData('text/html') || '';
   const plain = dt.getData('text/plain') || '';
@@ -5007,12 +5340,13 @@ async function pasteClipboard() {
   if (navigator.clipboard && navigator.clipboard.read) {
     try {
       const citems = await navigator.clipboard.read();
-      let html = '', plain = '', imgBlob = null, payloadObj, slidePayloadObj, pptxFile = null, typesAll = [];
+      let html = '', plain = '', rtf = '', imgBlob = null, payloadObj, slidePayloadObj, pptxFile = null, typesAll = [];
       for (const ci of citems) {
         const types = ci.types || [];
         typesAll = typesAll.concat(types);
         if (types.includes('text/html') && !html) html = await (await ci.getType('text/html')).text();
         if (types.includes('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
+        if (types.includes('text/rtf') && !rtf) { try { rtf = await (await ci.getType('text/rtf')).text(); } catch (_) {} }
         if (types.includes(LC_CLIP_MIME_OBJECTS) && !payloadObj) { try { payloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_OBJECTS)).text()); } catch (_) {} }
         if (types.includes(LC_CLIP_MIME_SLIDE) && !slidePayloadObj) { try { slidePayloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_SLIDE)).text()); } catch (_) {} }
         const pptxT = types.find((t) => /presentationml|powerpoint|pptx/i.test(t) && !/^image\//i.test(t) && t !== 'text/html' && t !== 'text/plain');
@@ -5025,8 +5359,8 @@ async function pasteClipboard() {
         const pngT = types.find((t) => t.startsWith('image/'));
         if (pngT && !imgBlob) imgBlob = await ci.getType(pngT);
       }
-      if (html || (plain && plain.trim()) || imgBlob || payloadObj || slidePayloadObj || pptxFile) {
-        const n = await doPasteParts({ html, plain, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, pptxFile, types: typesAll });
+      if (html || (plain && plain.trim()) || (rtf && rtf.trim()) || imgBlob || payloadObj || slidePayloadObj || pptxFile) {
+        const n = await doPasteParts({ html, plain, rtf, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, pptxFile, types: typesAll });
         // doPasteParts returns 0 both for "nothing usable" and when it opened the
         // paste chooser (waiting for a user decision). Only the former is an error.
         const chooserPending = !!(document.getElementById('lc-paste-chooser') || pendingPasteChooser);
@@ -6377,6 +6711,8 @@ function classifyClipboardParts(parts) {
     if (ext.isSlide) return { kind: 'ext-slide', ext };
     return { kind: 'html' };
   }
+  const rtfParsed = rtfParsedOf(parts);
+  if (rtfParsed) return { kind: 'rtf', rtf: rtfParsed };
   if (parts.plain && parts.plain.trim()) return { kind: 'plain-text' };
   if (parts.imgBlob) return { kind: 'image' };
   if (clipboardSlidePayload) return { kind: 'lc-slide', payload: clipboardSlidePayload, mem: true };
@@ -7041,7 +7377,7 @@ window.__lcDeckEditor = {
   promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
   copySlideToClipboard, copySlideAsImage, buildCopiedSlidePayload, buildOfficeSlideHtml, rasterizeSlideToPng,
   classifyClipboardParts, detectExternalSlide, pasteSlidePayloadAsNewSlide, pasteExternalSlideAsNewSlide, pasteImageAsSlide,
-  parsePptxBytes, pastePptxSlideAsNewSlide, pastePptxSlidesAsNewSlides,
+  parsePptxBytes, pastePptxSlideAsNewSlide, pastePptxSlidesAsNewSlides, parseRtfToHtml,
   openPasteChooser, openPptxChooser, closePasteChooser,
   get lastPptxParsed() { return lastPptxParsed; },
   get clipboardSlidePayload() { return clipboardSlidePayload; },
@@ -7520,6 +7856,74 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           pn.classList.remove('lc-authored-sel');
           if (pn.dataset.eid === pnTempId) pn.remove();
           updateStageHint();
+        }
+      }
+
+      // --- RTF fallback parser + paste path + eligiblePromote static decor filter ---
+      {
+        const rtfSample = '{\\rtf1\\ansi\\ansicpg936\\deff0{\\fonttbl{\\f0\\fnil\\fcharset134 SimSun;}}{\\colortbl;\\red255\\green0\\blue0;\\red0\\green0\\blue255;}{\\stylesheet{\\s0 Normal;}}{\\*\\generator TestGen;}{\\pict\\pngblip 89504e47}\\pard\\qc\\b\\fs32\\cf1 \\u20013?\\u25991?\\b0\\par \\pard\\i \\\'d6\\\'d0\\\'ce\\\'c4\\i0 \\cf2 \\ul \\strike Blue\\ulnone \\par {\\plain plain tail}}';
+        const r1 = parseRtfToHtml(rtfSample);
+        t('clip: parseRtfToHtml decodes \\uN (signed 16-bit) + \\\'hh GBK into 3 paragraphs',
+          r1.paraCount === 3 && r1.plain === '中文\n中文Blue\nplain tail',
+          JSON.stringify({ n: r1.paraCount, plain: r1.plain }));
+        t('clip: RTF bold/italic/underline/strike/fs/color/alignment map to safe inline HTML',
+          /<p style="[^"]*text-align:center;?[^"]*">/.test(r1.html) && /<strong>中文<\/strong>/.test(r1.html) && /font-size:16pt/.test(r1.html) && /color:#ff0000/.test(r1.html)
+            && /<em>中文<\/em>/.test(r1.html) && /color:#0000ff/.test(r1.html) && /<u><s>Blue<\/s><\/u>/.test(r1.html.replace(/<span[^>]*>|<\/span>/g, '')) || /<u>.*<s>Blue<\/s>.*<\/u>/.test(r1.html),
+          r1.html.slice(0, 220));
+        t('clip: RTF skips fonttbl/stylesheet/pict/{\\*} destination groups',
+          !/SimSun|Normal|TestGen|89504e47|pngblip/.test(r1.plain + r1.html));
+        t('clip: RTF \\plain resets bold/size/color for the tail',
+          /plain tail<\/p>$/.test(r1.html) && !/<strong>plain tail/.test(r1.html));
+        const r0 = [parseRtfToHtml(''), parseRtfToHtml('not rtf at all'), parseRtfToHtml(null)];
+        t('clip: empty/invalid RTF returns empty safely without throwing',
+          r0.every((x) => x && x.html === '' && x.plain === '' && x.paraCount === 0),
+          r0.map((x) => x.paraCount).join(','));
+        const rLine = parseRtfToHtml('{\\rtf1\\ansi\\uc1 A\\line B\\tab C\\cell D\\row E}');
+        t('clip: RTF \\line/\\tab/\\cell/\\row degrade to newline/tab text',
+          rLine.plain === 'A\nB\tC\tD\nE' && /<br>/.test(rLine.html) && /&nbsp;&nbsp;&nbsp;&nbsp;/.test(rLine.html),
+          JSON.stringify(rLine.plain));
+        const rUc = parseRtfToHtml('{\\rtf1\\ansi\\uc2\\u25991??}');
+        t('clip: RTF \\uc2 swallows two fallback characters after \\uN', rUc.plain === '文', JSON.stringify(rUc.plain));
+        t('clip: classify prefers rtf over plain-text but html still wins',
+          classifyClipboardParts({ rtf: rtfSample, plain: 'PLAIN_FALLBACK' }).kind === 'rtf'
+            && classifyClipboardParts({ rtf: 'junk', plain: 'hello' }).kind === 'plain-text'
+            && classifyClipboardParts({ rtf: rtfSample, html: '<p>H</p>' }).kind === 'html');
+        showSlide(0);
+        const sR = liveSlides()[0];
+        const sidR = sidOf(sR);
+        const bR0 = (slideStoreBySid(sidR).blocks || []).length;
+        const nPasteR = await doPasteParts({ rtf: rtfSample, plain: 'PLAIN_FALLBACK' });
+        const blkR = (slideStoreBySid(sidR).blocks || []);
+        const lastR = blkR[blkR.length - 1] || {};
+        t('clip: RTF paste adds one editable block, RTF wins over plain, bold/color kept (not fed to ext-slide)',
+          nPasteR === 1 && blkR.length === bR0 + 1 && lastR.type === 'html' && /中文/.test(lastR.content || '') && /<strong>|font-size:16pt/.test(lastR.content || '')
+            && !/PLAIN_FALLBACK|SimSun/.test(lastR.content || '') && lastClipPaste && lastClipPaste.kind === 'rtf',
+          `n=${nPasteR} kind=${lastClipPaste && lastClipPaste.kind} len=${(lastR.content || '').length}`);
+        undo();
+        t('clip: one undo removes the RTF-pasted block', (slideStoreBySid(sidR).blocks || []).length === bR0, String((slideStoreBySid(sidR).blocks || []).length));
+        const nHtmlWins = await doPasteParts({ html: '<p>HTML_WINS_PROBE</p>', rtf: rtfSample, plain: 'PLAIN_FALLBACK' });
+        const blkH = (slideStoreBySid(sidR).blocks || []);
+        const lastH = blkH[blkH.length - 1] || {};
+        t('clip: HTML still wins over RTF when both are present', nHtmlWins === 1 && /HTML_WINS_PROBE/.test(lastH.content || '') && !/中文/.test(lastH.content || '') && lastClipPaste && lastClipPaste.kind === 'html');
+        undo();
+        // eligiblePromote must reject static decor (element itself and descendants)
+        const fakePn = document.createElement('div');
+        fakePn.className = 'thu-pagenum'; fakePn.dataset.pid = 'p99001'; fakePn.textContent = '2'; fakePn.style.cssText = 'position:absolute;left:10px;top:10px;width:40px;height:20px;';
+        const fakeChild = document.createElement('span'); fakeChild.textContent = '2'; fakePn.appendChild(fakeChild);
+        const fakeStatic = document.createElement('div'); fakeStatic.setAttribute('data-lc-static', '1'); fakeStatic.dataset.pid = 'p99002'; fakeStatic.textContent = 'deco';
+        const fakeNormal = document.createElement('div'); fakeNormal.dataset.pid = 'p99003'; fakeNormal.textContent = 'normal';
+        try {
+          sR.append(fakePn, fakeStatic, fakeNormal);
+          const epOk = eligiblePromote(fakePn) === null && eligiblePromote(fakeChild) === null && eligiblePromote(fakeStatic) === null && eligiblePromote(fakeNormal) === fakeNormal;
+          t('clip: eligiblePromote filters .thu-pagenum / [data-lc-static] (incl. descendants) but keeps normal elements', epOk,
+            `pn=${eligiblePromote(fakePn)} child=${eligiblePromote(fakeChild)} static=${eligiblePromote(fakeStatic)} normal=${eligiblePromote(fakeNormal) === fakeNormal}`);
+          const s0Pn = liveSlides().map((sl) => sl.querySelector('.thu-pagenum')).find(Boolean);
+          if (s0Pn) {
+            t('clip: eligiblePromote rejects the real slide .thu-pagenum', eligiblePromote(s0Pn) === null && eligiblePromote(s0Pn.firstElementChild || s0Pn) === null);
+          } else t('clip: eligiblePromote real .thu-pagenum (no pagenum in this deck)', true, 'skipped');
+        } finally {
+          try { fakePn.remove(); fakeStatic.remove(); fakeNormal.remove(); } catch (_) {}
+          try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
         }
       }
     }

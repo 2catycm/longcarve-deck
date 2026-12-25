@@ -206,7 +206,18 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
-  `collectSelectionClipboardPayload` 均跳过）；整页复制仍保留页码。
+  `collectSelectionClipboardPayload` 均跳过；`eligiblePromote` 亦返回 null，含 start 为静态装饰后代）；
+  整页复制仍保留页码。
+- **RTF 兜底与优先级**：分类顺序 `html`（含外部整页嗅探）→ `rtf` → `plain-text` → `image`；
+  `text/html` 在场时行为不变，`text/rtf` 能解析出非空内容时优先于 `text/plain`。`parseRtfToHtml(rtf)`
+  为纯函数（空/非法输入安全返回空、不抛错），支持 `\b \i \ul \strike \fsN \cfN(colortbl)
+  \highlightN \plain \pard`、`\par/\line/\tab/\cell/\row`（简单表格降级为制表符/换行）、
+  `\uN`（有符号 16bit + `\uc` fallback 吞掉）、`\'hh` 按 `\ansicpgN` 解码（936 GBK / 950 Big5 /
+  1252 默认 windows-1252，`TextDecoder` 缺失回退 Latin-1），跳过 `fonttbl/colortbl/stylesheet/
+  info/pict/object/header/footer/listtable/...` 与 `{\*\...}` 组，文本一律 `escapeHtml`。
+  RTF 只走对象管线 `doPasteObjects`（单个可编辑 html 块，字号按 `slideLocalScale` 适配，单次 undo），
+  不进入 `detectExternalSlide`；`pasteClipboard()` 与 `DataTransfer` 两条路径都读 `text/rtf`；
+  html 路径产不出对象时也回退 RTF。
 - **粘贴选择器键盘焦点**：`#lc-paste-chooser` 打开时聚焦对话框容器（非按钮）；焦点在
   select/input/textarea/contenteditable 内不劫持 Enter/数字（Esc 仍关闭）；焦点在 button 上时
   Enter/Space 走原生 click；仅焦点不在交互控件上时 Enter=首个可用按钮、1-9=对应项；解析中吞
@@ -215,8 +226,10 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   「请先处理当前粘贴选择器（Enter / Esc）」）。
 - 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
   外部整页嗅探、贴新页 + 一次撤销、页面内 stored-ZIP PPTX 解析/分类/贴页/整批撤销/坏文件报错、
-  对象级复制 HTML 的 font-family 断言）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
+  对象级复制 HTML 的 font-family 断言、RTF 解析/优先/兜底/undo/空输入、`eligiblePromote` 静态装饰）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
   `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
   贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
-  焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；CDP 探针
+  焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；
+  `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
+  text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。
