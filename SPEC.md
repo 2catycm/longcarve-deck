@@ -203,6 +203,15 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   自由块 `.eb-body` 撑满块盒（`width/height:100%`），填充块与 `object-fit:contain` 图片依赖它。
 - 对象级复制 HTML 必须转义 `font-family` 中的双引号（`cssFontFamily`，改单引号），否则
   `style="…"` 会被截断；整页 Office HTML 与对象级 HTML 都有 selftest/探针断言。
+- **PPTX 图片几何/效果（`p:pic`）**：`a:xfrm` 的 `flipH`/`flipV` → shape 仅在 true 时带 `flipH:true`/`flipV:true`；
+  `p:blipFill/a:srcRect` 的 `l/t/r/b`（1/1000 % → 小数，负值按 0；`l+r>=0.98` 或 `t+b>=0.98` 忽略裁剪）
+  → 仅非 0 时带 `crop:{l,t,r,b}`（0–1，4 位小数）；`a:blip/a:alphaModFix@amt`（1/1000 %）→
+  `opacity=clamp(amt/100000,0,1)`，仅 <0.999 时写入。普通图/文本/表格不带这些字段。渲染：无变换时保持
+  原单 `<img … object-fit:contain …>` markup 不变；有变换时外包 `position:relative;width:100%;height:100%;
+  overflow:hidden` div，裁剪按 `vw=1-l-r`、`vh=1-t-b` 拉伸填满（img `position:absolute; width:(100/vw)%;
+  height:(100/vh)%; left:-(l/vw*100)%; top:-(t/vh*100)%`，3 位小数），flip 用 wrapper 的 `transform:scaleX(-1)` /
+  `scaleY(-1)`（同时 `scaleX(-1) scaleY(-1)`），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
+  解析字段由 `parsePptxBytes` 返回（无新增导出）；`a:xfrm@rot` 旋转、`p:sp` 图片填充、tile 填充、链接图片不做。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
@@ -231,6 +240,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
   贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
   焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；
+  `tools/pptx_geom_probe.json`（`tests/fixtures/clip_geom_fixture.pptx`，由 `tests/make_pptx_geom_fixture.py` 生成：
+  裁剪/翻转/透明/普通/非法裁剪图 + 文本的解析字段、DOM 计算几何、未裁剪 markup 不变、undo）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。

@@ -6240,10 +6240,12 @@ function lcPptxXfrmParse(xf) {
   const chOff = Array.from(xf.children || []).find((c) => c.localName === 'chOff');
   const chExt = Array.from(xf.children || []).find((c) => c.localName === 'chExt');
   const num = (el, a) => (el ? parseFloat(el.getAttribute(a) || '0') || 0 : 0);
+  const flag = (el, a) => !!el && /^(1|true)$/i.test(el.getAttribute(a) || '');
   return {
     x: num(off, 'x'), y: num(off, 'y'), w: num(ext, 'cx'), h: num(ext, 'cy'),
     chX: num(chOff, 'x'), chY: num(chOff, 'y'), chW: num(chExt, 'cx'), chH: num(chExt, 'cy'),
     hasChild: !!(chOff && chExt),
+    flipH: flag(xf, 'flipH'), flipV: flag(xf, 'flipV'),
   };
 }
 function lcPptxXfrmOf(containerEl) {
@@ -6330,7 +6332,26 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
       const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
       if (w < 0.5 || h < 0.5) continue;
-      out.shapes.push({ kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: dataUrl });
+      // a:srcRect crop (ST_Percentage 1/1000 % → fraction; negatives clamp to 0; invisible crop ignored)
+      let crop = null;
+      const srcRect = blipFill ? Array.from(blipFill.children || []).find((c) => c.localName === 'srcRect') : null;
+      if (srcRect) {
+        const pct = (a) => { const v = parseFloat(srcRect.getAttribute(a) || '0'); return (isFinite(v) && v > 0) ? Math.round((v / 100000) * 10000) / 10000 : 0; };
+        const cl = pct('l'), ct = pct('t'), cr = pct('r'), cb = pct('b');
+        if ((cl > 0 || ct > 0 || cr > 0 || cb > 0) && (cl + cr < 0.98) && (ct + cb < 0.98)) crop = { l: cl, t: ct, r: cr, b: cb };
+      }
+      // a:alphaModFix (1/1000 %; 100000 = opaque)
+      let opacity = 1;
+      const alphaFix = blip ? Array.from(blip.children || []).find((c) => c.localName === 'alphaModFix') : null;
+      if (alphaFix) {
+        const amt = parseFloat(alphaFix.getAttribute('amt') || '100000');
+        if (isFinite(amt)) opacity = Math.round(Math.max(0, Math.min(1, amt / 100000)) * 1000) / 1000;
+      }
+      out.shapes.push({
+        kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: dataUrl,
+        ...(crop ? { crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
+        ...(opacity < 0.999 ? { opacity } : {}),
+      });
       continue;
     }
     if (ln === 'graphicFrame') {
@@ -6514,7 +6535,25 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         if (kind === 'img') {
           const src = p.src || p.imgSrc || '';
           if (/^(data:|https?:|blob:)/i.test(src)) {
-            content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
+            const cr = p.crop && typeof p.crop === 'object' ? p.crop : null;
+            const cL = cr ? Math.max(0, Math.min(1, +cr.l || 0)) : 0, cT = cr ? Math.max(0, Math.min(1, +cr.t || 0)) : 0;
+            const cR = cr ? Math.max(0, Math.min(1, +cr.r || 0)) : 0, cB = cr ? Math.max(0, Math.min(1, +cr.b || 0)) : 0;
+            const vw = 1 - cL - cR, vh = 1 - cT - cB;
+            const useCrop = !!cr && vw > 0.02 && vh > 0.02;
+            const flipH = !!p.flipH, flipV = !!p.flipV;
+            const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
+            const useOp = op < 0.999;
+            if (!useCrop && !flipH && !flipV && !useOp) {
+              content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
+            } else {
+              const f3 = (n) => n.toFixed(3);
+              const imgStyle = useCrop
+                ? `position:absolute;width:${f3(100 / vw)}%;height:${f3(100 / vh)}%;left:${f3(-(cL / vw) * 100)}%;top:${f3(-(cT / vh) * 100)}%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill`
+                : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
+              const opCss = useOp ? `;opacity:${f3(op)}` : '';
+              const flCss = flipH && flipV ? 'transform:scaleX(-1) scaleY(-1);' : flipH ? 'transform:scaleX(-1);' : flipV ? 'transform:scaleY(-1);' : '';
+              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
+            }
             fixedH = true;
           } else { skippedImgs++; return; }
         } else if (kind === 'fill') {
@@ -7717,6 +7756,105 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         undo();
         t('clip: one undo removes the whole pasted PPTX batch', liveSlides().length === npP, `pages=${liveSlides().length}`);
         showSlide(0);
+
+        // --- PPTX picture geometry/effects: a:srcRect crop + flipH/flipV + a:alphaModFix opacity ---
+        {
+          const gEmu = (pt) => Math.round(pt * 12700);
+          const gPic = (id, name, x, y, w, h, opts) => {
+            opts = opts || {};
+            return `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${name}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${opts.blip || '<a:blip r:embed="rId2"/>'}${opts.srcRect || ''}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm${opts.xfrm || ''}><a:off x="${gEmu(x)}" y="${gEmu(y)}"/><a:ext cx="${gEmu(w)}" cy="${gEmu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+          };
+          const gSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + gPic(2, 'Crop', 80, 60, 300, 200, { srcRect: '<a:srcRect l="10000" t="20000" r="30000" b="10000"/>' })
+            + gPic(3, 'FlipHV', 420, 60, 180, 120, { xfrm: ' flipH="1" flipV="1"' })
+            + gPic(4, 'Alpha', 640, 60, 180, 120, { blip: '<a:blip r:embed="rId2"><a:alphaModFix amt="40000"/></a:blip>' })
+            + gPic(5, 'Plain', 80, 300, 180, 120)
+            + gPic(6, 'BadCrop', 300, 300, 180, 120, { srcRect: '<a:srcRect l="60000" r="60000"/>' })
+            + '<p:sp><p:nvSpPr><p:cNvPr id="7" name="Caption"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="6604000" y="3810000"/><a:ext cx="4064000" cy="889000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="2000"/><a:t>几何保真对照</a:t></a:r></a:p></p:txBody></p:sp>'
+            + '</p:spTree></p:cSld></p:sld>';
+          const gPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const gPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const gSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/geom.png"/></Relationships>';
+          const gPptx = zipStore([
+            ['ppt/presentation.xml', gPres], ['ppt/_rels/presentation.xml.rels', gPresRels],
+            ['ppt/slides/slide1.xml', gSlide], ['ppt/slides/_rels/slide1.xml.rels', gSlideRels],
+            ['ppt/media/geom.png', png1x1],
+          ]);
+          const gParsed = await parsePptxBytes(gPptx);
+          const gShapeList = (gParsed.slides[0] && gParsed.slides[0].shapes) || [];
+          const gImgs = gShapeList.filter((x) => x.kind === 'img');
+          const gCrop = gImgs[0] || {}, gFlip = gImgs[1] || {}, gAlpha = gImgs[2] || {}, gPlain = gImgs[3] || {}, gBad = gImgs[4] || {};
+          const gTxt = gShapeList.find((x) => x.kind === 'text') || {};
+          t('clip: PPTX pic parses srcRect crop (fractions), flipH/flipV and alphaModFix opacity',
+            gImgs.length === 5 && gCrop.x === 80 && gCrop.y === 60 && gCrop.w === 300 && gCrop.h === 200
+              && !!gCrop.crop && gCrop.crop.l === 0.1 && gCrop.crop.t === 0.2 && gCrop.crop.r === 0.3 && gCrop.crop.b === 0.1
+              && !('flipH' in gCrop) && !('flipV' in gCrop) && !('opacity' in gCrop)
+              && gFlip.flipH === true && gFlip.flipV === true && !('crop' in gFlip) && !('opacity' in gFlip)
+              && gAlpha.opacity === 0.4 && !('crop' in gAlpha) && !('flipH' in gAlpha) && !('flipV' in gAlpha)
+              && !('crop' in gPlain) && !('flipH' in gPlain) && !('flipV' in gPlain) && !('opacity' in gPlain),
+            JSON.stringify({ crop: gCrop.crop, flip: [gFlip.flipH, gFlip.flipV], op: gAlpha.opacity }));
+          t('clip: invalid srcRect (l+r>=98%) is ignored and text shape gets no picture fields',
+            !('crop' in gBad) && !('flipH' in gBad) && !('opacity' in gBad) && gTxt.text === '几何保真对照' && !('crop' in gTxt) && !('flipH' in gTxt),
+            JSON.stringify(gBad).slice(0, 80));
+          const npG = liveSlides().length;
+          const sidG = await pastePptxSlideAsNewSlide(gParsed, 0);
+          const gBlocks = sidG ? (slideStoreBySid(sidG).blocks || []) : [];
+          const gEl = liveSlides().find((s) => sidOf(s) === sidG);
+          const gCropBlk = gBlocks.find((b) => /position:absolute;width:166\.667%;height:142\.857%;left:-16\.667%;top:-28\.571%;/.test(b.content || '')) || {};
+          const gFlipBlk = gBlocks.find((b) => /transform:scaleX\(-1\) scaleY\(-1\);/.test(b.content || '')) || {};
+          const gAlphaBlk = gBlocks.find((b) => /;opacity:0\.400;/.test(b.content || '')) || {};
+          const gPlainBlks = gBlocks.filter((b) => /<img /.test(b.content || '') && !/<div style="position:relative/.test(b.content || ''));
+          t('clip: pasted crop pic renders wrapper + source-rect stretched img at fixed percentages',
+            !!sidG && liveSlides().length === npG + 1 && gBlocks.length === 6 && !!gCropBlk.id && gCropBlk.h > 0
+              && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img /.test(gCropBlk.content || '')
+              && /object-fit:fill/.test(gCropBlk.content || ''),
+            `pages=${liveSlides().length} blocks=${gBlocks.length} crop=${(gCropBlk.content || '').slice(0, 90)}`);
+          t('clip: pasted flip pic uses scaleX/scaleY on the wrapper; alphaModFix renders opacity 0.400',
+            !!gFlipBlk.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(gFlipBlk.content || '')
+              && !!gAlphaBlk.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img /.test(gAlphaBlk.content || '')
+              && /;opacity:0\.400;/.test(gAlphaBlk.content || ''),
+            `flip=${(gFlipBlk.content || '').slice(0, 120)}`);
+          t('clip: plain and invalid-crop pics keep the original single <img> markup (no wrapper)',
+            gPlainBlks.length === 2 && gPlainBlks.every((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')),
+            `count=${gPlainBlks.length}`);
+          let gDomOk = false, gIn = false, gCropRatio = [];
+          if (gEl && gCropBlk.id && gFlipBlk.id && gAlphaBlk.id) {
+            try {
+              const cBe = gEl.querySelector(`.edit-block[data-bid="${gCropBlk.id}"]`);
+              const cWrap = cBe && cBe.querySelector('div[style*="position:relative"]');
+              const cImg = cWrap && cWrap.querySelector('img');
+              if (cWrap && cImg) {
+                const wr = cWrap.getBoundingClientRect(), ir = cImg.getBoundingClientRect();
+                gCropRatio = [ir.width / wr.width, ir.height / wr.height, (ir.left - wr.left) / wr.width, (ir.top - wr.top) / wr.height];
+                gDomOk = wr.width > 0 && Math.abs(gCropRatio[0] - 100 / 60) < 0.03 && Math.abs(gCropRatio[1] - 100 / 70) < 0.03
+                  && Math.abs(gCropRatio[2] + 10 / 60) < 0.03 && Math.abs(gCropRatio[3] + 20 / 70) < 0.03;
+                const fBe = gEl.querySelector(`.edit-block[data-bid="${gFlipBlk.id}"]`);
+                const fWrap = fBe && fBe.querySelector('div[style*="position:relative"]');
+                const fTf = fWrap ? getComputedStyle(fWrap).transform : '';
+                gDomOk = gDomOk && /matrix\(-1,\s*0,\s*0,\s*-1,/.test(fTf);
+                const aBe = gEl.querySelector(`.edit-block[data-bid="${gAlphaBlk.id}"]`);
+                const aImg = aBe && aBe.querySelector('img');
+                const aOp = aImg ? parseFloat(getComputedStyle(aImg).opacity) : -1;
+                gDomOk = gDomOk && Math.abs(aOp - 0.4) < 0.01;
+                const pBe = gEl.querySelector(`.edit-block[data-bid="${gPlainBlks[0] && gPlainBlks[0].id}"]`);
+                gDomOk = gDomOk && !!pBe && !pBe.querySelector('div[style*="position:relative"]');
+              }
+              const srG = slideCanvasScreenRect(gEl);
+              gIn = gBlocks.every((b) => {
+                const be = gEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
+                if (!be) return false;
+                const r = screenRectOf(be);
+                return r.w > 0 && r.h > 0 && r.x >= srG.x - 8 && r.y >= srG.y - 8 && r.x + r.w <= srG.x + srG.w + 8 && r.y + r.h <= srG.y + srG.h + 10;
+              });
+            } catch (_) {}
+          }
+          t('clip: crop/flip/opacity DOM computed geometry matches the contract', gDomOk, JSON.stringify(gCropRatio.map((n) => Math.round(n * 1000) / 1000)));
+          t('clip: pasted geometry-fixture blocks stay inside the slide canvas', gIn);
+          undo();
+          t('clip: one undo removes the pasted geometry-fixture page', liveSlides().length === npG, `pages=${liveSlides().length}`);
+          showSlide(0);
+        }
+
 
         // object-level copy HTML must keep style attributes intact when the computed font stack has quotes
         const cff = cssFontFamily(getComputedStyle(document.body).fontFamily || '');
