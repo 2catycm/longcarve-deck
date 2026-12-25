@@ -1799,7 +1799,7 @@ document.addEventListener('paste', (e) => {
   if (!dt) return;
   const parts = readClipboardPartsSync(dt);
   // Only intercept when there is something meaningful on the clipboard (or internal model fallback).
-  if (!parts.html && !parts.plain.trim() && !parts.imgBlob && !clipboardModel) return;
+  if (!parts.html && !parts.plain.trim() && !parts.imgBlob && !parts.payload && !parts.slidePayload && !parts.pptxFile && !clipboardModel && !clipboardSlidePayload) return;
   e.preventDefault();
   e.stopPropagation();
   doPasteParts(parts);
@@ -4330,7 +4330,7 @@ function parseLcClipMarker(html) {
   if (!m) return null;
   try {
     const p = JSON.parse(b64DecodeUtf8(m[1]));
-    return (p && p.__lcDeckClipboard === 1 && Array.isArray(p.items) && p.items.length) ? p : null;
+    return (p && (p.__lcDeckClipboard === 1 || p.__lcDeckClipboard === 2) && (!p.kind || p.kind === 'objects') && Array.isArray(p.items) && p.items.length) ? p : null;
   } catch (_) { return null; }
 }
 const CLIP_STYLE_PROPS = new Set(['color', 'background-color', 'font-weight', 'font-style', 'font-family', 'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-align']);
@@ -4343,6 +4343,7 @@ function cleanInlineCss(styleText, keepFontSize) {
     const k = decl.slice(0, idx).trim().toLowerCase();
     let v = decl.slice(idx + 1).trim();
     if (!v || /expression\(|url\(\s*['"]?javascript/i.test(v)) return;
+    if (k === 'font-family') v = v.replace(/["\\]/g, "'").replace(/\s+/g, ' ').trim();
     if (k === 'font-size' && keepFontSize) {
       if (/pt$/i.test(v)) { const px = Math.round(parseFloat(v) * 4 / 3 * 10) / 10; if (px >= 8 && px <= 96) v = px + 'px'; else return; }
       else if (/px$/i.test(v)) { const px = parseFloat(v); if (px < 8 || px > 96) return; }
@@ -4616,13 +4617,30 @@ document.addEventListener('copy', (e) => {
   const typing = textEditEl || (tgt && tgt.closest && tgt.closest('[contenteditable="true"], [contenteditable=""], textarea, input'));
   if (typing) return; // preserve native text selection copy
   const payload = collectSelectionClipboardPayload();
-  if (!payload) return;
+  if (!payload) {
+    // Nothing selected → Cmd/Ctrl+C copies the WHOLE current page (slide-level clipboard:
+    // office HTML + plain text + longcarve slide marker + custom MIME; see CLIP_V2 below).
+    const sp = buildCopiedSlidePayload(editIdx);
+    if (!sp) return;
+    const strings = slidePayloadStrings(sp, liveSlides()[editIdx]);
+    e.preventDefault();
+    try {
+      e.clipboardData.setData('text/html', strings.html);
+      e.clipboardData.setData('text/plain', strings.plain);
+      try { e.clipboardData.setData(LC_CLIP_MIME_SLIDE, JSON.stringify(sp)); } catch (_) {}
+      clipboardSlidePayload = sp;
+      lastClipCopy = { kind: 'slide', at: Date.now(), bytes: strings.html.length };
+    } catch (_) {}
+    return;
+  }
   const s = copyPayloadStrings(payload);
   e.preventDefault();
   try {
     e.clipboardData.setData('text/html', s.html);
     e.clipboardData.setData('text/plain', s.plain);
+    try { e.clipboardData.setData(LC_CLIP_MIME_OBJECTS, JSON.stringify(payload)); } catch (_) {}
     clipboardModel = payload;
+    lastClipCopy = { kind: 'objects', at: Date.now(), n: payload.items.length };
   } catch (_) {}
 });
 function deleteSelected() {
@@ -4764,7 +4782,7 @@ function estimateHtmlGroupsLocalHeight(groupHtml, baseFs, widthLocal) {
   return h;
 }
 // Core async paste from extracted parts: { html, plain, imgBlob, payload }
-async function doPasteParts(parts) {
+async function doPasteObjects(parts) {
   if (!editing) return 0;
   const slide = liveSlides()[editIdx];
   if (!slide) return 0;
@@ -4905,7 +4923,7 @@ async function doPasteParts(parts) {
       // 5) Fallback to in-memory model when system clipboard had nothing usable
       if (!newEls.length && clipboardModel && clipboardModel !== parts._fromMem) {
         suppressHistory = prevSup;
-        return doPasteParts({ payload: clipboardModel, html: '', plain: '', _fromMem: clipboardModel });
+        return doPasteObjects({ payload: clipboardModel, html: '', plain: '', _fromMem: clipboardModel });
       }
     }
   } finally {
@@ -4921,6 +4939,17 @@ async function doPasteParts(parts) {
 function readClipboardPartsSync(dt) {
   const html = dt.getData('text/html') || '';
   const plain = dt.getData('text/plain') || '';
+  let rtf = '';
+  try { rtf = dt.getData('text/rtf') || ''; } catch (_) {}
+  let mimePayload = null, mimeSlide = null;
+  try {
+    const mo = dt.getData(LC_CLIP_MIME_OBJECTS);
+    if (mo) { const j = JSON.parse(mo); if (j && Array.isArray(j.items)) mimePayload = j; }
+  } catch (_) {}
+  try {
+    const ms = dt.getData(LC_CLIP_MIME_SLIDE);
+    if (ms) { const j = JSON.parse(ms); if (j && j.kind === 'slide') mimeSlide = j; }
+  } catch (_) {}
   let imgBlob = null;
   const items = Array.from(dt.items || []);
   const imgItem = items.find((it) => it.kind === 'file' && it.type && it.type.startsWith('image/'));
@@ -4929,7 +4958,14 @@ function readClipboardPartsSync(dt) {
     const f = Array.from(dt.files || []).find((x) => x.type && x.type.startsWith('image/'));
     if (f) imgBlob = f;
   }
-  return { html, plain, imgBlob };
+  let types = [];
+  try { types = Array.from(dt.types || []); } catch (_) {}
+  let pptxFile = null;
+  try {
+    const f = Array.from(dt.files || []).find((x) => /presentation|powerpoint|\.pptx?$/i.test((x.type || '') + ' ' + (x.name || '')));
+    if (f) pptxFile = f;
+  } catch (_) {}
+  return { html, plain, rtf, imgBlob, types, payload: mimePayload || undefined, slidePayload: mimeSlide || undefined, pptxFile };
 }
 // Menu / toolbar paste: reads real system clipboard asynchronously (user gesture on menu click).
 async function pasteClipboard() {
@@ -4937,18 +4973,24 @@ async function pasteClipboard() {
   if (navigator.clipboard && navigator.clipboard.read) {
     try {
       const citems = await navigator.clipboard.read();
-      let html = '', plain = '', imgBlob = null;
+      let html = '', plain = '', imgBlob = null, payloadObj, slidePayloadObj, typesAll = [];
       for (const ci of citems) {
         const types = ci.types || [];
+        typesAll = typesAll.concat(types);
         if (types.includes('text/html') && !html) html = await (await ci.getType('text/html')).text();
         if (types.includes('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
+        if (types.includes(LC_CLIP_MIME_OBJECTS) && !payloadObj) { try { payloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_OBJECTS)).text()); } catch (_) {} }
+        if (types.includes(LC_CLIP_MIME_SLIDE) && !slidePayloadObj) { try { slidePayloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_SLIDE)).text()); } catch (_) {} }
         const pngT = types.find((t) => t.startsWith('image/'));
         if (pngT && !imgBlob) imgBlob = await ci.getType(pngT);
       }
-      if (html || (plain && plain.trim()) || imgBlob) {
-        const n = await doPasteParts({ html, plain, imgBlob });
-        if (!n && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板里没有可粘贴的内容');
-        return n > 0;
+      if (html || (plain && plain.trim()) || imgBlob || payloadObj || slidePayloadObj) {
+        const n = await doPasteParts({ html, plain, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, types: typesAll });
+        // doPasteParts returns 0 both for "nothing usable" and when it opened the
+        // paste chooser (waiting for a user decision). Only the former is an error.
+        const chooserPending = !!(document.getElementById('lc-paste-chooser') || pendingPasteChooser);
+        if (!n && !chooserPending && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板里没有可粘贴的内容');
+        return n > 0 || chooserPending;
       }
     } catch (_) {
       // Async read blocked (permission): use in-memory model if present, else hint ⌘V.
@@ -4961,6 +5003,880 @@ async function pasteClipboard() {
   if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('请直接按 ⌘V 粘贴系统剪贴板内容');
   return false;
 }
+// ===== CLIP_V2: modern clipboard subsystem — whole-slide copy/paste + paste chooser =====
+// Layers on CLIP_BRIDGE_V1 (objects) with slide-level flavors:
+//   outbound: text/html (office-compatible 960x540pt absolute layout + <!--lcdeck-slide:...--> marker)
+//             + text/plain + custom MIME application/x-lcdeck-slide+json (+ optional image/png rasterizer)
+//   inbound : lc-slide marker/MIME -> new page (exact model); external PowerPoint/WPS slide HTML
+//             -> classified -> chooser popover -> new editable page OR current-page objects;
+//             16:9 image-only -> chooser -> new image page OR image block.
+const LC_CLIP_MIME_OBJECTS = 'application/x-lcdeck-clip+json';
+const LC_CLIP_MIME_SLIDE = 'application/x-lcdeck-slide+json';
+let clipboardSlidePayload = null;
+let lastClipCopy = null;
+let lastClipPaste = null;
+let pendingPasteChooser = null;
+
+function parseLcSlideMarker(html) {
+  if (!html || html.indexOf('lcdeck-slide:') < 0) return null;
+  const m = /<!--\s*lcdeck-slide:([A-Za-z0-9+/=]+)\s*-->/.exec(html);
+  if (!m) return null;
+  try {
+    const p = JSON.parse(b64DecodeUtf8(m[1]));
+    return (p && p.__lcDeckClipboard === 2 && p.kind === 'slide' && typeof p.html === 'string') ? p : null;
+  } catch (_) { return null; }
+}
+
+function serializeSlideForClipboard(slide, sidOut) {
+  const clone = slide.cloneNode(true);
+  clone.querySelectorAll('.edit-overlay, [data-editor-chrome], aside.notes, .notes-handle, .notes-chip, .sel-marquee, .lc-authored-sel, .promote-btn').forEach((n) => n.remove());
+  clone.querySelectorAll('[contenteditable]').forEach((n) => { n.removeAttribute('contenteditable'); n.classList.remove('editable-text'); });
+  clone.querySelectorAll('[data-eid]').forEach((n) => n.removeAttribute('data-eid'));
+  clone.querySelectorAll('[data-pid]').forEach((n) => n.removeAttribute('data-pid'));
+  clone.querySelectorAll('.promoted-hidden').forEach((n) => n.remove());
+  clone.querySelectorAll('.eb-selected').forEach((n) => n.classList.remove('eb-selected'));
+  clone.classList.remove('active');
+  ['transform', 'zoom', 'transformOrigin', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height', 'opacity', 'display', 'padding'].forEach((k) => { try { clone.style[k] = ''; } catch (_) {} });
+  if (!clone.getAttribute('style')) clone.removeAttribute('style');
+  clone.dataset.sid = sidOut || 'clip';
+  return clone.outerHTML;
+}
+
+function buildCopiedSlidePayload(slideIdx) {
+  const live = liveSlides();
+  const idx = slideIdx == null ? editIdx : slideIdx;
+  const slide = live[idx];
+  if (!slide) return null;
+  const sid = sidOf(slide);
+  const st = slideStoreBySid(sid) || {};
+  const title = st.title || slide.dataset.title || slideTitle(slide) || ('Slide ' + (idx + 1));
+  let html = '';
+  try { html = serializeSlideForClipboard(slide, 'clip-src'); } catch (_) { return null; }
+  const blocks = (st.blocks || []).map((b) => { const c = JSON.parse(JSON.stringify(b)); delete c.promoted; return c; });
+  const plainParts = [];
+  try {
+    const tmp = document.createElement('div'); tmp.innerHTML = html;
+    const ptxt = (tmp.innerText || tmp.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    if (ptxt) plainParts.push(ptxt);
+  } catch (_) {}
+  blocks.forEach((b) => {
+    try {
+      if (b.type === 'markdown' || b.type === 'html') {
+        const t = document.createElement('div'); t.innerHTML = b.type === 'markdown' ? renderMarkdown(b.content || '') : (b.content || '');
+        const tx = (t.innerText || t.textContent || '').trim(); if (tx) plainParts.push(tx);
+      }
+    } catch (_) {}
+  });
+  return {
+    __lcDeckClipboard: 2, kind: 'slide', v: 1,
+    title,
+    layout: st.layout || '',
+    knobs: st.knobs ? JSON.parse(JSON.stringify(st.knobs)) : null,
+    notes: st.notes ? JSON.parse(JSON.stringify(st.notes)) : null,
+    html, blocks,
+    plain: plainParts.filter(Boolean).join('\n\n').slice(0, 20000),
+  };
+}
+
+function cssLenToPt(v) {
+  if (v == null) return null;
+  const m = /^\s*(-?[\d.]+)\s*(pt|px|in|cm|mm)?\s*$/i.exec(String(v));
+  if (!m) return null;
+  const n = parseFloat(m[1]); const u = (m[2] || 'px').toLowerCase();
+  if (!isFinite(n)) return null;
+  if (u === 'px') return n * 0.75;
+  if (u === 'in') return n * 72;
+  if (u === 'cm') return n * 28.3465;
+  if (u === 'mm') return n * 2.83465;
+  return n;
+}
+function extStyleMap(raw) {
+  const map = {};
+  String(raw || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) map[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); });
+  return map;
+}
+
+// Build an Office-friendly HTML snapshot of the live slide (960pt x 540pt absolute layout)
+// so pasting longcarve -> WPS / PowerPoint yields editable text boxes, tables, pictures, shapes.
+function cssFontFamily(f) {
+  return String(f || 'sans-serif').replace(/["\\]/g, "'").replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim() || 'sans-serif';
+}
+function buildOfficeSlideHtml(slide) {
+  try {
+    const canvasEl = slide.querySelector('.stage-canvas') || slide.querySelector('.thu-stage') || slide;
+    const cr = slideCanvasScreenRect(slide);
+    if (!cr || cr.w < 40) return '';
+    const ptPerPx = 960 / cr.w;
+    const boxCss = (r) => `position:absolute;left:${Math.max(0, (r.x - cr.x) * ptPerPx).toFixed(1)}pt;top:${Math.max(0, (r.y - cr.y) * ptPerPx).toFixed(1)}pt;width:${Math.max(1, r.w * ptPerPx).toFixed(1)}pt;`;
+    const boxes = [];
+    const hidden = (el) => el.closest('.edit-overlay, aside.notes, [data-editor-chrome], .promoted-hidden, .notes-handle, script, style, .eb-handle, .eb-btn, .eb-rs, .notes-chip');
+    const atoms = [];
+    slide.querySelectorAll('*').forEach((el) => {
+      if (hidden(el)) return;
+      const tag = el.tagName;
+      if (/^(SCRIPT|STYLE|LINK|META|BR|HR)$/.test(tag)) return;
+      let atomic = false;
+      if (/^(IMG|TABLE|SVG|CANVAS)$/.test(tag)) atomic = true;
+      else if (el.classList.contains('thu-fill') || el.classList.contains('thu-t') || el.classList.contains('thu-chartbox')) atomic = true;
+      else if (/^(P|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE)$/.test(tag)) atomic = true;
+      else {
+        const hasText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim());
+        if (hasText && !el.querySelector('img,table,ul,ol,div,p,h1,h2,h3,h4')) atomic = true;
+      }
+      if (!atomic) return;
+      // NB: screenRectOf (not raw DOMRect) — its fields are {x,y,w,h}, which boxCss reads.
+      const r = screenRectOf(el);
+      if (r.w < 1 || r.h < 1) return;
+      if (r.x + r.w < cr.x - 2 || r.x > cr.x + cr.w + 2 || r.y + r.h < cr.y - 2 || r.y > cr.y + cr.h + 2) return;
+      if (atoms.some((a) => a.el.contains(el))) return;
+      atoms.push({ el, r });
+    });
+    atoms.forEach(({ el, r }) => {
+      if (atoms.some((o) => o.el !== el && o.el.contains(el))) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return;
+      const tag = el.tagName;
+      if (tag === 'IMG') {
+        const src = el.currentSrc || el.src || '';
+        if (src) boxes.push(`<img src="${escapeHtml(src)}" style="${boxCss(r)}height:${(r.h * ptPerPx).toFixed(1)}pt;object-fit:fill;">`);
+        return;
+      }
+      if (tag === 'TABLE') { boxes.push(`<div style="${boxCss(r)}">${nativeTableToCleanHtml(el)}</div>`); return; }
+      if (tag === 'SVG' || tag === 'CANVAS') {
+        try { boxes.push(`<div style="${boxCss(r)}height:${(r.h * ptPerPx).toFixed(1)}pt;">${new XMLSerializer().serializeToString(el)}</div>`); } catch (_) {}
+        return;
+      }
+      if (el.classList.contains('thu-fill')) {
+        const bg = cs.backgroundColor;
+        if (bg && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(bg)) boxes.push(`<div style="${boxCss(r)}height:${(r.h * ptPerPx).toFixed(1)}pt;background-color:${bg};"></div>`);
+        const ftxt = (el.innerText || el.textContent || '').trim();
+        if (!ftxt) return;
+      }
+      const inner = cleanInlineCssHtml(el.innerHTML || '');
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (!txt && !/<img/i.test(inner)) return;
+      const k = (r.w && el.offsetWidth) ? r.w / el.offsetWidth : 1;
+      const fsRaw = parseFloat(cs.fontSize) || 20;
+      const fsPt = Math.max(6, fsRaw * k * ptPerPx);
+      const lhRaw = parseFloat(cs.lineHeight);
+      const lh = (isFinite(lhRaw) && lhRaw > 4) ? lhRaw / Math.max(1, fsRaw) : 1.25;
+      const align = /^(left|center|right|justify)$/.test(cs.textAlign) ? cs.textAlign : 'left';
+      const extra = `font-family:${cssFontFamily(cs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:${lh.toFixed(2)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};text-align:${align};`;
+      boxes.push(`<div style="${boxCss(r)}${extra}">${inner || escapeHtml(txt)}</div>`);
+    });
+    // free blocks (promoted / inserted) live in .edit-overlay
+    const st = slideStoreBySid(sidOf(slide));
+    (st.blocks || []).forEach((m) => {
+      const el = slide.querySelector(`.edit-block[data-bid="${m.id}"]`);
+      if (!el) return;
+      const r = screenRectOf(el);
+      if (r.w < 1 || r.h < 1) return;
+      let inner = '', fullH = false;
+      if (m.type === 'image') { inner = m.src ? `<img src="${escapeHtml(m.src)}" style="width:100%;height:100%;object-fit:fill;">` : ''; fullH = true; }
+      else { const b = document.createElement('div'); b.innerHTML = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || ''); inner = cleanInlineCssHtml(b.innerHTML); }
+      const bcs = getComputedStyle(el.querySelector('.eb-body') || el);
+      const k = (r.w && el.offsetWidth) ? r.w / el.offsetWidth : 1;
+      const fsPt = Math.max(6, (parseFloat(bcs.fontSize) || 20) * k * ptPerPx);
+      const extra = `font-family:${cssFontFamily(bcs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:1.3;color:${bcs.color};font-weight:${bcs.fontWeight};text-align:${m.align || 'left'};` + (m.h || fullH ? `height:${(r.h * ptPerPx).toFixed(1)}pt;` : '');
+      boxes.push(`<div style="${boxCss(r)}${extra}">${inner}</div>`);
+    });
+    let bg = '#ffffff';
+    try { const bcs = getComputedStyle(canvasEl); if (bcs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)/.test(bcs.backgroundColor)) bg = bcs.backgroundColor; } catch (_) {}
+    return `<div style="position:relative;width:960pt;height:540pt;overflow:hidden;background-color:${bg};margin:0;padding:0;">${boxes.join('')}</div>`;
+  } catch (_) { return ''; }
+}
+
+function slidePayloadStrings(payload, slide) {
+  let office = '';
+  try { if (slide && slide.isConnected) office = buildOfficeSlideHtml(slide); } catch (_) {}
+  const marker = '<!--lcdeck-slide:' + b64EncodeUtf8(JSON.stringify(payload)) + '-->';
+  const html = marker + '<div data-lc-slide-clip="1">' + (office || payload.html || '') + '</div>';
+  const plain = (payload.plain || payload.title || ' ').trim() || ' ';
+  return { html, plain, office };
+}
+
+async function copySlideToClipboard(slideIdx) {
+  const idx = slideIdx == null ? editIdx : slideIdx;
+  const slide = liveSlides()[idx];
+  const payload = buildCopiedSlidePayload(idx);
+  if (!payload || !slide) return false;
+  clipboardSlidePayload = payload;
+  const strings = slidePayloadStrings(payload, slide);
+  let ok = false;
+  if (navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
+    const base = {
+      'text/html': new Blob([strings.html], { type: 'text/html' }),
+      'text/plain': new Blob([strings.plain], { type: 'text/plain' }),
+    };
+    // The custom MIME flavor is best-effort: some UAs/webviews reject unknown ClipboardItem
+    // types (`NotAllowedError`/`TypeError`) which would fail the WHOLE write. Gate it on
+    // ClipboardItem.supports when available, and always retry with the baseline flavors.
+    let customSupported = true;
+    try { if (typeof ClipboardItem.supports === 'function') customSupported = !!ClipboardItem.supports(LC_CLIP_MIME_SLIDE); } catch (_) {}
+    const variants = [];
+    if (customSupported) {
+      try {
+        const withMime = Object.assign({}, base);
+        withMime[LC_CLIP_MIME_SLIDE] = new Blob([JSON.stringify(payload)], { type: LC_CLIP_MIME_SLIDE });
+        variants.push(withMime);
+      } catch (_) {}
+    }
+    variants.push(base);
+    for (const map of variants) {
+      try {
+        await navigator.clipboard.write([new ClipboardItem(map)]);
+        ok = true;
+        lastClipCopy = { kind: 'slide', at: Date.now(), bytes: strings.html.length, via: map[LC_CLIP_MIME_SLIDE] ? 'async+mime' : 'async' };
+        break;
+      } catch (_) {}
+    }
+  }
+  if (!ok) {
+    // fallback: hidden textarea + execCommand('copy'); document 'copy' listener writes slide flavors
+    try {
+      const ta = document.createElement('textarea'); ta.value = strings.plain; ta.setAttribute('data-lc-copy-helper', '1');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      document.body.appendChild(ta); ta.select();
+      const onCopy = (ev) => {
+        if (!ev.clipboardData) return;
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        try {
+          ev.clipboardData.setData('text/html', strings.html);
+          ev.clipboardData.setData('text/plain', strings.plain);
+          try { ev.clipboardData.setData(LC_CLIP_MIME_SLIDE, JSON.stringify(payload)); } catch (_) {}
+        } catch (_) {}
+      };
+      ta.addEventListener('copy', onCopy, true);
+      ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) lastClipCopy = { kind: 'slide', at: Date.now(), bytes: strings.html.length, via: 'execCommand' };
+    } catch (_) { ok = false; }
+  }
+  if (window.__lcDeckStudio && window.__lcDeckStudio.toast) {
+    window.__lcDeckStudio.toast(ok ? '已复制整页：可直接粘贴到 WPS / PowerPoint，或粘回本编辑器作为新页' : '复制失败：请取消选择后按 ⌘C 复制整页');
+  }
+  return ok;
+}
+
+function lcLoadImg(src) {
+  return new Promise((resolve) => {
+    if (!src) return resolve(null);
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => resolve(null);
+    try { if (/^https?:/i.test(src)) im.crossOrigin = 'anonymous'; } catch (_) {}
+    im.src = src;
+  });
+}
+function lcPaintText(ctx, txt, x, y, w, h, cs, k, valignCenter) {
+  const rawFs = parseFloat(cs.fontSize) || 20;
+  const fs = Math.max(6, rawFs * k);
+  const lhRaw = parseFloat(cs.lineHeight);
+  const lh = fs * ((isFinite(lhRaw) && lhRaw > 4) ? lhRaw / rawFs : 1.28);
+  ctx.font = `${cs.fontStyle || 'normal'} ${cs.fontWeight || '400'} ${fs}px ${cs.fontFamily || 'sans-serif'}`;
+  ctx.fillStyle = cs.color || '#111111';
+  ctx.textBaseline = 'middle';
+  const lines = [];
+  String(txt || '').split(/\n+/).forEach((para) => {
+    const p = para.replace(/\u00a0/g, ' ').trim();
+    if (!p) return;
+    const maxW = Math.max(12, w);
+    let cur = '';
+    for (const ch of p) {
+      const test = cur + ch;
+      if (ctx.measureText(test).width > maxW && cur) { lines.push(cur); cur = ch; } else cur = test;
+    }
+    if (cur) lines.push(cur);
+  });
+  if (!lines.length) return;
+  const totalH = lines.length * lh;
+  let ly = valignCenter ? y + Math.max(0, (h - totalH) / 2) + lh / 2 : y + Math.min(lh / 2, h / 2);
+  const align = cs.textAlign;
+  ctx.textAlign = align === 'center' ? 'center' : align === 'right' ? 'right' : 'left';
+  const tx = align === 'center' ? x + w / 2 : align === 'right' ? x + w : x;
+  lines.forEach((ln) => { ctx.fillText(ln, tx, ly); ly += lh; });
+}
+function lcPaintTable(ctx, tbl, x, y, w, h, k) {
+  const cells = Array.from(tbl.querySelectorAll('td,th'));
+  cells.forEach((td) => {
+    const r = td.getBoundingClientRect();
+    const cx = x + (r.left - tbl.getBoundingClientRect().left) * k, cy = y + (r.top - tbl.getBoundingClientRect().top) * k, cw = r.width * k, ch = r.height * k;
+    const cs = getComputedStyle(td);
+    if (cs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(cs.backgroundColor)) { ctx.fillStyle = cs.backgroundColor; ctx.fillRect(cx, cy, cw, ch); }
+    ctx.strokeStyle = '#c2c8d0'; ctx.lineWidth = 1; ctx.strokeRect(cx + 0.5, cy + 0.5, cw, ch);
+    lcPaintText(ctx, (td.innerText || td.textContent || '').trim(), cx + 6 * k, cy + 2 * k, Math.max(10, cw - 12 * k), Math.max(10, ch - 4 * k), cs, k, true);
+  });
+}
+// Canvas-2D painter rasterizer: avoids the foreignObject→canvas taint in Chromium (data-URL imgs),
+// paints background, fills, images, SVG, tables and wrapped text in DOM order at 1600×900.
+async function rasterizeSlideToPng(slide, outW) {
+  try {
+    const canvasEl = slide.querySelector('.stage-canvas') || slide.querySelector('.thu-stage') || slide;
+    const cr = slideCanvasScreenRect(slide);
+    if (!cr || cr.w < 40) return null;
+    const W = outW || 1600;
+    const H = Math.max(100, Math.round(W * cr.h / cr.w));
+    const k = W / cr.w;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    let bg = '#ffffff';
+    try { const b = getComputedStyle(canvasEl).backgroundColor; if (b && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(b)) bg = b; } catch (_) {}
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    const hidden = (el) => el.closest('.edit-overlay, aside.notes, [data-editor-chrome], .promoted-hidden, .notes-handle, script, style, .eb-handle, .eb-btn, .eb-rs, .notes-chip');
+    const atoms = [];
+    slide.querySelectorAll('*').forEach((el) => {
+      if (hidden(el)) return;
+      const tag = el.tagName;
+      if (/^(SCRIPT|STYLE|LINK|META|BR|HR)$/.test(tag)) return;
+      let atomic = false;
+      if (/^(IMG|TABLE|SVG|CANVAS)$/.test(tag)) atomic = true;
+      else if (el.classList.contains('thu-fill') || el.classList.contains('thu-t') || el.classList.contains('thu-chartbox')) atomic = true;
+      else if (/^(P|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE)$/.test(tag)) atomic = true;
+      else { const hasText = Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim()); if (hasText && !el.querySelector('img,table,ul,ol,div,p,h1,h2,h3,h4')) atomic = true; }
+      if (!atomic) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) return;
+      atoms.push({ el, r });
+    });
+    const finals = atoms.filter(({ el }) => !atoms.some((o) => o.el !== el && o.el.contains(el)));
+    for (const { el, r } of finals) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+      const x = (r.x - cr.x) * k, y = (r.y - cr.y) * k, w = r.width * k, h = r.height * k;
+      if (x > W + 2 || y > H + 2 || x + w < -2 || y + h < -2) continue;
+      if (cs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(cs.backgroundColor)) { ctx.fillStyle = cs.backgroundColor; ctx.fillRect(x, y, w, h); }
+      const bw = parseFloat(cs.borderTopWidth) || 0;
+      if (bw > 0 && cs.borderTopStyle && cs.borderTopStyle !== 'none') { ctx.strokeStyle = cs.borderTopColor || '#ccc'; ctx.lineWidth = Math.max(1, bw * k); ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, w), Math.max(1, h)); }
+      const tag = el.tagName;
+      if (tag === 'IMG') { const im = await lcLoadImg(el.currentSrc || el.src || ''); if (im) { try { ctx.drawImage(im, x, y, w, h); } catch (_) {} } continue; }
+      if (tag === 'CANVAS') { try { ctx.drawImage(el, x, y, w, h); } catch (_) {} continue; }
+      if (tag === 'SVG') { try { const xml = new XMLSerializer().serializeToString(el); const im = await lcLoadImg('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml)); if (im) { try { ctx.drawImage(im, x, y, w, h); } catch (_) {} } } catch (_) {} continue; }
+      if (tag === 'TABLE') { try { lcPaintTable(ctx, el, x, y, w, h, k); } catch (_) {} continue; }
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt) lcPaintText(ctx, txt, x, y, w, h, cs, k, /flex/.test(cs.display) || el.classList.contains('thu-t'));
+    }
+    // free blocks (image / html / markdown)
+    for (const el of slide.querySelectorAll('.edit-block')) {
+      if (el.closest('.promoted-hidden')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      const x = (r.x - cr.x) * k, y = (r.y - cr.y) * k, w = r.width * k, h = r.height * k;
+      const body = el.querySelector('.eb-body') || el;
+      const img = body.querySelector('img');
+      if (img) {
+        const im = await lcLoadImg(img.currentSrc || img.src || '');
+        if (im) { try { const fit = img.style.objectFit || getComputedStyle(img).objectFit; if (fit === 'contain') { const s = Math.min(w / im.naturalWidth, h / im.naturalHeight); const dw = im.naturalWidth * s, dh = im.naturalHeight * s; ctx.drawImage(im, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh); } else ctx.drawImage(im, x, y, w, h); } catch (_) {} }
+        continue;
+      }
+      const bcs = getComputedStyle(body);
+      const first = body.firstElementChild;
+      let fs = parseFloat(bcs.fontSize) || 20;
+      if (first) { const fcs = getComputedStyle(first); if (parseFloat(fcs.fontSize)) fs = parseFloat(fcs.fontSize); if (fcs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(fcs.backgroundColor)) { ctx.fillStyle = fcs.backgroundColor; ctx.fillRect(x, y, w, h); } }
+      const pseudo = { fontSize: fs + 'px', lineHeight: bcs.lineHeight, fontWeight: first ? getComputedStyle(first).fontWeight : bcs.fontWeight, fontStyle: bcs.fontStyle, fontFamily: bcs.fontFamily, color: (first && getComputedStyle(first).color) || bcs.color, textAlign: body.style.textAlign || bcs.textAlign };
+      lcPaintText(ctx, (body.innerText || body.textContent || '').trim(), x, y, w, h, pseudo, k, false);
+    }
+    const blob = await new Promise((res) => { try { c.toBlob(res, 'image/png'); } catch (_) { res(null); } });
+    return blob;
+  } catch (_) { return null; }
+}
+async function copySlideAsImage(slideIdx) {
+  const idx = slideIdx == null ? editIdx : slideIdx;
+  const slide = liveSlides()[idx];
+  if (!slide) return false;
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('正在生成整页图片…');
+  const png = await rasterizeSlideToPng(slide);
+  if (!png) {
+    if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('整页图片生成失败（页面可能含跨域/本地资源）');
+    return false;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('已复制整页为 PNG 图片（可粘贴到 WPS / PowerPoint）');
+      return true;
+    }
+  } catch (_) {}
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('复制图片失败：浏览器未授权写剪贴板');
+  return false;
+}
+
+// ---- external slide detection (PowerPoint / WPS / Keynote HTML flavors) ----
+const LC_SLIDE_SIZE_VARIANTS = [[960, 540], [720, 405], [1440, 810], [720, 540], [1280, 720], [1920, 1080], [1024, 768], [1000, 562.5], [1333, 750]];
+function detectExternalSlide(parts) {
+  const res = { isSlide: false, reason: '', confidence: 0, srcW: 0, srcH: 0, originX: 0, originY: 0, shapes: [], title: '' };
+  const html = parts && parts.html ? String(parts.html) : '';
+  if (!html || (parts && (parts.payload || parts.slidePayload))) return res;
+  let doc;
+  try { doc = new DOMParser().parseFromString(html, 'text/html'); } catch (_) { return res; }
+  const types = (parts && parts.types) || [];
+  const hasSlideMime = types.some((t) => /powerpoint|wps|presentation|slide|kingsoft/i.test(t) && t !== 'text/html' && t !== 'text/plain');
+  const headChunk = html.slice(0, 6000);
+  const officePpt = /urn:schemas-microsoft-com:office:powerpoint|powerpoint\.slide|progid\W+powerpoint/i.test(html) || /kingsoft|wps\s*(presentation|office|演示)|wpp/i.test(headChunk);
+  let frame = null;
+  doc.querySelectorAll('[style]').forEach((el) => {
+    if (/^(SCRIPT|STYLE|META|LINK|XML|BR)$/i.test(el.tagName)) return;
+    const st = extStyleMap(el.getAttribute('style'));
+    const w = cssLenToPt(st.width), h = cssLenToPt(st.height);
+    if (!w || !h) return;
+    const hit = LC_SLIDE_SIZE_VARIANTS.some(([sw, sh]) => Math.abs(w - sw) / sw < 0.04 && Math.abs(h - sh) / sh < 0.04);
+    if (hit && (!frame || w * h > frame.w * frame.h)) frame = { el, w, h };
+  });
+  const cands = [];
+  doc.querySelectorAll('*').forEach((el) => {
+    if (/^(SCRIPT|STYLE|META|LINK|XML|BR)$/i.test(el.tagName)) return;
+    if (frame && el === frame.el) return;
+    const raw = el.getAttribute('style') || '';
+    const hasAbs = /position\s*:\s*absolute/i.test(raw);
+    const hasMarginPos = /margin-left\s*:/i.test(raw) && /margin-top\s*:/i.test(raw);
+    if (!hasAbs && !hasMarginPos) return;
+    const st = extStyleMap(raw);
+    const x = cssLenToPt(st.left || st['margin-left'] || '0');
+    const y = cssLenToPt(st.top || st['margin-top'] || '0');
+    const w = cssLenToPt(st.width), h = cssLenToPt(st.height);
+    if (x == null || y == null || !w || !h) return;
+    const txt = (el.innerText || el.textContent || '').trim();
+    const hasImg = el.tagName === 'IMG' || !!el.querySelector('img, v\\:imagedata, image');
+    const hasTbl = el.tagName === 'TABLE' || !!el.querySelector('table');
+    const bg = st['background-color'] || st.background || '';
+    if (!txt && !hasImg && !hasTbl && !/color|gradient|rgb|#/.test(bg)) return;
+    cands.push({ el, x, y, w, h });
+  });
+  const uniq = cands.filter((c) => !cands.some((o) => o !== c && o.el.contains(c.el)));
+  let ux = 0, uy = 0, minX = Infinity, minY = Infinity;
+  uniq.forEach((c) => { ux = Math.max(ux, c.x + c.w); uy = Math.max(uy, c.y + c.h); minX = Math.min(minX, c.x); minY = Math.min(minY, c.y); });
+  if (frame) { res.srcW = frame.w; res.srcH = frame.h; res.originX = 0; res.originY = 0; }
+  else if (uniq.length >= 2) { res.srcW = Math.max(ux, 1); res.srcH = Math.max(uy, 1); res.originX = minX > 0 && minX < 120 ? 0 : (minX || 0); res.originY = minY > 0 && minY < 90 ? 0 : (minY || 0); res.srcW -= res.originX; res.srcH -= res.originY; }
+  const aspect = res.srcH ? res.srcW / res.srcH : 0;
+  const slideAspect = aspect >= 1.2 && aspect <= 2.0;
+  let score = 0; const reasons = [];
+  if (frame) { score += 3; reasons.push(`slide-frame ${Math.round(frame.w)}×${Math.round(frame.h)}pt`); }
+  if (officePpt) { score += 1; reasons.push('office-namespace'); }
+  if (hasSlideMime) { score += 2; reasons.push('slide-mime'); }
+  if (uniq.length >= 2 && slideAspect && ux - res.originX >= 500 && uy - res.originY >= 280) { score += 2; reasons.push(`${uniq.length} abs shapes ${Math.round(ux - res.originX)}×${Math.round(uy - res.originY)}pt`); }
+  if (slideAspect && doc.querySelector('.slide, [class*="slide" i], [data-slide]')) { score += 1; reasons.push('slide-class'); }
+  if (score >= 2 && res.srcW && res.srcH) {
+    res.isSlide = true; res.reason = reasons.join(' · '); res.confidence = score; res.shapes = uniq;
+    const firstTxt = uniq.map((c) => (c.el.innerText || c.el.textContent || '').trim()).find((t) => t && t.length > 1 && t.length < 80) || '';
+    res.title = (doc.title || '').trim() || firstTxt.replace(/\s+/g, ' ').slice(0, 32) || '粘贴的幻灯片';
+    try { const bgEl = frame ? frame.el : null; res.bg = bgEl ? (extStyleMap(bgEl.getAttribute('style'))['background-color'] || extStyleMap(bgEl.getAttribute('style')).background || '') : ''; } catch (_) {}
+  }
+  return res;
+}
+
+function isFixedStageDeck(slide) {
+  const root = document.documentElement.dataset.theme === 'thu-ppt';
+  if (slide) return root || !!slide.querySelector('.stage-frame, .stage-canvas');
+  return root || liveSlides().some((s) => s.querySelector('.stage-frame, .stage-canvas'));
+}
+function createPastedSlideSkeleton(title) {
+  const t = escapeHtml(title || '粘贴的幻灯片');
+  if (isFixedStageDeck()) {
+    // deck.js §17 only observes the .stage-frame nodes that existed at boot: copy the live
+    // frame's inline --stage-scale/--stage-w/--stage-h/--stage-x/--stage-y so a freshly
+    // created page lays out at the same fixed-stage scale immediately (no async reflow race).
+    let frameStyle = '';
+    const refFrame = document.querySelector('.stage-frame');
+    if (refFrame) frameStyle = refFrame.getAttribute('style') || '';
+    return nodeFromHTML(`<section class="slide thu-slide lc-imported-slide" data-title="${t}"><div class="stage-frame"${frameStyle ? ` style="${escapeHtml(frameStyle)}"` : ''} data-stage-w="1280" data-stage-h="720"><div class="stage-canvas thu-stage"></div></div></section>`);
+  }
+  return nodeFromHTML(`<section class="slide lc-imported-slide" data-title="${t}"></section>`);
+}
+function registerImportedSlide(node, sid, storePatch, atIdx) {
+  node.dataset.sid = sid;
+  node.querySelectorAll('.edit-overlay, [data-editor-chrome]').forEach((n) => n.remove());
+  node.querySelectorAll('[data-eid]').forEach((n) => n.removeAttribute('data-eid'));
+  node.querySelectorAll('[data-pid]').forEach((n) => n.removeAttribute('data-pid'));
+  const at = Math.max(1, Math.min(liveSlides().length, atIdx == null ? editIdx + 1 : atIdx));
+  store.created[sid] = cleanSlideOuterHTML(node, sid);
+  const st = slideStoreBySid(sid);
+  if (storePatch) Object.assign(st, storePatch);
+  const ref = liveSlides()[at] || slideAnchor();
+  document.body.insertBefore(node, ref);
+  if (!pristineTitles.has(sid)) pristineTitles.set(sid, node.dataset.title || '');
+  ensureOrder(); markDirty();
+  assignEids(); assignPids();
+  node.querySelectorAll('[data-eid]').forEach((el) => {
+    if (el.closest('.edit-overlay')) return;
+    const eid = el.dataset.eid;
+    if (!pristineText.has(eid)) pristineText.set(eid, el.innerHTML);
+    if (!pristineInlineCss.has(eid)) pristineInlineCss.set(eid, el.getAttribute('style') || '');
+  });
+  restoreBlocks(); applyPromotions(); applyLayouts(); applyKnobs(); applySlideTitles(); restoreNotes();
+  setEditableText(true); setEditableNotes(true);
+  showSlide(at);
+  updateStage();
+  return at;
+}
+
+function pasteSlidePayloadAsNewSlide(payload) {
+  if (!payload || typeof payload.html !== 'string') return null;
+  const node = nodeFromHTML(payload.html);
+  if (!node) return null;
+  const sid = 'n' + (++uid).toString(36);
+  const title = payload.title || node.dataset.title || '粘贴的幻灯片';
+  const oldToNew = new Map();
+  const blocks = (payload.blocks || []).map((b) => {
+    const c = JSON.parse(JSON.stringify(b)); const nid = nextId(); oldToNew.set(b.id, nid); c.id = nid; delete c.promoted; return c;
+  });
+  const patch = { blocks, title };
+  if (payload.layout) patch.layout = payload.layout;
+  if (payload.knobs) patch.knobs = JSON.parse(JSON.stringify(payload.knobs));
+  if (payload.notes) patch.notes = JSON.parse(JSON.stringify(payload.notes));
+  node.dataset.title = title;
+  const prevSup = suppressHistory; suppressHistory = true;
+  let newIdx = -1;
+  try {
+    newIdx = registerImportedSlide(node, sid, patch, editIdx + 1);
+  } finally { suppressHistory = prevSup; }
+  saveNow();                                   // single history entry for the whole page paste
+  const sl = liveSlides()[newIdx];
+  if (sl) showSlide(newIdx);
+  updateStage();
+  if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· 文字可编辑`, { label: '撤销', run: undo });
+  lastClipPaste = { kind: 'lc-slide', at: Date.now(), sid, blocks: blocks.length };
+  return sid;
+}
+
+function extractExternalShapePayload(sh) {
+  const el = sh.el;
+  const raw = el.getAttribute('style') || '';
+  const st = extStyleMap(raw);
+  const tag = el.tagName;
+  const out = { kind: 'text', html: '', imgSrc: '', bg: '', fsPt: 18, color: st.color || '', bold: /bold|[789]00/i.test(st['font-weight'] || ''), italic: /italic/i.test(st['font-style'] || ''), align: /^(left|center|right|justify)$/.test(st['text-align'] || '') ? st['text-align'] : 'left' };
+  const fs = cssLenToPt(st['font-size']);
+  if (fs && fs >= 5) out.fsPt = Math.max(6, Math.min(120, fs));
+  if (tag === 'IMG') { out.kind = 'img'; out.imgSrc = el.getAttribute('src') || ''; return out; }
+  const imgel = el.querySelector('img');
+  if (imgel && !(el.innerText || '').trim()) { out.kind = 'img'; out.imgSrc = imgel.getAttribute('src') || ''; return out; }
+  const tbl = el.querySelector('table') || (tag === 'TABLE' ? el : null);
+  const txt = (el.innerText || el.textContent || '').trim();
+  const bg = st['background-color'] || (/color|gradient|rgb|#/.test(st.background || '') ? st.background : '');
+  if (!txt && !tbl && !imgel && bg) { out.kind = 'fill'; out.bg = bg; return out; }
+  if (tbl) { out.kind = 'table'; out.html = nativeTableToCleanHtml(tbl); out.text = txt; return out; }
+  out.html = cleanInlineCssHtml(el.innerHTML || '') || escapeHtml(txt);
+  const innerStyled = el.querySelector('[style*="font-size"]');
+  if (innerStyled && out.fsPt === 18) { const ip = cssLenToPt(extStyleMap(innerStyled.getAttribute('style'))['font-size']); if (ip) out.fsPt = Math.max(6, Math.min(120, ip)); }
+  out.text = txt;
+  return out;
+}
+
+async function pasteExternalSlideAsNewSlide(cls, parts) {
+  const ext = cls.ext || detectExternalSlide(parts);
+  const title = ext.title || '粘贴的幻灯片';
+  const node = createPastedSlideSkeleton(title);
+  const sid = 'n' + (++uid).toString(36);
+  const patch = { title };
+  if (!isFixedStageDeck() && ext.bg && /color|gradient|rgb|#/.test(ext.bg)) { node.style.background = ext.bg; }
+  const prevSup = suppressHistory; suppressHistory = true;
+  let atIdx = -1;
+  try {
+    atIdx = registerImportedSlide(node, sid, patch, editIdx + 1);
+    const slide = liveSlides()[atIdx];
+    // Flow themes pad slides for text. Zeroing the padding on an imported full-slide page keeps
+    // contentNeed <= avail (fit-zoom stays 1) so the 0..1 normalized placement below stays 1:1
+    // with the slide box; with padding intact the fit-zoom shrank/offset every pasted block.
+    if (!isFixedStageDeck(slide)) { slide.style.padding = '0'; updateStage(); }
+    const sr = slideCanvasScreenRect(slide);
+    const sc = slideLocalScale(slide) || 1;
+    const skel = slide.querySelector('.stage-canvas') || slide;
+    const nShapes = (ext.shapes || []).length;
+    if (nShapes >= 1 && ext.srcW && ext.srcH) {
+      const srcW = ext.srcW, srcH = ext.srcH, ox = ext.originX || 0, oy = ext.originY || 0;
+      let skippedImgs = 0;
+      (ext.shapes || []).forEach((sh) => {
+        const p = extractExternalShapePayload(sh);
+        const nx = (sh.x - ox) / srcW, ny = (sh.y - oy) / srcH, nw = sh.w / srcW, nh = sh.h / srcH;
+        if (nw < 0.01 || nh < 0.005) return;
+        let content = '', fixedH = false, isImg = false;
+        if (p.kind === 'img') {
+          if (/^(data:|https?:|blob:)/i.test(p.imgSrc)) { content = `<img src="${escapeHtml(p.imgSrc)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`; fixedH = true; isImg = true; }
+          else { skippedImgs++; return; }
+        } else if (p.kind === 'fill') {
+          content = `<div style="width:100%;height:100%;background:${escapeHtml(p.bg)};border-radius:2px"></div>`; fixedH = true;
+        } else if (p.kind === 'table') {
+          content = `<div style="font-size:${Math.max(10, Math.round(p.fsPt * 1.333))}px;line-height:1.3">${p.html}</div>`;
+        } else {
+          const fsLocal = Math.max(12, Math.round(p.fsPt * (sr.w / srcW) / sc));
+          content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}text-align:${p.align};">${p.html}</div>`;
+        }
+        const wScreen = Math.max(24, nw * sr.w);
+        const cx = sr.x + (nx + nw / 2) * sr.w;
+        const cy = sr.y + (ny + nh / 2) * sr.h;
+        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)) };
+        // Set the final box height up front for fills / asynchronously-decoded images so
+        // the placement maths measures the real footprint (not a not-yet-loaded img).
+        if (fixedH || p.kind === 'fill') model.h = Math.max(12, Math.round((nh * sr.h) / sc));
+        placeModelAtScreen(slide, sid, model, wScreen, cx, cy, false);
+      });
+      if (skippedImgs && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`${skippedImgs} 张原图未随剪贴板传入，已跳过（可用「贴成整页图片」保留整页外观）`);
+    } else {
+      // No absolute geometry: flow the cleaned HTML into readable stacked text/table blocks.
+      const clean = cleanHtmlFragmentForPaste(parts.html || '', 20);
+      const groups = splitExternalHtmlGroups(clean.html || '');
+      let ny = 0.08;
+      groups.forEach((g, i) => {
+        const isTbl = /<table[\s>]/i.test(g);
+        const nw = isTbl ? 0.86 : 0.82;
+        const nx = 0.07;
+        const wScreen = nw * sr.w;
+        const content = `<div style="font-size:${Math.max(12, Math.round(20 / sc))}px;line-height:1.38;">${g}</div>`;
+        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)) };
+        const el = placeModelAtScreen(slide, sid, model, wScreen, sr.x + (nx + nw / 2) * sr.w, sr.y + ny * sr.h, true);
+        if (el) { const rr = screenRectOf(el); ny = Math.min(0.95, (rr.y + rr.h + 12 - sr.y) / sr.h); }
+      });
+    }
+    updateStage();
+  } finally { suppressHistory = prevSup; }
+  saveNow();
+  const newIdx = liveSlides().findIndex((s) => sidOf(s) === sid);
+  if (newIdx >= 0) showSlide(newIdx);
+  updateStage();
+  if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
+  const st = slideStoreBySid(sid);
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· ${(st.blocks || []).length} 个可编辑对象`, { label: '撤销', run: undo });
+  lastClipPaste = { kind: 'ext-slide', at: Date.now(), sid, blocks: (st.blocks || []).length, reason: ext.reason };
+  return sid;
+}
+
+function imageBlobDims(blob) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => { const r = { w: img.naturalWidth || 0, h: img.naturalHeight || 0, url }; resolve(r); };
+      img.onerror = () => { try { URL.revokeObjectURL(url); } catch (_) {} resolve({ w: 0, h: 0, url: '' }); };
+      img.src = url;
+    } catch (_) { resolve({ w: 0, h: 0, url: '' }); }
+  });
+}
+function blobToDataUrl(blob) {
+  return new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => resolve(null); r.readAsDataURL(blob); });
+}
+
+async function pasteImageAsSlide(imgBlobOrUrl, title) {
+  let src = '';
+  if (typeof imgBlobOrUrl === 'string') src = imgBlobOrUrl;
+  else if (imgBlobOrUrl) src = await blobToDataUrl(imgBlobOrUrl);
+  if (!src) return null;
+  const ttl = title || '粘贴的幻灯片';
+  const node = createPastedSlideSkeleton(ttl);
+  const sid = 'n' + (++uid).toString(36);
+  const prevSup = suppressHistory; suppressHistory = true;
+  let atIdx = -1;
+  try {
+    atIdx = registerImportedSlide(node, sid, { title: ttl }, editIdx + 1);
+    const slide = liveSlides()[atIdx];
+    // Flow themes (example deck): the edit fit-zoom shrinks overflowing content to fit the
+    // padded content box, and its zoom changes the slide's CSS layout box. For a full-bleed
+    // picture page we zero the padding first so avail == slide height, the fit stays 1 and the
+    // 1:1 layout box equals slide.offsetWidth × offsetHeight (fixed-stage thu-ppt is untouched).
+    if (!isFixedStageDeck(slide)) { slide.style.padding = '0'; updateStage(); }
+    const sr = slideCanvasScreenRect(slide);
+    const sc = slideLocalScale(slide) || 1;
+    const content = `<img src="${src}" style="width:100%;height:100%;object-fit:fill;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
+    // Authoritative 1:1 size: the slide's own layout box (captures zoom/transform state at
+    // settle, incl. Studio fit-zoom on flow themes). Fall back to screen rect / local scale.
+    const Lw = Math.max(40, Math.round((slide.offsetWidth && Math.abs(slide.offsetWidth - sr.w) > 2) ? slide.offsetWidth : (sr.w / sc)));
+    const Lh = Math.max(40, Math.round((slide.offsetHeight && Math.abs(slide.offsetHeight - sr.h) > 2) ? slide.offsetHeight : (sr.h / sc)));
+    // The <img> is decoded asynchronously: give the block its final height BEFORE
+    // placeModelAtScreen measures it, and anchor it top-left to the slide/stage origin.
+    // (Measuring a not-yet-loaded img would centre a ~1px-tall block and then the
+    //  loaded full-height block would push the slide past `avail`, shrinking the fit.)
+    const model = { id: nextId(), type: 'html', content, w: Lw, h: Lh };
+    placeModelAtScreen(slide, sid, model, sr.w, sr.x, sr.y, true);
+    updateStage();
+    // Post-condition: block screen footprint must equal the slide's visible canvas; if a
+    // late layout pass (fonts / fit-zoom) changed the box, re-sync once.
+    try {
+      const elb = slide.querySelector(`.edit-block[data-bid="${model.id}"]`);
+      const rb = elb && screenRectOf(elb);
+      const sr2 = slideCanvasScreenRect(slide);
+      const sc2 = slideLocalScale(slide) || 1;
+      if (rb && sr2.w > 20 && (Math.abs(rb.w - sr2.w) > 3 || Math.abs(rb.h - sr2.h) > 3 || Math.abs(rb.x - sr2.x) > 3 || Math.abs(rb.y - sr2.y) > 3)) {
+        model.w = Math.max(40, Math.round(sr2.w / sc2));
+        model.h = Math.max(40, Math.round(sr2.h / sc2));
+        if (elb) { elb.style.width = model.w + 'px'; elb.style.height = model.h + 'px'; elb.style.transform = 'translate(0px, 0px)'; }
+        model.x = 0; model.y = 0;
+        updateStage();
+      }
+    } catch (_) {}
+  } finally { suppressHistory = prevSup; }
+  saveNow();
+  const newIdx = liveSlides().findIndex((s) => sidOf(s) === sid);
+  if (newIdx >= 0) showSlide(newIdx);
+  updateStage();
+  if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
+  if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· 整页图片`, { label: '撤销', run: undo });
+  lastClipPaste = { kind: 'slide-image', at: Date.now(), sid };
+  return sid;
+}
+
+// ---- clipboard classification ----
+function classifyClipboardParts(parts) {
+  parts = parts || {};
+  const html = parts.html || '';
+  const sp = parts.slidePayload || parseLcSlideMarker(html);
+  if (sp && sp.kind === 'slide' && typeof sp.html === 'string') return { kind: 'lc-slide', payload: sp };
+  const op = (parts.payload && Array.isArray(parts.payload.items) && parts.payload) || parseLcClipMarker(html);
+  if (op && op.items && op.items.length) return { kind: 'lc-objects', payload: op };
+  if (parts.pptxFile) return { kind: 'pptx-file', file: parts.pptxFile, ext: { reason: 'pptx-file', name: parts.pptxFile.name || '演示文稿.pptx' } };
+  if (html) {
+    const ext = detectExternalSlide(parts);
+    if (ext.isSlide) return { kind: 'ext-slide', ext };
+    return { kind: 'html' };
+  }
+  if (parts.plain && parts.plain.trim()) return { kind: 'plain-text' };
+  if (parts.imgBlob) return { kind: 'image' };
+  if (clipboardSlidePayload) return { kind: 'lc-slide', payload: clipboardSlidePayload, mem: true };
+  if (clipboardModel) return { kind: 'lc-objects', payload: clipboardModel, mem: true };
+  return { kind: 'empty' };
+}
+
+// ---- paste chooser popover (external slide-like clipboard → user picks) ----
+function ensurePasteChooserCss() {
+  if (document.getElementById('lc-paste-chooser-css')) return;
+  const st = document.createElement('style');
+  st.id = 'lc-paste-chooser-css'; st.dataset.editorChrome = '1';
+  st.textContent = `
+  #lc-paste-chooser { position:fixed; left:50%; top:50%; transform:translate(-50%,-50%); z-index:100003; width:min(460px, calc(100vw - 48px));
+    background:#11151d; color:#e8ecf3; border:1px solid rgba(148,163,184,.32); border-radius:14px; box-shadow:0 24px 70px rgba(0,0,0,.55);
+    font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; padding:16px 16px 12px; }
+  #lc-paste-chooser .lcp-head { display:flex; flex-direction:column; gap:2px; margin-bottom:10px; }
+  #lc-paste-chooser .lcp-title { font-size:14px; font-weight:700; letter-spacing:.02em; }
+  #lc-paste-chooser .lcp-sub { font-size:11px; color:#94a3b8; }
+  #lc-paste-chooser .lcp-preview { width:100%; aspect-ratio:16/9; background:#fff; border-radius:8px; overflow:hidden; margin-bottom:12px; display:flex; align-items:center; justify-content:center; border:1px solid rgba(148,163,184,.25); }
+  #lc-paste-chooser .lcp-preview img { width:100%; height:100%; object-fit:contain; display:block; }
+  #lc-paste-chooser .lcp-preview .lcp-flow { width:100%; height:100%; overflow:hidden; padding:10px 14px; box-sizing:border-box; color:#111; font-size:7px; line-height:1.25; background:#fff; }
+  #lc-paste-chooser .lcp-actions { display:flex; flex-direction:column; gap:6px; }
+  #lc-paste-chooser .lcp-actions button { display:flex; align-items:center; justify-content:space-between; width:100%; padding:9px 11px; border-radius:9px; border:1px solid rgba(148,163,184,.28);
+    background:#1a2230; color:#e8ecf3; font-size:13px; cursor:pointer; text-align:left; }
+  #lc-paste-chooser .lcp-actions button:hover { background:#223047; border-color:rgba(56,189,248,.55); }
+  #lc-paste-chooser .lcp-actions button.primary { background:#0e7490; border-color:#22d3ee; font-weight:700; }
+  #lc-paste-chooser .lcp-actions button.primary:hover { background:#0891b2; }
+  #lc-paste-chooser .lcp-actions button small { color:#94a3b8; font-weight:400; font-size:11px; }
+  #lc-paste-chooser .lcp-hint { margin-top:9px; font-size:11px; color:#64748b; }
+  `;
+  document.head.appendChild(st);
+}
+function closePasteChooser(canceled) {
+  const el = document.getElementById('lc-paste-chooser');
+  if (el) el.remove();
+  if (pendingPasteChooser) {
+    const p = pendingPasteChooser; pendingPasteChooser = null;
+    if (p.keyHandler) document.removeEventListener('keydown', p.keyHandler, true);
+    if (p.url) { try { URL.revokeObjectURL(p.url); } catch (_) {} }
+  }
+  if (canceled && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('已取消粘贴');
+}
+function openPasteChooser(cls, parts) {
+  closePasteChooser(false);
+  ensurePasteChooserCss();
+  const ext = cls.ext || {};
+  const isImgSlide = cls.kind === 'slide-image';
+  const isPptxFile = cls.kind === 'pptx-file';
+  const imgStd = isImgSlide && !!ext.stdSlide;
+  const hasEditable = cls.kind === 'ext-slide' && !!(parts && parts.html && parts.html.trim());
+  const box = document.createElement('div');
+  box.id = 'lc-paste-chooser'; box.dataset.editorChrome = '1'; box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-label', '粘贴为幻灯片');
+  const titleTxt = isImgSlide ? (imgStd ? '检测到 16:9 整页图片' : '检测到 16:9 图片（可能是整页截图）') : isPptxFile ? '检测到 PPTX 文件' : '检测到整页幻灯片（PowerPoint / WPS）';
+  const subTxt = isImgSlide ? `图片尺寸 ${ext.imgW || ''}×${ext.imgH || ''}${imgStd ? '' : ' · 可贴到当前页，或作为新页插入'}` : isPptxFile ? `文件：${escapeHtml(ext.name || '')}` : `${escapeHtml(ext.reason || '')}`;
+  box.innerHTML = `<div class="lcp-head"><span class="lcp-title">${titleTxt}</span><span class="lcp-sub">${subTxt}</span></div>
+    <div class="lcp-preview"></div><div class="lcp-actions"></div><div class="lcp-hint">Enter 选第一项 · Esc 取消（仅本次生效，不改写剪贴板）</div>`;
+  const prev = box.querySelector('.lcp-preview');
+  let url = '';
+  if (parts && parts.imgBlob) {
+    url = URL.createObjectURL(parts.imgBlob);
+    const im = document.createElement('img'); im.src = url; im.alt = '幻灯片预览'; prev.appendChild(im);
+  } else if (parts && parts.html && !isPptxFile) {
+    const flow = document.createElement('div'); flow.className = 'lcp-flow';
+    try {
+      const clean = cleanHtmlFragmentForPaste(parts.html, 12);
+      flow.innerHTML = clean.html || escapeHtml((parts.plain || '').slice(0, 600));
+    } catch (_) { flow.textContent = (parts && parts.plain || '').slice(0, 600); }
+    prev.appendChild(flow);
+  } else {
+    prev.innerHTML = '<span style="color:#64748b;font-size:12px">无可视预览</span>';
+  }
+  const actions = [];
+  const addBtn = (label, hint, clsName, fn, disabled) => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.innerHTML = `<span>${label}</span>${hint ? `<small>${hint}</small>` : ''}`;
+    if (clsName) b.className = clsName;
+    if (disabled) b.disabled = true; else b.addEventListener('click', async () => { closePasteChooser(false); try { await fn(); } catch (e) { if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('粘贴失败：' + (e && e.message || e)); } });
+    actions.push(b); box.querySelector('.lcp-actions').appendChild(b);
+  };
+  // Ordering = Enter default: std 16:9 slide image → new page primary; ambiguous 16:9 image
+  // (screenshots, selection renders like WPS 1768×1004) → "current page" primary so a plain
+  // browser image copy never hijacks the deck into an unwanted new page.
+  const curPageBtn = () => addBtn(isImgSlide ? '只贴到当前页（图片对象）' : '只贴到当前页',
+    isImgSlide ? '不新建页，作为可拖动图片对象放在当前页' : '按对象粘贴（不新建页）',
+    (isImgSlide && !imgStd) ? 'primary' : '', () => doPasteObjects(parts));
+  if (isImgSlide && !imgStd) curPageBtn();
+  if (hasEditable) addBtn('贴成新页（可编辑）', '文字/表格/图片保留为可编辑块', 'primary', () => pasteExternalSlideAsNewSlide(cls, parts));
+  if (isPptxFile) addBtn('解析 PPTX 为新页（下一轮支持）', '本轮请改从 WPS/PPT 复制整页', 'primary', () => {}, true);
+  if (!isPptxFile) addBtn('贴成新页（整页图片）', '版式 100% 保真、不可编辑文字', (isImgSlide && !imgStd) ? '' : (hasEditable ? '' : 'primary'), async () => {
+    if (parts && parts.imgBlob) return pasteImageAsSlide(parts.imgBlob, '粘贴的幻灯片');
+    if (cls.kind === 'ext-slide' && parts.html) {
+      // no bitmap on clipboard: render current cleaned html as a data-URL image? fall back to editable instead
+      if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板未带图片预览，已改用可编辑方式粘贴');
+      return pasteExternalSlideAsNewSlide(cls, parts);
+    }
+    return null;
+  }, !(parts && parts.imgBlob) && cls.kind !== 'ext-slide');
+  if (!isImgSlide && !isPptxFile) curPageBtn();
+  if (isImgSlide && imgStd) curPageBtn();
+  addBtn('取消', 'Esc', '', async () => { closePasteChooser(true); });
+  document.body.appendChild(box);
+  const keyHandler = (ev) => {
+    if (!document.getElementById('lc-paste-chooser')) { document.removeEventListener('keydown', keyHandler, true); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopImmediatePropagation(); closePasteChooser(true); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); ev.stopImmediatePropagation(); const b = actions.find((x) => !x.disabled); if (b) b.click(); }
+    else if (/^[1-9]$/.test(ev.key)) { const b = actions[Number(ev.key) - 1]; if (b && !b.disabled) { ev.preventDefault(); ev.stopImmediatePropagation(); b.click(); } }
+  };
+  document.addEventListener('keydown', keyHandler, true);
+  pendingPasteChooser = { keyHandler, url };
+  try { const b0 = actions.find((x) => !x.disabled); if (b0) b0.focus(); } catch (_) {}
+  return box;
+}
+
+// ---- top-level dispatcher: slide kinds first, else object pipeline ----
+async function doPasteParts(parts) {
+  if (!editing) return 0;
+  parts = parts || {};
+  const cls = classifyClipboardParts(parts);
+  let kind = cls.kind;
+  // Promote a 16:9 landscape image (no text/html) to a slide-image candidate → chooser.
+  if (kind === 'image' && parts.imgBlob && !parts.html && !(parts.plain || '').trim()) {
+    try {
+      const dims = await imageBlobDims(parts.imgBlob);
+      const ar = dims.w && dims.h ? dims.w / dims.h : 0;
+      if (dims.w >= 900 && ar >= 1.6 && ar <= 1.9) {
+        cls.kind = 'slide-image';
+        // Standard slide raster sizes (WPS 960×540, FHD/WQHD/UHD 16:9 renders): confidently a full slide.
+        const w = dims.w, h = dims.h;
+        const STD = [[960, 540], [1280, 720], [1366, 768], [1600, 900], [1920, 1080], [2048, 1152], [2560, 1440], [3840, 2160]];
+        const stdSlide = STD.some(([a, b]) => a === w && b === h) || (w >= 1280 && Math.abs(ar - 16 / 9) < 0.004);
+        cls.ext = { imgW: w, imgH: h, stdSlide, reason: `${w}×${h} · ${stdSlide ? '标准 16:9 整页' : '16:9 图片'}` };
+        try { URL.revokeObjectURL(dims.url); } catch (_) {}
+        kind = 'slide-image';
+      } else { try { URL.revokeObjectURL(dims.url); } catch (_) {} }
+    } catch (_) {}
+  }
+  lastClipPaste = { kind, at: Date.now(), reason: cls.ext ? cls.ext.reason : '' };
+  if (kind === 'lc-slide') {
+    const sid = pasteSlidePayloadAsNewSlide(cls.payload);
+    return sid ? 1 : 0;
+  }
+  if (kind === 'ext-slide' || kind === 'slide-image' || kind === 'pptx-file') {
+    openPasteChooser(cls, parts);
+    return 0;
+  }
+  if (kind === 'empty') return 0;
+  return doPasteObjects(parts);
+}
+
 // --- convenience ops shared by the Studio context menu / inspect panel ---------
 // Duplicate the selection: copy models, paste offset by a small delta, select the copy.
 function duplicateSelected() {
@@ -5203,7 +6119,7 @@ document.addEventListener('keydown', (e) => {
   // Studio overlays (command palette, shortcut sheet, export menu) own every
   // key while open. This listener was registered before studio.js, so stand
   // down here or Escape would exit edit mode underneath the open overlay.
-  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu, .lcs-ctx-menu.show')) return;
+  if (editing && document.querySelector('#lcs-palette.open, #lcs-help.open, #lc-studio .lcs-menu, .lcs-ctx-menu.show, #lc-paste-chooser')) return;
   const typing = e.target.isContentEditable ||
     /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '');
   const meta = e.metaKey || e.ctrlKey;
@@ -5315,6 +6231,11 @@ window.__lcDeckEditor = {
   showSlide, enterEdit, exitToPresent, slideStoreBySid, renderBlock, nextId,
   refreshNoteChips, pasteParts: doPasteParts,
   promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
+  copySlideToClipboard, copySlideAsImage, buildCopiedSlidePayload, buildOfficeSlideHtml, rasterizeSlideToPng,
+  classifyClipboardParts, detectExternalSlide, pasteSlidePayloadAsNewSlide, pasteExternalSlideAsNewSlide, pasteImageAsSlide,
+  openPasteChooser, closePasteChooser,
+  get clipboardSlidePayload() { return clipboardSlidePayload; },
+  get lastClipCopy() { return lastClipCopy; }, get lastClipPaste() { return lastClipPaste; },
   get store() { return store; }, get editIdx() { return editIdx; },
 };
 
@@ -5494,6 +6415,55 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(() => {
       getComputedStyle(probeNote).display);
     probeNote.remove();
     t('studio mounts its notes editor in the inspector', !!document.getElementById('lcs-notes'));
+
+    // --- clipboard v2: whole-slide copy/paste payloads, office html, external-slide sniffing ---
+    {
+      const s0 = liveSlides()[0];
+      const pay = buildCopiedSlidePayload(0);
+      t('clip: buildCopiedSlidePayload emits a kind:slide payload',
+        !!pay && pay.__lcDeckClipboard === 2 && pay.kind === 'slide' && typeof pay.html === 'string' && pay.html.length > 200,
+        pay ? `html=${pay.html.length} blocks=${(pay.blocks || []).length}` : 'null');
+      t('clip: serialized slide drops editor chrome and re-stamps data-sid',
+        !/edit-overlay|data-eid=|contenteditable/.test(pay.html) && /data-sid=/.test(pay.html));
+      const mk = '<!--lcdeck-slide:' + b64EncodeUtf8(JSON.stringify(pay)) + '-->';
+      const parsed = parseLcSlideMarker(mk);
+      t('clip: parseLcSlideMarker round-trips the base64 marker',
+        !!parsed && parsed.kind === 'slide' && parsed.title === pay.title);
+      t('clip: marker HTML classifies as lc-slide',
+        classifyClipboardParts({ html: mk }).kind === 'lc-slide');
+      const office = buildOfficeSlideHtml(s0);
+      t('clip: buildOfficeSlideHtml emits a 960×540pt abs-positioned snapshot',
+        /width:960pt/.test(office) && /height:540pt/.test(office) && /position:absolute/.test(office),
+        `len=${office.length}`);
+      t('clip: office html has no NaN geometry', !/NaN/.test(office));
+      const badFFm = /style="[^"]*font-family:"/.exec(office);
+      t('clip: office html font-family values do not break the style attribute',
+        !badFFm, badFFm ? office.slice(Math.max(0, badFFm.index - 60), badFFm.index + 80) : '');
+      const odoc = new DOMParser().parseFromString(office, 'text/html');
+      const oabs = Array.from(odoc.querySelectorAll('div')).filter((d) => d.style.position === 'absolute');
+      t('clip: DOMParser keeps every absolute box intact with positive pt sizes',
+        oabs.length >= 3 && oabs.every((d) => /pt$/.test(d.style.width) && parseFloat(d.style.width) > 0 && parseFloat(d.style.left) >= 0 && !/NaN/.test(d.getAttribute('style') || '')),
+        `parsed=${oabs.length}`);
+      t('clip: plain text classifies as plain-text', classifyClipboardParts({ plain: 'hello' }).kind === 'plain-text');
+      const fakePPT = '<html xmlns:p="urn:schemas-microsoft-com:office:powerpoint"><head><meta name="ProgId" content="PowerPoint.Slide"></head><body>' +
+        '<div style="position:relative;width:960pt;height:540pt">' +
+        '<div style="position:absolute;left:50pt;top:40pt;width:700pt;height:60pt;font-size:30pt">整页标题</div>' +
+        '<div style="position:absolute;left:50pt;top:150pt;width:700pt;height:60pt;font-size:18pt">正文对象</div>' +
+        '</div></body></html>';
+      const ext = detectExternalSlide({ html: fakePPT });
+      t('clip: PowerPoint/WPS slide HTML is sniffed as an external slide', !!ext && ext.isSlide === true && ext.shapes.length === 2,
+        ext && ext.reason);
+      const art = detectExternalSlide({ html: '<p>just a paragraph of text</p>' });
+      t('clip: ordinary body HTML is not mistaken for a slide', !art.isSlide);
+      const np0 = liveSlides().length;
+      const sidNew = pasteSlidePayloadAsNewSlide(pay);
+      t('clip: pasteSlidePayloadAsNewSlide appends a page with editable blocks',
+        !!sidNew && liveSlides().length === np0 + 1 && (slideStoreBySid(sidNew).blocks || []).length === (pay.blocks || []).length,
+        `pages=${liveSlides().length}`);
+      undo();
+      t('clip: one undo removes the pasted page', liveSlides().length === np0, `pages=${liveSlides().length}`);
+      showSlide(0);
+    }
   } catch (err) {
     t('suite ran without throwing', false, String(err && err.message || err));
   }

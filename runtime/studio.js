@@ -546,7 +546,7 @@
       const meta = el('div', 'lcs-thumb-meta');
       meta.innerHTML = `<span class="n">${String(i + 1).padStart(2, '0')}</span><span class="t">${escapeHtml(slideTitle(slide))}</span>`;
       const ops = el('div', 'lcs-thumb-ops');
-      ops.innerHTML = '<button data-op="dup" title="复制此页">⧉</button><button data-op="del" title="删除此页">✕</button>';
+      ops.innerHTML = '<button data-op="copyclip" title="复制此页到剪贴板（WPS / PPT）">⎘</button><button data-op="dup" title="复制此页">⧉</button><button data-op="del" title="删除此页">✕</button>';
       thumb.append(frame, meta, ops);
       thumb.addEventListener('click', (e) => {
         if (e.target.closest('[data-op]') || e.target.closest('.lcs-thumb-rename')) return;
@@ -557,6 +557,7 @@
         if (e.target.closest('[data-op]')) return;
         startThumbRename(thumb, slide, meta.querySelector('.t'));
       });
+      ops.querySelector('[data-op="copyclip"]').addEventListener('click', (e) => { e.stopPropagation(); copySlideToClipboard(i); });
       ops.querySelector('[data-op="dup"]').addEventListener('click', (e) => { e.stopPropagation(); duplicateSlide(i); });
       ops.querySelector('[data-op="del"]').addEventListener('click', (e) => { e.stopPropagation(); doDeleteSlide(i); });
       thumb.addEventListener('dragstart', (e) => {
@@ -1425,6 +1426,8 @@
     const cmds = [
       { kind: '动作', label: '新建幻灯片', run: () => { addSlide(); sync(); } },
       { kind: '动作', label: '复制当前页', run: () => { duplicateSlide(editIdx); sync(); } },
+      { kind: '动作', label: '复制当前页到剪贴板（粘贴到 WPS / PPT）', run: () => { copySlideToClipboard(editIdx); } },
+      { kind: '动作', label: '复制当前页为 PNG 图片到剪贴板', run: () => { copySlideAsImage(editIdx); } },
       { kind: '动作', label: '进入放映', run: () => exitToPresent() },
       { kind: '动作', label: '导出 standalone HTML', run: () => exportHtml() },
       { kind: '动作', label: '导出 edits JSON', run: () => exportJson() },
@@ -1563,6 +1566,7 @@
         { label: '重做', kbd: '⇧⌘Z', disabled: !canRedo(), run: () => redo() },
         'sep',
         { label: '复制当前页', kbd: '⌘D', run: () => duplicateSlide(editIdx) },
+        { label: '复制本页到剪贴板（WPS / PPT）', kbd: '⌘C', run: () => { copySlideToClipboard(editIdx); } },
         { label: '从本页放映', run: () => presentFromHere() },
         'sep',
         { label: '⇧ 全部提升本页（实验）', run: () => promoteAllOnSlide() },
@@ -1783,7 +1787,7 @@
             <dt>⌘A · ⌘D · Del</dt><dd>全选对象 / 复制选中对象（无选中时复制页）/ 删块或隐藏图形</dd>
             <dt>右键菜单</dt><dd>空白处与任意对象上均可右键：对齐、分布、等宽高、复位</dd>
             <dt>表格 ⊞ 与列线</dt><dd>拖 ⊞ 移动整表 / 单击选中整表；拖列边界调列宽</dd>
-            <dt>与 PPT/WPS 互粘</dt><dd>复制选中对象后可直接 ⌘V 到 PPT/WPS（文字框与表格可编辑）；从 PPT/网页复制后回画布 ⌘V 粘贴为可编辑文字/表格或图片（⌘V 不被内部块劫持）</dd>
+            <dt>与 PPT/WPS 互粘</dt><dd>选中对象 ⌘C → 粘到 PPT/WPS 为可编辑文字/表格/图片；<b>不选任何对象 ⌘C → 复制整页</b>（960×540pt 绝对布局 HTML + 纯文本 + longcarve 标记）。从 WPS/PPT 复制整页后回画布 ⌘V：识别为整页幻灯片并弹出选择（贴成新页·可编辑文字 / 贴成新页·整页图片 / 只贴到当前页）；识别结果与失败原因可在 window.__lcDeckEditor / toast 中查看</dd>
           </dl>
         </section>
       </div>

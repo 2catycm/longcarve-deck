@@ -72,6 +72,14 @@ async function main() {
   };
   await send('Runtime.enable');
   await send('Page.enable');
+  if (process.env.CDP_CLIP === '1') {
+    // Grant async clipboard read/write for this profile (used by the clipboard probes).
+    try {
+      await send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+      await send('Browser.setPermission', { permission: { name: 'clipboard-read' }, setting: 'granted' });
+      await send('Browser.setPermission', { permission: { name: 'clipboard-write' }, setting: 'granted' });
+    } catch (e) { console.log('[clip-grant]', e.message); }
+  }
   await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url });
   await sleep(1800);

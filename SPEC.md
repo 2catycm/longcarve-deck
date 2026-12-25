@@ -177,3 +177,21 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
 /文本框落点与原元素一致（±1px）；但缩放是提升当时的快照，换视口尺寸后不跟随重排。
 流动双栏页提升仍可能压到相邻块，要自由版式请用命名布局。
 旧工具栏的 `?promoteall=1` 开关保留作为兼容入口。
+
+## 整页复制粘贴契约（编辑器剪贴板子系统）
+
+编辑器支持「整页」粒度的剪贴板互通（README §3.3「整页幻灯片复制粘贴」有完整口味与阈值）：
+
+- **复制整页出去**：无选中按 `Cmd/Ctrl+C` 写 `text/html`（960pt×540pt 绝对定位 Office 快照，
+  `<!--lcdeck-slide:<base64>-->` 标记）+ `text/plain`（+ 可选 `image/png`）。自定义 MIME
+  `application/x-lcdeck-slide+json` 是 best-effort，失败必须回退标准口味，不得让整条写出失败。
+- **粘回自家整页**：识别 marker → 直接贴成新页（重排块 id、保留 title/layout/knobs/notes/自由块、
+  文字可编辑），一次撤销。导出/交付物不依赖剪贴板。
+- **粘外部整页**（PowerPoint/WPS 幻灯片 HTML，或 WPS 实机的 960×540 整页 PNG）：
+  先分类再弹 `#lc-paste-chooser`；标准 16:9 整页图片默认「贴成新页（整页图片）」，
+  非标准 16:9 图片（如 1768×1004 选区截图）默认「只贴到当前页」。
+- 新页统一带 `.lc-imported-slide`；thu-ppt 固定舞台保持 16:9 1280×720 舞台坐标系，
+  流式主题整页图片铺满整页（清 padding，不触发 fit-zoom）。`.pptx` 文件仅检测提示，下一轮解析。
+- 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
+  外部整页嗅探、贴新页 + 一次撤销）；CDP 探针 `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予
+  剪贴板权限做真实 `navigator.clipboard` 读写验证。

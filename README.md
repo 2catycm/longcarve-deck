@@ -338,6 +338,7 @@ inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌�
 | 微调位置 | `←↑→↓`（`Shift` 为 10px，屏幕像素） | 非打字、有可移动选中对象（优先于翻页）；立刻 `Ctrl+Z` 一次即可撤回整段连续微调 |
 | 复制一份对象 | `Cmd/Ctrl + D` | 有选中对象时复制对象本身（原生对象复制为偏移 +24px 的自由块副本，一次撤销全部撤净）；无选中时才复制整页 |
 | 复制 / 剪切 / 粘贴 | `Cmd/Ctrl + C` / `X` / `V` | 非打字、有选中对象/自由块；**支持跨应用与 PPT/WPS 互粘**（见下） |
+| 复制整页 / 贴成新页 | `Cmd/Ctrl + C`（**无选中**）→ 粘到 WPS/PPT 或粘回当新页 | 整页多 flavor（960×540pt Office HTML + 纯文本 + 标记）；外部整页/16:9 图片弹出粘贴选择器（见下「整页幻灯片复制粘贴」） |
 | 菜单/工具栏粘贴 | 右键「粘贴」或检查面板「粘贴 (⌘V)」 | 异步读系统剪贴板；浏览器限制读权限时请直接按 `Cmd/Ctrl + V` |
 | 删除/隐藏 | `Delete` / `Backspace` | 自由块删除；原生图片/无文字形状隐藏（可撤销）；含文字的框与表格不隐藏以保护内容 |
 | 格式刷 | 浮动栏/检查面板/右键菜单「格式刷」 | 刷一次自动退出；按住 `Alt` 连续刷；`Esc` 取消 |
@@ -357,6 +358,26 @@ inline_assets = false         # true = 构建时把 <img src="assets/…"> 嵌�
   4. 纯图片 Blob（截图、复制图片文件）：按原始宽高比插入，限制在舞台宽 56% / 高 68% 以内并屏幕居中，连续粘贴自动 20px 级联偏移。
 - **打字状态（双击改字、`input`/`textarea`）完全放行原生文本粘贴**，外部文字直接进光标处，不会误插浮动块。
 - **能力边界（诚实说明）**：PowerPoint 原生 SmartArt、组合矢量形状、动画/切换效果等私有对象模型不能经浏览器剪贴板 100% 无损互转——这类需求请走整页/工程级 **PPTX 导出**（`export_deck.mjs`）。
+
+#### 整页幻灯片复制粘贴（longcarve ⇄ WPS / PowerPoint）
+
+对象级桥之上还有一层**整页剪贴板子系统**：整页可复制出去贴进 WPS/PPT；WPS/PPT（或浏览器里复制的 16:9 整页截图）粘回编辑器时，识别为「整页幻灯片」并弹粘贴选择器，尽量保留文字可编辑。
+
+**复制整页出去**
+- 入口：**不选任何对象时按 `Cmd/Ctrl + C`**；右键空白处「复制本页到剪贴板（WPS / PPT）」；命令面板「复制当前页到剪贴板 / 复制当前页为 PNG 图片」；左栏缩略图 `⎘`；`__lcDeckEditor.copySlideToClipboard(i)` / `copySlideAsImage(i)`。
+- 多 flavor 写入：`navigator.clipboard.write(ClipboardItem)` 写 `text/html` + `text/plain` + 自定义 MIME `application/x-lcdeck-slide+json`（只在 `ClipboardItem.supports` 存在且允许时附带；写失败自动重试一次**不带**自定义 MIME 的标准口味；异步整条失败再回退隐藏 textarea + `execCommand('copy')`）。Chrome 读回时会丢弃自定义 MIME，没关系——`text/html` 开头带 `<!--lcdeck-slide:<base64>-->` 标记，粘回本编辑器可 100% 还原模型。
+- `text/html` 是 **960pt × 540pt 绝对定位的 Office 兼容快照**（`buildOfficeSlideHtml`：标题/段落/表格/图片/色块各一个 `position:absolute` 盒子、字号换算成 pt、字体族去双引号），粘进 WPS/PowerPoint 是可编辑文字框/表格/图片。
+- 可选位图：`copySlideAsImage` 用 Canvas 2D 近似重绘整页（1600×900 PNG）写 `image/png`，适合「只要外观」。
+- 整页粘贴记为一条历史，`Cmd/Ctrl + Z` 一次撤销。
+
+**粘贴整页进来**（`classifyClipboardParts` 顺序：自家 `lc-slide` → 对象 `lc-objects` → `pptx-file` → 外部 `ext-slide` → `html` → `plain-text` → `image`）
+- **自家整页**（marker / 自定义 MIME）：不弹选择器，直接贴成新页（重排块 id，保留 title/layout/knobs/notes 与自由块），文字继续可编辑；toast 带「撤销」。
+- **外部整页 HTML**（PowerPoint/WPS/网页版 PPT 的幻灯片复制：960×540pt / 720×405pt 等 16:9 框架 + ≥2 个绝对定位 shape、office 命名空间等，阈值见 `detectExternalSlide`）：弹**粘贴选择器** `#lc-paste-chooser`（Enter=第一项 / Esc 取消 / 数字键选）：① 贴成新页（可编辑）：按归一化几何摆成自由块，文字/表格/颜色字号加粗对齐保留，可用图片内联、不可达图片跳过并 toast；② 贴成新页（整页图片）：外观保真；③ 只贴到当前页：走对象级粘贴；④ 取消。
+- **16:9 图片（仅位图）**：按尺寸启发式识别。**标准整页尺寸**（960×540、1280×720、1366×768、1600×900、1920×1080、2048×1152、2560×1440、3840×2160）→ 选择器默认「贴成新页（整页图片）」，仍给「只贴到当前页（图片对象）」；**非标准 16:9**（如 WPS 画布内全选的 1768×1004 选区截图）→ 标题「检测到 16:9 图片（可能是整页截图）」，默认「只贴到当前页（图片对象）」，避免复制普通网页图片被劫持成新页。
+- **实机现实（重要）**：macOS 版 WPS 教育版复制的剪贴板**只有图片口味**（TIFF/PNG/JPEG 等，无 text/html、RTF、文件 URL）；缩略图 ⌘C = 960×540 PNG，画布内 ⌘A ⌘C = 约 1768×1004 的选区渲染。所以 WPS → longcarve 实际走 `image/png` + 尺寸启发式；HTML 嗅探主要对浏览器间复制 / Windows Office 有效。真实样本归档在 `longcarve-editor-ux/fixtures/wps-real/`。
+- **固定舞台与流式主题**：新页由 `createPastedSlideSkeleton` 生成；thu-ppt 固定舞台复制现有 `.stage-frame` 的内联 `--stage-scale/--stage-w/...`；流式主题（example）新页会清掉 padding 并保证整页图片铺满 16:9 而不触发 fit-zoom；落位后检测块屏幕矩形与画布矩形不一致会自动再校正一次。
+- **可诊断性**：`window.__lcDeckEditor` 暴露 `copySlideToClipboard / copySlideAsImage / buildCopiedSlidePayload / buildOfficeSlideHtml / rasterizeSlideToPng / classifyClipboardParts / detectExternalSlide / pasteSlidePayloadAsNewSlide / pasteExternalSlideAsNewSlide / pasteImageAsSlide / openPasteChooser / closePasteChooser / clipboardSlidePayload / lastClipCopy / lastClipPaste`；分类与失败原因写入 `lastClipPaste.reason` 并 toast。
+- **本轮未做**：`.pptx` 文件解析（选中即检测并给 disabled 提示，下一轮用 `DecompressionStream('deflate-raw')` 解 ZIP 读 `ppt/slides/slideN.xml`）、RTF 口味解析（只读取记录不解析）。
 
 ### 3.4 讲者备注
 
