@@ -219,7 +219,17 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   wrapper 追加 `border-radius`（ellipse `50%`；roundRect `rad=adj*min(p.w,p.h)` →
   `border-radius:(rad/w*100)%.3f / (rad/h*100)%.3f`）；fill 有 geom 时替换 `border-radius:2px`，无 geom 保持原
   markup；crop/flip/opacity 规则不变。解析字段由 `parsePptxBytes` 返回（无新增导出）；
-  `a:xfrm@rot` 旋转、`a:tile` 平铺、图片填充形状上的文字叠加、链接图片不做。
+  **预设 clip-path 几何与 a:gradFill**：`lcPptxGeomParse` 另支持 16 个常见预设（triangle/rtTriangle/diamond/
+  parallelogram/trapezoid/pentagon/hexagon/octagon/chevron/homePlate/rightArrow/leftArrow/upArrow/downArrow/plus/star5）
+  → `{prst}`，`flowChartDecision`→`diamond`、`flowChartTerminator`→`roundRect adj=0.5`；`lcGeomCss` 输出固定顶点的
+  `clip-path:polygon(…)`（百分号坐标），img wrapper 与 fill div 均适用；`rect`/未知仍返回 null。
+  `lcPptxGradFillParse(gradFill, theme)`：`a:gsLst/a:gs` pos clamp 0..100000 → 颜色（同一 color helper，alpha<5000
+  跳过）→ 升序；`a:lin@ang`(1/60000°) → `deg=(ang/60000+90) mod 360`（缺 a:lin → 90deg；`a:path` 径向按首末两色
+  90deg 近似）；≥2 色标 → `linear-gradient(<deg>deg, <c> <p>%, …)`，1 色标回退 `#RRGGBB`，0 色标为空。
+  应用：`p:bg/p:bgPr/a:gradFill` 整页背景（fixed-stage 写 `.stage-canvas`，流式主题写页节点）；`p:sp` 无文字无
+  solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且仅 gradFill 时写入 text 的 `bg`；
+  solidFill 优先级与旧 markup 不变。未做：`a:xfrm@rot`、`a:tile` 平铺、图片填充+文字叠加、外链图片、gradFill
+  alpha/径向精确渲染、未列预设（按矩形）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
@@ -253,6 +263,10 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `tools/pptx_fill_probe.json`（`tests/fixtures/clip_fill_fixture.pptx`，由 `tests/make_pptx_fill_fixture.py` 生成：
   roundRect/ellipse pic、p:sp blipFill+crop/flip/alphaModFix+roundRect、solidFill ellipse/rect/roundRect clamp、
   tile pic skipped / tile sp 回退、border-radius 百分比与 50%、计算样式、画布内、undo）；
+  `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
+  16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
+  透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
+  计算 clipPath/backgroundImage/borderRadius、画布内、undo）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。

@@ -6254,11 +6254,19 @@ function lcPptxXfrmOf(containerEl) {
   return lcPptxXfrmParse(xf);
 }
 function lcPptxR2(v) { return Math.round(v * 100) / 100; }
+// Common OOXML preset geometries approximated with clip-path polygons (default proportions).
+// flowChartDecision maps to diamond; flowChartTerminator maps to a stadium (roundRect adj 0.5).
+const LC_PPTX_CLIP_PRESETS = [
+  'triangle', 'rtTriangle', 'diamond', 'parallelogram', 'trapezoid', 'pentagon', 'hexagon', 'octagon',
+  'chevron', 'homePlate', 'rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'plus', 'star5',
+];
 function lcPptxGeomParse(spPr) {
   if (!spPr) return null;
   const pg = Array.from(spPr.children || []).find((c) => c.localName === 'prstGeom');
   if (!pg) return null;
-  const prst = pg.getAttribute('prst') || '';
+  let prst = pg.getAttribute('prst') || '';
+  if (prst === 'flowChartDecision') prst = 'diamond';
+  else if (prst === 'flowChartTerminator') return { prst: 'roundRect', adj: 0.5 };
   if (prst === 'ellipse') return { prst: 'ellipse' };
   if (prst === 'roundRect') {
     let n = 16667; // OOXML default adj
@@ -6270,7 +6278,46 @@ function lcPptxGeomParse(spPr) {
     const frac = Math.round((closed / 100000) * 10000) / 10000;
     if (frac > 0) return { prst: 'roundRect', adj: frac };
   }
-  return null; // rect / other presets → no geom (plain rectangle)
+  if (LC_PPTX_CLIP_PRESETS.indexOf(prst) >= 0) return { prst };
+  return null; // rect / unknown presets → no geom (plain rectangle)
+}
+// Linear gradient fill (a:gradFill). Angle: a:lin@ang is 1/60000 deg; CSS deg = (ang/60000 + 90) mod 360
+// (missing a:lin → 90deg). Radial a:path is approximated by the first→last colours at 90deg.
+// Returns { css, solid } (css = 'linear-gradient(<deg>deg, <c> <p>%, ...)' for >=2 valid stops,
+// solid = single-colour fallback for 1 stop) or null when no valid stop remains.
+function lcPptxGradFillParse(gradFill, theme) {
+  if (!gradFill) return null;
+  const kids = Array.from(gradFill.children || []);
+  const gsLst = kids.find((c) => c.localName === 'gsLst');
+  const stops = [];
+  if (gsLst) {
+    for (const gs of Array.from(gsLst.children || [])) {
+      if (gs.localName !== 'gs') continue;
+      const col = lcPptxColorFromFill(gs, theme); // alpha < 5000 (transparent) → '' → skipped
+      if (!col) continue;
+      let pos = parseFloat(gs.getAttribute('pos') || '0');
+      if (!isFinite(pos)) pos = 0;
+      pos = Math.max(0, Math.min(100000, pos));
+      stops.push({ c: col, p: pos, i: stops.length });
+    }
+  }
+  if (!stops.length) return null;
+  if (stops.length === 1) return { css: '', solid: stops[0].c };
+  stops.sort((a, b) => (a.p - b.p) || (a.i - b.i));
+  const lin = kids.find((c) => c.localName === 'lin');
+  const path = kids.find((c) => c.localName === 'path');
+  let list = stops, deg = 90;
+  if (lin) {
+    const ang = parseFloat(lin.getAttribute('ang') || '0') || 0;
+    let d = (ang / 60000 + 90) % 360;
+    if (d < 0) d += 360;
+    deg = Math.round(d * 100) / 100;
+  } else if (path) {
+    list = [{ c: stops[0].c, p: 0 }, { c: stops[stops.length - 1].c, p: 100000 }];
+  }
+  const pct = (p) => (Math.round(p / 10) / 100) + '%';
+  const css = `linear-gradient(${deg}deg, ${list.map((s) => `${s.c} ${pct(s.p)}`).join(', ')})`;
+  return { css, solid: '' };
 }
 // Shared a:blipFill parser for p:pic and p:sp picture fills. Returns
 // { unsupported:true } for a:tile without a:stretch, { src, crop, opacity } on success, null otherwise.
@@ -6342,6 +6389,10 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       if (w < 0.5 || h < 0.5) continue;
       const sf = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'solidFill') : null;
       const fillCol = lcPptxColorFromFill(sf, ctx.theme);
+      // a:gradFill (linear): used as text background when there is no solidFill, or as the fill of a
+      // no-text, no-solidFill, no-blipFill shape. solidFill keeps priority.
+      const gradEl = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'gradFill') : null;
+      const gradBgOf = () => { if (!gradEl) return ''; const g = lcPptxGradFillParse(gradEl, ctx.theme); return g ? (g.css || g.solid || '') : ''; };
       const txBody = Array.from(el.children || []).find((c) => c.localName === 'txBody');
       const nvSpPr = Array.from(el.children || []).find((c) => c.localName === 'nvSpPr');
       let isTitlePh = false;
@@ -6355,11 +6406,12 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const tb = lcPptxTxBodyInfo(txBody, ctx.theme, isTitlePh);
       const txt = (tb.text || '').trim();
       if (txt) {
+        const textBg = fillCol || gradBgOf();
         out.shapes.push({
           kind: 'text', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h),
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
-          font: tb.font || '', ...(fillCol ? { bg: fillCol } : {}), ...(isTitlePh ? { isTitle: true } : {}),
+          font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
         });
       } else {
         // p:sp picture fill (a:blipFill + a:stretch) when the shape has no text. tile-only blipFill is
@@ -6375,6 +6427,9 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           });
         } else if (fillCol) {
           out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}) });
+        } else {
+          const gb = gradBgOf();
+          if (gb) out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: gb, ...(geom ? { geom } : {}) });
         }
       }
       // empty shape (no text, no visible fill) → no block
@@ -6426,8 +6481,8 @@ async function lcPptxParseSlide(sdoc, ctx) {
         if (!col) {
           const grad = Array.from(bgPr.children || []).find((c) => c.localName === 'gradFill');
           if (grad) {
-            const gs = grad.getElementsByTagNameNS('*', 'gs')[0];
-            if (gs) col = lcPptxColorFromFill(gs, ctx.theme);
+            const g = lcPptxGradFillParse(grad, ctx.theme);
+            if (g) col = g.css || g.solid || '';
           }
         }
         if (col) out.bg = col;
@@ -6546,6 +6601,24 @@ async function parsePptxBytes(input) {
 // opts: { title, srcW, srcH, originX, originY, bg, reason, kind, flowHtml, batch }
 //   - batch:true → caller owns history/save/toast (returns {sid, blocks});
 //   - otherwise saves one history entry, shows the page, toasts with undo, returns sid.
+const LC_GEOM_POLY = {
+  triangle: '50% 0%, 100% 100%, 0% 100%',
+  rtTriangle: '0% 0%, 0% 100%, 100% 100%',
+  diamond: '50% 0%, 100% 50%, 50% 100%, 0% 50%',
+  parallelogram: '25% 0%, 100% 0%, 75% 100%, 0% 100%',
+  trapezoid: '25% 0%, 75% 0%, 100% 100%, 0% 100%',
+  pentagon: '50% 0%, 100% 38%, 82% 100%, 18% 100%, 0% 38%',
+  hexagon: '25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%',
+  octagon: '30% 0%, 70% 0%, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0% 70%, 0% 30%',
+  chevron: '0% 0%, 75% 0%, 100% 50%, 75% 100%, 0% 100%, 25% 50%',
+  homePlate: '0% 0%, 75% 0%, 100% 50%, 75% 100%, 0% 100%',
+  rightArrow: '0% 30%, 65% 30%, 65% 0%, 100% 50%, 65% 100%, 65% 70%, 0% 70%',
+  leftArrow: '100% 30%, 35% 30%, 35% 0%, 0% 50%, 35% 100%, 35% 70%, 100% 70%',
+  upArrow: '30% 100%, 30% 35%, 0% 35%, 50% 0%, 100% 35%, 70% 35%, 70% 100%',
+  downArrow: '30% 0%, 30% 65%, 0% 65%, 50% 100%, 100% 65%, 70% 65%, 70% 0%',
+  plus: '35% 0%, 65% 0%, 65% 35%, 100% 35%, 100% 65%, 65% 65%, 65% 100%, 35% 100%, 35% 65%, 0% 65%, 0% 35%, 35% 35%',
+  star5: '50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%',
+};
 function lcGeomCss(geom, w, h) {
   if (!geom || typeof geom !== 'object') return '';
   if (geom.prst === 'ellipse') return 'border-radius:50%;';
@@ -6556,7 +6629,9 @@ function lcGeomCss(geom, w, h) {
       const rad = adj * Math.min(w0, h0);
       return `border-radius:${(rad / w0 * 100).toFixed(3)}% / ${(rad / h0 * 100).toFixed(3)}%;`;
     }
+    return '';
   }
+  if (Object.prototype.hasOwnProperty.call(LC_GEOM_POLY, geom.prst)) return `clip-path:polygon(${LC_GEOM_POLY[geom.prst]});`;
   return '';
 }
 async function pasteShapeListAsNewSlide(shapes, opts) {
@@ -8037,6 +8112,173 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted fill/geometry fixture page', liveSlides().length === npF, `pages=${liveSlides().length}`);
           showSlide(0);
         }
+
+        // — PPTX preset clip-path geometry + a:gradFill (sorted stops, angle 0/90/270, schemeClr,
+        //   single-stop fallback, transparent stops skipped, radial a:path approx) —
+        try {
+          const ggXf = (x, y, w, h) => `<a:xfrm><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const ggGeom = (k, adj) => k === 'roundRect' && adj != null
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : `<a:prstGeom prst="${k || 'rect'}"><a:avLst/></a:prstGeom>`;
+          const ggGs = (pos, body) => `<a:gs pos="${pos}">${body}</a:gs>`;
+          const ggGrad = (stops, tail) => `<a:gradFill><a:gsLst>${stops}</a:gsLst>${tail || ''}</a:gradFill>`;
+          const ggSolid = (c) => `<a:solidFill><a:srgbClr val="${c}"/></a:solidFill>`;
+          const ggLin = (ang) => `<a:lin ang="${ang}" scaled="1"/>`;
+          const ggSp = (id, x, y, w, h, fill, o) => {
+            o = o || {};
+            return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="S${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${ggXf(x, y, w, h)}${ggGeom(o.geom, o.adj)}${fill || ''}</p:spPr>${o.txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"/><a:t>${o.txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          };
+          const ggPic = (id, x, y, w, h, o) => {
+            o = o || {};
+            return `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="P${id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${ggXf(x, y, w, h)}${ggGeom(o.geom, o.adj)}</p:spPr></p:pic>`;
+          };
+          const GG_POLY = {
+            triangle: '50% 0%, 100% 100%, 0% 100%',
+            rtTriangle: '0% 0%, 0% 100%, 100% 100%',
+            diamond: '50% 0%, 100% 50%, 50% 100%, 0% 50%',
+            parallelogram: '25% 0%, 100% 0%, 75% 100%, 0% 100%',
+            trapezoid: '25% 0%, 75% 0%, 100% 100%, 0% 100%',
+            pentagon: '50% 0%, 100% 38%, 82% 100%, 18% 100%, 0% 38%',
+            hexagon: '25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%',
+            octagon: '30% 0%, 70% 0%, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0% 70%, 0% 30%',
+            chevron: '0% 0%, 75% 0%, 100% 50%, 75% 100%, 0% 100%, 25% 50%',
+            homePlate: '0% 0%, 75% 0%, 100% 50%, 75% 100%, 0% 100%',
+            rightArrow: '0% 30%, 65% 30%, 65% 0%, 100% 50%, 65% 100%, 65% 70%, 0% 70%',
+            leftArrow: '100% 30%, 35% 30%, 35% 0%, 0% 50%, 35% 100%, 35% 70%, 100% 70%',
+            upArrow: '30% 100%, 30% 35%, 0% 35%, 50% 0%, 100% 35%, 70% 35%, 70% 100%',
+            downArrow: '30% 0%, 30% 65%, 0% 65%, 50% 100%, 100% 65%, 70% 65%, 70% 0%',
+            plus: '35% 0%, 65% 0%, 65% 35%, 100% 35%, 100% 65%, 65% 65%, 65% 100%, 35% 100%, 35% 65%, 0% 65%, 0% 35%, 35% 35%',
+            star5: '50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%',
+          };
+          const GG_P = Object.keys(GG_POLY);
+          const ggBg = '<p:bg><p:bgPr>' + ggGrad(ggGs(100000, '<a:srgbClr val="112233"/>') + ggGs(0, '<a:srgbClr val="AABBCC"/>'), ggLin(5400000)) + '</p:bgPr></p:bg>';
+          const ggSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld>' + ggBg + '<p:spTree>'
+            + GG_P.map((p, i) => ggSp(2 + i, 10 + i * 50, 20, 40, 30, ggSolid('3366CC'), { geom: p })).join('')
+            + ggSp(20, 10, 80, 80, 50, ggSolid('2E7D32'), { geom: 'flowChartDecision' })
+            + ggSp(21, 100, 80, 80, 50, ggSolid('6A1B9A'), { geom: 'flowChartTerminator' })
+            + ggPic(22, 190, 80, 80, 50, { geom: 'hexagon' })
+            + ggSp(23, 280, 80, 80, 50, ggGrad(ggGs(100000, '<a:srgbClr val="223344"/>') + ggGs(0, '<a:schemeClr val="accent1"/>'), ggLin(5400000)), { geom: 'ellipse' })
+            + ggSp(24, 370, 80, 80, 50, ggGrad(ggGs(0, '<a:srgbClr val="00FF00"/>') + ggGs(60000, '<a:srgbClr val="FF0000"/>'), ggLin(16200000)))
+            + ggSp(25, 460, 80, 80, 50, ggGrad(ggGs(0, '<a:srgbClr val="445566"/>'), ggLin(0)))
+            + ggSp(26, 550, 80, 80, 50, ggGrad(ggGs(0, '<a:srgbClr val="ABCDEF"/>') + ggGs(50000, '<a:srgbClr val="000000"><a:alpha val="1000"/></a:srgbClr>') + ggGs(100000, '<a:srgbClr val="123456"/>'), ggLin(0)))
+            + ggSp(27, 10, 150, 150, 60, ggGrad(ggGs(0, '<a:srgbClr val="FFCC00"/>') + ggGs(100000, '<a:srgbClr val="CC3300"/>'), ggLin(0)), { txt: '渐变底' })
+            + ggSp(28, 170, 150, 150, 60, ggSolid('EEEEEE'), { txt: '纯色底' })
+            + ggSp(29, 330, 150, 150, 60, ggSolid('AABBCC'))
+            + ggSp(30, 490, 150, 150, 60, ggGrad(ggGs(0, '<a:srgbClr val="112233"/>') + ggGs(50000, '<a:srgbClr val="FFFFFF"/>') + ggGs(100000, '<a:srgbClr val="998877"/>'), '<a:path path="circle"/>'))
+            + ggSp(31, 650, 150, 150, 60, ggSolid('22AA66') + ggGrad(ggGs(0, '<a:srgbClr val="FF00FF"/>') + ggGs(100000, '<a:srgbClr val="00FFFF"/>'), ggLin(0)))
+            + ggPic(32, 10, 230, 150, 60)
+            + ggSp(33, 170, 230, 150, 60, ggGrad(ggGs(0, '<a:srgbClr val="FFFFFF"/>') + ggGs(100000, '<a:srgbClr val="000000"/>'), ggLin(0)), { geom: 'roundRect', adj: 25000 })
+            + ggSp(34, 330, 230, 150, 60, ggGrad(ggGs(0, '<a:srgbClr val="FFFFFF"/>') + ggGs(100000, '<a:srgbClr val="000000"/>'), ggLin(0)), { geom: 'triangle' })
+            + ggSp(35, 490, 230, 150, 60, '', { txt: '普通文本' })
+            + ggSp(36, 650, 230, 150, 60, ggGrad(ggGs(0, '<a:srgbClr val="112233"><a:alpha val="1000"/></a:srgbClr>') + ggGs(100000, '<a:srgbClr val="445566"><a:alpha val="1000"/></a:srgbClr>'), ggLin(0)))
+            + ggSp(37, 810, 230, 60, 60, ggSolid('3366CC'), { geom: 'ellipse' })
+            + ggPic(38, 810, 300, 120, 60, { geom: 'roundRect', adj: 25000 })
+            + '</p:spTree></p:cSld></p:sld>';
+          const ggPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const ggPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const ggSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const ggTheme = '<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements><a:clrScheme name="T"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme></a:themeElements></a:theme>';
+          const ggPptx = zipStore([
+            ['ppt/presentation.xml', ggPres], ['ppt/_rels/presentation.xml.rels', ggPresRels],
+            ['ppt/slides/slide1.xml', ggSlide], ['ppt/slides/_rels/slide1.xml.rels', ggSlideRels],
+            ['ppt/theme/theme1.xml', ggTheme], ['ppt/media/quad.png', png1x1],
+          ]);
+          const ggParsed = await parsePptxBytes(ggPptx);
+          const ggS0 = ggParsed.slides[0] || {};
+          const ggSl = ggS0.shapes || [];
+          const ggImgs = ggSl.filter((x) => x.kind === 'img');
+          const ggFills = ggSl.filter((x) => x.kind === 'fill');
+          const ggTexts = ggSl.filter((x) => x.kind === 'text');
+          const ggPresetsOk = GG_P.every((p, i) => {
+            const s = ggFills[i] || {};
+            return !!s.geom && s.geom.prst === p && Object.keys(s.geom).length === 1 && s.bg === '#3366CC';
+          });
+          const ggFD = ggFills.find((x) => x.bg === '#2E7D32') || {};
+          const ggFT = ggFills.find((x) => x.bg === '#6A1B9A') || {};
+          const ggHexPic = ggImgs.find((x) => !!x.geom) || {};
+          const ggRectCtl = ggFills.find((x) => x.bg === '#AABBCC') || {};
+          const ggPlainPic = ggImgs.find((x) => !('geom' in x)) || {};
+          t('clip: PPTX prstGeom maps 16 common presets to {prst} clip-path geoms (rect/unknown stays null)',
+            ggPresetsOk && GG_P.length === 16 && GG_P.every((p) => lcGeomCss({ prst: p }, 100, 70) === `clip-path:polygon(${GG_POLY[p]});`)
+              && lcGeomCss({ prst: 'rect' }, 100, 70) === '' && lcGeomCss({ prst: 'unknownShape' }, 100, 70) === ''
+              && lcPptxGeomParse(null) === null,
+            JSON.stringify(ggFills.slice(0, 2).map((x) => x.geom)));
+          t('clip: flowChartDecision→diamond, flowChartTerminator→roundRect adj 0.5; p:pic carries preset geom',
+            !!ggFD.geom && ggFD.geom.prst === 'diamond' && Object.keys(ggFD.geom).length === 1
+              && !!ggFT.geom && ggFT.geom.prst === 'roundRect' && ggFT.geom.adj === 0.5
+              && !!ggHexPic.geom && ggHexPic.geom.prst === 'hexagon' && ggHexPic.kind === 'img'
+              && !('geom' in ggRectCtl) && !('geom' in ggPlainPic) && ggImgs.length === 3 && ggTexts.length === 3,
+            JSON.stringify({ fd: ggFD.geom, ft: ggFT.geom, pic: ggHexPic.geom, imgs: ggImgs.length, texts: ggTexts.length }));
+          const ggFillOf = (bg) => ggFills.find((x) => x.bg === bg) || {};
+          const ggG23 = ggFills.find((x) => !!x.geom && x.geom.prst === 'ellipse' && /linear-gradient/.test(x.bg || '')) || {};
+          const ggG24 = ggFillOf('linear-gradient(0deg, #00FF00 0%, #FF0000 60%)');
+          const ggG25 = ggFillOf('#445566');
+          const ggG26 = ggFillOf('linear-gradient(90deg, #ABCDEF 0%, #123456 100%)');
+          const ggG30 = ggFillOf('linear-gradient(90deg, #112233 0%, #998877 100%)');
+          const ggG31 = ggFillOf('#22AA66');
+          t('clip: slide background gradFill sorts stops and maps ang=90° → 180deg linear-gradient',
+            ggS0.bg === 'linear-gradient(180deg, #AABBCC 0%, #112233 100%)', String(ggS0.bg));
+          t('clip: gradFill stops sort, schemeClr resolves, ang 90°/270°/0° → 180deg/0deg/90deg, single-stop falls back to solid',
+            ggG23.bg === 'linear-gradient(180deg, #4472C4 0%, #223344 100%)'
+              && !!ggG24.bg && !!ggG25.bg && !!ggG26.bg && !!ggG30.bg && !!ggG31.bg
+              && ggFills.filter((x) => x.bg === '#445566').length === 1
+              && !ggFills.some((x) => /#FFFFFF/.test(x.bg || '') && /#998877/.test(x.bg || '')),
+            JSON.stringify([ggG23.bg, ggG24.bg, ggG26.bg, ggG30.bg]));
+          const ggT27 = ggTexts.find((x) => x.text === '渐变底') || {};
+          const ggT28 = ggTexts.find((x) => x.text === '纯色底') || {};
+          const ggT35 = ggTexts.find((x) => x.text === '普通文本') || {};
+          t('clip: text shape uses gradFill as bg only without solidFill; solidFill keeps priority; plain text has no bg',
+            ggT27.bg === 'linear-gradient(90deg, #FFCC00 0%, #CC3300 100%)' && ggT28.bg === '#EEEEEE' && !('bg' in ggT35),
+            JSON.stringify([ggT27.bg, ggT28.bg]));
+          const npGG = liveSlides().length;
+          const sidGG = await pastePptxSlideAsNewSlide(ggParsed, 0);
+          const ggBlocks = sidGG ? (slideStoreBySid(sidGG).blocks || []) : [];
+          const ggEl = liveSlides().find((s) => sidOf(s) === sidGG);
+          const ggHas = (re) => ggBlocks.some((b) => re.test(b.content || ''));
+          t('clip: pasted clip-path presets render polygon CSS on fills and on the img wrapper',
+            ggBlocks.length === 34 && liveSlides().length === npGG + 1 && ggEl
+              && GG_P.every((p) => ggBlocks.some((b) => (b.content || '') === `<div style="width:100%;height:100%;background:#3366CC;clip-path:polygon(${GG_POLY[p]});"></div>`))
+              && ggHas(/^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;clip-path:polygon\(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%\);"><img src="data:image\/png/),
+            `blocks=${ggBlocks.length} pages=${liveSlides().length}`);
+          t('clip: pasted gradFill fills combine gradient background with clip-path / border-radius; solidFill markup unchanged',
+            ggBlocks.some((b) => (b.content || '') === `<div style="width:100%;height:100%;background:${'linear-gradient(90deg, #FFFFFF 0%, #000000 100%)'};border-radius:10.000% / 25.000%;"></div>`)
+              && ggBlocks.some((b) => (b.content || '') === `${'<div style="width:100%;height:100%;background:linear-gradient(90deg, #FFFFFF 0%, #000000 100%);clip-path:polygon(50% 0%, 100% 100%, 0% 100%);"></div>'}`)
+              && ggBlocks.some((b) => (b.content || '') === `<div style="width:100%;height:100%;background:${'linear-gradient(180deg, #4472C4 0%, #223344 100%)'};border-radius:50%;"></div>`)
+              && ggBlocks.some((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#AABBCC;border-radius:2px"></div>')
+              && ggBlocks.some((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#22AA66;border-radius:2px"></div>')
+              && ggBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1
+              && ggBlocks.some((b) => /;background:linear-gradient\(90deg, #FFCC00 0%, #CC3300 100%\);text-align:left;">/.test(b.content || '')),
+            `blocks=${ggBlocks.length}`);
+          let ggDomOk = false, ggIn = false;
+          if (ggEl) {
+            try {
+              const triB = ggBlocks.find((b) => /clip-path:polygon\(50% 0%, 100% 100%, 0% 100%\)/.test(b.content || '') && /background:#3366CC/.test(b.content || '')) || {};
+              const triBe = triB.id ? ggEl.querySelector(`.edit-block[data-bid="${triB.id}"]`) : null;
+              const triDiv = triBe && triBe.querySelector('div[style*="clip-path"]');
+              const triCp = triDiv ? getComputedStyle(triDiv).clipPath : '';
+              const hexB = ggBlocks.find((b) => /^<div style="position:relative;.*clip-path:polygon\(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%\)/.test(b.content || '')) || {};
+              const hexBe = hexB.id ? ggEl.querySelector(`.edit-block[data-bid="${hexB.id}"]`) : null;
+              const hexWrap = hexBe && hexBe.querySelector('div[style*="position:relative"]');
+              const hexCp = hexWrap ? getComputedStyle(hexWrap).clipPath : '';
+              const hexBr = hexWrap ? getComputedStyle(hexWrap).borderTopLeftRadius : '';
+              const cvGG = ggEl.querySelector('.stage-canvas') || ggEl;
+              const bgImg = getComputedStyle(cvGG).backgroundImage || '';
+              ggDomOk = /^polygon\(/.test(triCp) && triCp !== 'none' && /^polygon\(/.test(hexCp) && hexCp !== 'none' && (!hexBr || hexBr === '0px');
+              const srGG = slideCanvasScreenRect(ggEl);
+              ggIn = ggBlocks.every((b) => {
+                const be = ggEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
+                if (!be) return false;
+                const r = screenRectOf(be);
+                return r.w > 0 && r.h > 0 && r.x >= srGG.x - 8 && r.y >= srGG.y - 8 && r.x + r.w <= srGG.x + srGG.w + 8 && r.y + r.h <= srGG.y + srGG.h + 10;
+              });
+              ggDomOk = ggDomOk && (/linear-gradient/.test(bgImg) || /linear-gradient/.test(ggEl.style.background || ''));
+            } catch (_) {}
+          }
+          t('clip: grad/clip DOM has computed polygon clip-path on wrapper and fill, gradient background applied; blocks inside canvas', ggDomOk && ggIn);
+          undo();
+          t('clip: one undo removes the pasted grad/clip fixture page', liveSlides().length === npGG, `pages=${liveSlides().length}`);
+          showSlide(0);
+        } catch (e) { t('clip: grad/clip fixture selftest block', false, String(e)); }
 
 
         // object-level copy HTML must keep style attributes intact when the computed font stack has quotes
