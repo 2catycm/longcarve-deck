@@ -8,7 +8,7 @@
 // steps.json: [{"key":"e"},{"eval":"..."},{"wait":500},{"shot":"edit"},{"click":"[data-x]"}]
 // Each step object supports ONE of: key, eval, wait, shot, click, mouse.
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -128,4 +128,11 @@ async function main() {
   else console.log('[page errors] none');
 }
 main().catch((e) => { console.error('FAIL', e.message); process.exitCode = 1; })
-  .finally(() => { try { ws?.close(); } catch (_) {} try { chrome.kill('SIGKILL'); } catch (_) {} process.exit(process.exitCode || 0); });
+  .finally(() => {
+    try { ws?.close(); } catch (_) {}
+    try { chrome.kill('SIGKILL'); } catch (_) {}
+    // Each run creates a fresh ~10-30 MB Chrome profile under tmpdir; leaving hundreds behind
+    // fills the disk on long-running cron loops. Remove it unless explicitly debugging.
+    if (process.env.CDP_KEEP_PROFILE !== '1') { try { rmSync(profile, { recursive: true, force: true }); } catch (_) {} }
+    process.exit(process.exitCode || 0);
+  });
