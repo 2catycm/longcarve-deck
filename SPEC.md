@@ -307,8 +307,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `lcPptxGradFillParse(gradFill, theme)`：`a:gsLst/a:gs` pos clamp 0..100000 → 颜色（`srgbClr`/`schemeClr`/
   `sysClr`/`prstClr`）→ 升序。渐变色标 alpha（`a:alpha@val`，1/1000%）：缺省/非法/NaN 视为 100000，夹到 0..100000；
   <5000 跳过；alpha=100000 输出 `#RRGGBB`（旧格式）；5000..99999 输出 `rgba(R, G, B, A)`（R/G/B 整数、逗号后空格，
-  `A=Math.round(alpha*1000)/1000` 去尾零，如 `rgba(255, 0, 0, 0.5)`；99999 四舍五入为 `1`）；非渐变调用保持旧规则
-  （仅 `srgbClr` alpha<5000 跳过，其余颜色忽略 alpha）。`a:lin@ang`(1/60000°) 优先于 `a:path` →
+  `A=Math.round(alpha*1000)/1000` 去尾零，如 `rgba(255, 0, 0, 0.5)`；99999 四舍五入为 `1`）。
+  `solidFill` 的 `a:alpha` 与渐变色标共用同一规则（见下方「纯色填充半透明」）。`a:lin@ang`(1/60000°) 优先于 `a:path` →
   `deg=(ang/60000+90) mod 360`（缺 a:lin 且无 a:path 默认 90deg；a:lin@ang 缺省 0 → 90deg）；
   `a:path path="circle"` → `radial-gradient(circle at <cx>% <cy>%, <全部色标>)`；`path="rect"` →
   `radial-gradient(ellipse farthest-side at <cx>% <cy>%, <全部色标>)`（矩形径向按 CSS ellipse 椭圆近似，不是精确 rect 距离场）；
@@ -326,6 +326,26 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `buildOfficeSlideHtml` 的 960×540pt 包装层取 canvas 的 computed `backgroundImage`：含 `gradient(` 且无引号/反斜杠/`url(` 时
   在原 `background-color` 后追加 `background-image:<computed>;`，无渐变时包装层 markup 逐字节不变。未做：`a:tile`
   平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、未列预设（按矩形）。
+  **纯色填充半透明（solidFill/a:alpha）**：`lcPptxColorFromFill` 统一处理 `srgbClr`/`schemeClr`/`sysClr`/`prstClr`
+  的 `a:alpha@val`（1/1000%）：缺省/非法/NaN → 100000，夹到 0..100000；<5000 返回 `''`（透明跳过）；100000 →
+  `#RRGGBB`（旧格式逐字节一致）；5000..99999 → `rgba(R, G, B, A)`（R/G/B 整数、逗号后空格，
+  A=`Math.round(alpha*1000)/1000` 去尾零；99999 四舍五入为 `1`）。覆盖：`p:sp` 无文字 fill 块、文字 shape 背景
+  （`blipFill` 缺失 rel/不可解码等无效/不支持时回退 solidFill，solidFill 优先于 gradFill）、`p:bg/p:bgPr/a:solidFill`、
+  `p:bg/p:bgRef`、表格 `tcPr/a:solidFill` 单元格底色、`lnB/a:solidFill` 边框、文字 run 颜色（`rPr/a:solidFill`）；
+  无 alpha/alpha=100000 输出与旧 markup 逐字节一致。`<5000`：无文字 shape 不产生块；有文字 shape 保留文本但无背景；
+  表格底色省略、边框走旧默认 `#d0d5dd` 回退。渲染链路：页面背景（fixed-stage `.stage-canvas` / 流式页节点）、fill 块、
+  文字底/字色、表格单元格底色/边框/字色全部保留 rgba 字符串；DOM computed、对象复制 payload/external HTML、
+  `buildOfficeSlideHtml` 保留 rgba；`renderBlock` 重渲染幂等、整页重贴与 undo 不丢。Office HTML：free block 的
+  rgba `background`/`color` 经 `cleanInlineCss` 保留；`allowBackground=true` 额外放行 0<alpha<1 的
+  `border-bottom`/`border-bottom-color: … rgba(...)`（无 alpha 旧输出不变）；960×540pt 包装层继续写 canvas computed
+  `background-color`（纯色 rgba 页背景即 `rgba(...)`），无渐变时 markup 逐字节不变。夹具
+  `tests/fixtures/clip_solid_alpha_fixture.pptx`（`python3 tests/make_pptx_solid_alpha_fixture.py` 生成：
+  srgb/scheme/sys/prst solidFill alpha、100000/无 alpha/非法/缺失 val/越界 clamp/4999 跳过/99999·12345 舍入、
+  坏 blipFill 回退、solidFill 胜 gradFill、文字底/字色、表格底色/lnB 边框/字色、opaque 对照、bgPr/bgRef 页背景）；
+  探针 `tools/pptx_solid_alpha_probe.json`。未做/边界：`a:avLst` 自定义参数（roundRect adj 除外）与 `custGeom`
+  不解析；solidFill 的 lumMod/lumOff/tint/shade/hueMod/satMod 等颜色变换忽略（仅 alpha 生效）；表格只解析 `lnB`
+  边框（lnT/lnL/lnR/斜线不还原）；`p:bg` 仍仅 bgPr/solidFill（或 bgPr/gradFill 见上）与 bgRef 纯色/渐变，bgPr
+  图片背景不解析。
   **`a:xfrm@rot` 形状旋转与 `p:grpSp` 组旋转/翻转传播**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针，→
   `lcNormRotDeg`：`%360` 到 `[0,360)`，round2，非法/缺省/0/整圈→0）与 `flipH/flipV`（布尔）；`p:sp`（text /
   img 含 tile / fill）、`p:pic`、`p:graphicFrame`(table) payload 仅 `rot>0` 写 `rot`、仅 true 写
@@ -437,6 +457,10 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
   透明色标跳过/径向 circle 保留全部色标、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
   计算 clipPath/backgroundImage/borderRadius、画布内、undo）；
+  `tools/pptx_solid_alpha_probe.json`（`tests/fixtures/clip_solid_alpha_fixture.pptx`，由 `tests/make_pptx_solid_alpha_fixture.py` 生成：
+  srgb/scheme/sys/prst solidFill alpha、100000/无 alpha/非法/缺失 val/越界 clamp/4999 跳过/99999·12345 舍入、坏 blipFill 回退、
+  solidFill 胜 gradFill、文字底/字色、表格底色/lnB 边框/字色、opaque 对照、bgPr/bgRef 页背景；parse/paste 22 blocks/
+  DOM computed/Office HTML/undo；selftest 同步覆盖重渲染幂等、对象复制 payload/外部 HTML、重贴与 undo）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。

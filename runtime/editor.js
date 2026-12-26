@@ -4570,6 +4570,16 @@ function lcSafeInlineBackground(v) {
   if (/^(?:rgb|rgba)\([0-9.,%\s/+\-]+\)$/i.test(v)) return true;
   return /^(?:linear|radial)-gradient\([^;]*\)$/i.test(v);
 }
+// Only alpha borders (0 < alpha < 1) are carried into Office free-block CSS; opaque/no-alpha
+// border declarations keep the exact legacy behavior (stripped from Office free-block markup).
+function lcSafeAlphaBorder(v) {
+  const s = String(v || '').trim();
+  if (!s || /url\s*\(|["'\\]|[{}<>]|expression\s*\(|javascript:/i.test(s)) return false;
+  const m = /^(?:[0-9.]+(?:px|pt)?\s+(?:solid|dashed|dotted)\s+)?rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9]*\.?[0-9]+)\s*\)$/i.exec(s);
+  if (!m) return false;
+  const a = parseFloat(m[1]);
+  return isFinite(a) && a > 0 && a < 1;
+}
 function cleanInlineCss(styleText, keepFontSize, allowBackground) {
   if (!styleText) return '';
   const out = [];
@@ -4587,6 +4597,8 @@ function cleanInlineCss(styleText, keepFontSize, allowBackground) {
       else return;
       out.push(k + ':' + v);
     } else if (k === 'background' && allowBackground && lcSafeInlineBackground(v)) {
+      out.push(k + ':' + v);
+    } else if (allowBackground && (k === 'border-bottom' || k === 'border-bottom-color') && lcSafeAlphaBorder(v)) {
       out.push(k + ':' + v);
     } else if (CLIP_STYLE_PROPS.has(k)) {
       out.push(k + ':' + v);
@@ -4720,13 +4732,28 @@ function nativeTableToCleanHtml(tbl) {
   clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
   const cs0 = getComputedStyle(tbl);
   const fsPt = Math.max(8, Math.min(36, Math.round((parseFloat(cs0.fontSize) || 16) * 0.75)));
-  Array.from(clone.querySelectorAll('tr')).forEach((tr) => {
-    Array.from(tr.children).forEach((td) => {
+  const alphaCss = (v) => /^rgba\(/i.test(v || '') && !/,\s*0(?:\.0+)?\s*\)$/.test(v || '');
+  const liveRows = Array.from(tbl.querySelectorAll('tr'));
+  Array.from(clone.querySelectorAll('tr')).forEach((tr, ri) => {
+    const liveTr = liveRows[ri];
+    Array.from(tr.children).forEach((td, ci) => {
       if (!/^(TD|TH)$/i.test(td.tagName)) return;
       const scs = getComputedStyle(td);
+      const liveTd = liveTr && liveTr.children[ci];
+      const lcs = liveTd ? getComputedStyle(liveTd) : null;
       let st = `border:1px solid #c2c8d0;padding:5px 9px;font-size:${fsPt}pt;line-height:1.3;color:${scs.color};`;
       if (td.tagName === 'TH' || scs.fontWeight >= 600 || parseInt(scs.fontWeight, 10) >= 600) st += 'font-weight:700;';
       if (scs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)|transparent/.test(scs.backgroundColor)) st += `background-color:${scs.backgroundColor};`;
+      // The cloned cells are detached, so computed styles are empty there. For alpha-only PPTX
+      // solidFill values read the live source cell: rgba bg → background-color, lnB alpha border
+      // → border-bottom-color, alpha run color → color. Opaque/no-alpha tables keep exact legacy
+      // markup (default border:#c2c8d0, no added background/border/color overrides).
+      const liveBg = lcs ? (lcs.backgroundColor || '') : '';
+      if (alphaCss(liveBg) && !st.includes(`background-color:${liveBg};`)) st += `background-color:${liveBg};`;
+      const liveBbc = lcs ? (lcs.borderBottomColor || '') : '';
+      if (alphaCss(liveBbc) && !st.includes(`border-bottom-color:${liveBbc};`)) st += `border-bottom-color:${liveBbc};`;
+      const liveColor = lcs ? (lcs.color || '') : '';
+      if (alphaCss(liveColor)) st = st.replace(/color:[^;]*;/, `color:${liveColor};`);
       td.setAttribute('style', st);
       td.innerHTML = cleanInlineCssHtml(td.innerHTML);
     });
@@ -6418,16 +6445,15 @@ function lcPptxThemeColors(xmlText) {
   return out;
 }
 const LC_PPTX_NAMED_COLORS = { black: '#000000', white: '#FFFFFF', red: '#FF0000', green: '#008000', blue: '#0000FF', yellow: '#FFFF00', gray: '#808080', grey: '#808080', orange: '#FFA500', purple: '#800080', cyan: '#00FFFF', magenta: '#FF00FF' };
-function lcPptxColorFromFill(fillEl, theme, withAlpha) {
+// Resolve a color child under a:solidFill / a:gs / bgRef (srgbClr/schemeClr/sysClr/prstClr).
+// a:alpha is 1/1000 %: missing/invalid/NaN → 100000, clamped 0..100000; <5000 skipped (transparent);
+// 100000 → #RRGGBB (legacy byte-identical); 5000..99999 → rgba(R, G, B, A) with R/G/B integers,
+// comma-space separators and A=Math.round((raw/100000)*1000)/1000 trimmed to at most 3 decimals.
+function lcPptxColorFromFill(fillEl, theme) {
   if (!fillEl || !fillEl.children) return '';
-  const finish = (hex, node, isSrgb) => {
+  const finish = (hex, node) => {
     if (!hex) return '';
     const alphas = node && node.getElementsByTagNameNS ? node.getElementsByTagNameNS('*', 'alpha') : [];
-    if (!withAlpha) {
-      // Legacy non-gradient callers: only srgbClr used to drop alpha < 5000; keep that contract.
-      if (isSrgb && alphas.length && parseFloat(alphas[0].getAttribute('val') || '100000') < 5000) return '';
-      return hex;
-    }
     let a = 100000;
     if (alphas.length) {
       const raw = parseFloat(alphas[0].getAttribute('val') || '100000');
@@ -6442,21 +6468,21 @@ function lcPptxColorFromFill(fillEl, theme, withAlpha) {
   for (const c of Array.from(fillEl.children)) {
     if (c.localName === 'srgbClr') {
       const v = (c.getAttribute('val') || '').trim();
-      if (/^[0-9a-f]{6}$/i.test(v)) return finish('#' + v.toUpperCase(), c, true);
-      return finish('', c, true);
+      if (/^[0-9a-f]{6}$/i.test(v)) return finish('#' + v.toUpperCase(), c);
+      return finish('', c);
     }
     if (c.localName === 'schemeClr') {
       const v = (c.getAttribute('val') || '').trim();
       const m = theme && (theme[v] || theme[{ bg1: 'lt1', tx1: 'dk1', bg2: 'lt2', tx2: 'dk2' }[v]]);
-      return finish(m || '', c, false);
+      return finish(m || '', c);
     }
     if (c.localName === 'sysClr') {
       const v = c.getAttribute('lastClr') || c.getAttribute('val') || '';
-      return finish(/^[0-9a-f]{6}$/i.test(v) ? '#' + v.toUpperCase() : '', c, false);
+      return finish(/^[0-9a-f]{6}$/i.test(v) ? '#' + v.toUpperCase() : '', c);
     }
     if (c.localName === 'prstClr') {
       const v = (c.getAttribute('val') || '').toLowerCase();
-      return finish(LC_PPTX_NAMED_COLORS[v] || '', c, false);
+      return finish(LC_PPTX_NAMED_COLORS[v] || '', c);
     }
   }
   return '';
@@ -6757,7 +6783,7 @@ function lcPptxGradFillParse(gradFill, theme) {
   if (gsLst) {
     for (const gs of Array.from(gsLst.children || [])) {
       if (gs.localName !== 'gs') continue;
-      const col = lcPptxColorFromFill(gs, theme, true); // alpha < 5000 (transparent) → '' → skipped
+      const col = lcPptxColorFromFill(gs, theme); // alpha < 5000 (transparent) → '' → skipped
       if (!col) continue;
       let pos = parseFloat(gs.getAttribute('pos') || '0');
       if (!isFinite(pos)) pos = 0;
@@ -9146,6 +9172,311 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted gradFill alpha/radial fixture page', liveSlides().length === npAG, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: gradFill alpha/radial fixture selftest block', false, String(e)); }
+
+        // — PPTX solidFill a:alpha fidelity: rgba(R, G, B, A) across p:sp fill/text-bg/fallback/run colors,
+        //   p:bg bgPr/bgRef, table cell bg/lnB border/run color, legacy #hex controls, DOM/Office/copy/re-paste/undo.
+        try {
+          const saXf = (x, y, w, h) => `<a:xfrm><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const saClr = (tag, attr, alpha) => {
+            let a = '';
+            if (alpha === 'noval') a = '<a:alpha/>';
+            else if (alpha !== undefined && alpha !== null) a = `<a:alpha val="${alpha}"/>`;
+            return `<a:${tag} ${attr}>${a}</a:${tag}>`;
+          };
+          const saSolid = (tag, attr, alpha) => `<a:solidFill>${saClr(tag, attr, alpha)}</a:solidFill>`;
+          const saGrad = '<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="00FF00"/></a:gs></a:gsLst><a:lin ang="0" scaled="1"/></a:gradFill>';
+          const saBadBlip = '<a:blipFill><a:blip r:embed="rId999"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>';
+          const saDefRun = '<a:solidFill><a:srgbClr val="1F2937"/></a:solidFill>';
+          const saSpXml = (id, x, y, w, h, fill, opt) => {
+            opt = opt || {};
+            const tx = opt.txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800">${opt.run || saDefRun}</a:rPr><a:t>${opt.txt}</a:t></a:r></a:p></p:txBody>` : '';
+            return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="SA${id}"/><p:cNvSpPr${opt.txt ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr><p:spPr>${saXf(x, y, w, h)}<a:prstGeom prst="${opt.geom || 'rect'}"><a:avLst/></a:prstGeom>${fill}</p:spPr>${tx}</p:sp>`;
+          };
+          const saSpParts = [];
+          let saNextId = 2;
+          const saAddSp = (fill, opt) => {
+            const i = saSpParts.length;
+            saSpParts.push(saSpXml(saNextId++, 10 + (i % 8) * 115, 15 + Math.floor(i / 8) * 55, 100, 45, fill, opt || {}));
+          };
+          // Row 1-2: fills (srgb/scheme/sys/prst alpha, 100000/no-alpha/invalid/clamp/missing-val/rounding,
+          // <5000 skip, bad-blip fallback, solid-beats-grad)
+          saAddSp(saSolid('srgbClr', 'val="FF0000"', 50000), { geom: 'ellipse' });
+          saAddSp(saSolid('schemeClr', 'val="accent1"', 25000));
+          saAddSp(saSolid('sysClr', 'val="windowText" lastClr="112233"', 5000));
+          saAddSp(saSolid('prstClr', 'val="red"', 75000));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 100000));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"'));
+          saAddSp(saSolid('srgbClr', 'val="FF0000"', 4999)); // transparent → skipped, no block
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 'abc'));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 200000));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 99999));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 12345));
+          saAddSp(saSolid('srgbClr', 'val="AABBCC"', 'noval'));
+          saAddSp(saBadBlip + saSolid('srgbClr', 'val="00AA00"', 50000));
+          saAddSp(saSolid('srgbClr', 'val="0000FF"', 40000) + saGrad);
+          // Row 3-4: text shape backgrounds (solid alpha, solid+grad, bad-blip fallback) + run colors
+          saAddSp(saSolid('srgbClr', 'val="FF0000"', 50000), { txt: '半透文字底' });
+          saAddSp(saSolid('srgbClr', 'val="00AA00"', 50000) + saGrad, { txt: '半透文字底+渐变' });
+          saAddSp(saBadBlip + saSolid('srgbClr', 'val="0000FF"', 50000), { txt: '半透文字底+坏图' });
+          saAddSp('', { txt: '半透字色', run: saSolid('srgbClr', 'val="FF0000"', 50000) });
+          saAddSp('', { txt: 'scheme字色', run: saSolid('schemeClr', 'val="accent2"', 25000) });
+          saAddSp('', { txt: 'sys字色', run: saSolid('sysClr', 'val="windowText" lastClr="112233"', 5000) });
+          saAddSp('', { txt: 'prst字色', run: saSolid('prstClr', 'val="blue"', 75000) });
+          saAddSp(saSolid('srgbClr', 'val="FF0000"', 4999), { txt: '透明底文字' });
+          // Table: 5 cells — solid alpha bg across 4 color types, lnB alpha border, run alpha color, opaque control
+          const saTc = (bg, border, run, txt) => `<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400">${run}</a:rPr><a:t>${txt}</a:t></a:r></a:p></a:txBody><a:tcPr>${bg}${border}</a:tcPr></a:tc>`;
+          const saRun = (tag, attr, alpha) => saSolid(tag, attr, alpha);
+          const saLnB = (tag, attr, alpha) => `<a:lnB>${saSolid(tag, attr, alpha)}</a:lnB>`;
+          const saCells =
+            saTc(saSolid('srgbClr', 'val="FF0000"', 50000), '', saRun('srgbClr', 'val="AABBCC"'), '甲')
+            + saTc(saSolid('schemeClr', 'val="accent1"', 25000), '', saRun('srgbClr', 'val="223344"'), '乙')
+            + saTc(saSolid('sysClr', 'val="windowText" lastClr="112233"', 5000), '', saRun('srgbClr', 'val="445566"'), '丙')
+            + saTc(saSolid('prstClr', 'val="red"', 75000), saLnB('srgbClr', 'val="008000"', 25000), saRun('srgbClr', 'val="0000FF"', 75000), '丁')
+            + saTc(saSolid('srgbClr', 'val="EEEEEE"'), saLnB('srgbClr', 'val="112233"', 100000), saRun('srgbClr', 'val="333333"'), '戊');
+          const saTable = `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="99" name="SolidAlphaTable"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="${20 * 12700}" y="${220 * 12700}"/><a:ext cx="${900 * 12700}" cy="${90 * 12700}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="${180 * 12700}"/><a:gridCol w="${180 * 12700}"/><a:gridCol w="${180 * 12700}"/><a:gridCol w="${180 * 12700}"/><a:gridCol w="${180 * 12700}"/></a:tblGrid><a:tr h="${90 * 12700}">${saCells}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+          const saSlide = (bg, body) => `<?xml version="1.0" encoding="UTF-8"?><p:sld ${NS}><p:cSld>${bg}<p:spTree>${body}</p:spTree></p:cSld></p:sld>`;
+          const saBg1 = '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="AABBCC"><a:alpha val="50000"/></a:srgbClr></a:solidFill></p:bgPr></p:bg>';
+          const saBg2 = '<p:bg><p:bgRef idx="1001"><a:schemeClr val="accent2"><a:alpha val="40000"/></a:schemeClr></p:bgRef></p:bg>';
+          const saBg3 = '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FF0000"><a:alpha val="4999"/></a:srgbClr></a:solidFill></p:bgPr></p:bg>';
+          const saPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/><p:sldId id="258" r:id="rId4"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const saPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide3.xml"/></Relationships>';
+          const saSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>';
+          const saTheme = '<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements><a:clrScheme name="T"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2></a:clrScheme></a:themeElements></a:theme>';
+          const saSlide2Body = saSpXml(2, 20, 20, 300, 60, '', { txt: 'bgRef 页' });
+          const saSlide3Body = saSpXml(2, 20, 20, 300, 60, '', { txt: '透明背景页' });
+          const saPptx = zipStore([
+            ['ppt/presentation.xml', saPres], ['ppt/_rels/presentation.xml.rels', saPresRels],
+            ['ppt/slides/slide1.xml', saSlide(saBg1, saSpParts.join('') + saTable)],
+            ['ppt/slides/slide2.xml', saSlide(saBg2, saSlide2Body)],
+            ['ppt/slides/slide3.xml', saSlide(saBg3, saSlide3Body)],
+            ['ppt/slides/_rels/slide1.xml.rels', saSlideRels],
+            ['ppt/slides/_rels/slide2.xml.rels', saSlideRels],
+            ['ppt/slides/_rels/slide3.xml.rels', saSlideRels],
+            ['ppt/theme/theme1.xml', saTheme],
+          ]);
+          const saParsed = await parsePptxBytes(saPptx);
+          const saS0 = saParsed.slides[0] || {};
+          const saS1 = saParsed.slides[1] || {};
+          const saS2 = saParsed.slides[2] || {};
+          const saSh = saS0.shapes || [];
+          const saFills = saSh.filter((x) => x.kind === 'fill');
+          const saTexts = saSh.filter((x) => x.kind === 'text');
+          const saTblSh = saSh.find((x) => x.kind === 'table') || {};
+          const saTblHtml = saTblSh.html || '';
+          const saCountOf = (bg) => saFills.filter((x) => x.bg === bg).length;
+          const saText = (txt) => saTexts.find((x) => x.text === txt) || {};
+          const SA_EXP = {
+            half: 'rgba(255, 0, 0, 0.5)', scheme: 'rgba(68, 114, 196, 0.25)', sys: 'rgba(17, 34, 51, 0.05)',
+            prst: 'rgba(255, 0, 0, 0.75)', round1: 'rgba(170, 187, 204, 1)', round123: 'rgba(170, 187, 204, 0.123)',
+            fallback: 'rgba(0, 170, 0, 0.5)', solidBeats: 'rgba(0, 0, 255, 0.4)',
+            textHalf: 'rgba(255, 0, 0, 0.5)', textGrad: 'rgba(0, 170, 0, 0.5)', textBad: 'rgba(0, 0, 255, 0.5)',
+            tScheme: 'rgba(237, 125, 49, 0.25)', tPrst: 'rgba(0, 0, 255, 0.75)',
+            page: 'rgba(170, 187, 204, 0.5)', pageRef: 'rgba(237, 125, 49, 0.4)',
+          };
+          const saParsedOk = saS0.bg === SA_EXP.page && saS1.bg === SA_EXP.pageRef && saS2.bg === ''
+            && saSh.length === 22 && saFills.length === 13 && saTexts.length === 8 && !!saTblSh.html
+            && saCountOf('#AABBCC') === 5 && saCountOf(SA_EXP.half) === 1 && saCountOf(SA_EXP.scheme) === 1 && saCountOf(SA_EXP.sys) === 1
+            && saCountOf(SA_EXP.prst) === 1 && saCountOf(SA_EXP.round1) === 1 && saCountOf(SA_EXP.round123) === 1
+            && saCountOf(SA_EXP.fallback) === 1 && saCountOf(SA_EXP.solidBeats) === 1
+            && !!saFills.find((x) => x.bg === SA_EXP.half && x.geom && x.geom.prst === 'ellipse')
+            && saText('半透文字底').bg === SA_EXP.textHalf && saText('半透文字底').color === '#1F2937'
+            && saText('半透文字底+渐变').bg === SA_EXP.textGrad
+            && saText('半透文字底+坏图').bg === SA_EXP.textBad
+            && saText('半透字色').color === SA_EXP.half && !saText('半透字色').bg
+            && saText('scheme字色').color === SA_EXP.tScheme && !saText('scheme字色').bg
+            && saText('sys字色').color === SA_EXP.sys && !saText('sys字色').bg
+            && saText('prst字色').color === SA_EXP.tPrst && !saText('prst字色').bg
+            && !saText('透明底文字').bg && saText('透明底文字').color === '#1F2937';
+          t('clip: solidFill alpha — srgb/scheme/sys/prst rgba values, <5000 skip, clamp/invalid/missing-val defaults, 100000/no-alpha legacy #hex, bad-blip/solid-vs-grad fallback, page bgPr/bgRef/skip exact',
+            saParsedOk,
+            JSON.stringify({ bg: saS0.bg, bgRef: saS1.bg, bgSkip: saS2.bg, n: saSh.length, f: saFills.length, t: saTexts.length, fills: saFills.map((x) => x.bg), texts: saTexts.map((x) => [x.text, x.bg || null, x.color]) }).slice(0, 1400));
+          const saTblOk = (saTblHtml.match(/<td /g) || []).length === 5
+            && saTblHtml.includes('background:rgba(255, 0, 0, 0.5);')
+            && saTblHtml.includes('background:rgba(68, 114, 196, 0.25);')
+            && saTblHtml.includes('background:rgba(17, 34, 51, 0.05);')
+            && saTblHtml.includes('background:rgba(255, 0, 0, 0.75);')
+            && saTblHtml.includes('border-bottom:1px solid rgba(0, 128, 0, 0.25);')
+            && saTblHtml.includes('color:rgba(0, 0, 255, 0.75);')
+            && saTblHtml.includes('background:#EEEEEE;')
+            && saTblHtml.includes('border-bottom:1px solid #112233;')
+            && saTblHtml.includes('color:#333333;');
+          t('clip: solidFill alpha — table cell bg (srgb/scheme/sys/prst), lnB border + run color rgba; opaque control keeps legacy #hex markup',
+            saTblOk, saTblHtml.slice(0, 900));
+
+          const saN0 = liveSlides().length;
+          const saSid = await pastePptxSlideAsNewSlide(saParsed, 0);
+          const saEl = liveSlides().find((s) => sidOf(s) === saSid) || null;
+          const saBlocks = saSid ? (slideStoreBySid(saSid).blocks || []) : [];
+          const saFindFill = (bg, ellipse) => saBlocks.find((b) => (b.content || '') === `<div style="width:100%;height:100%;background:${bg};${ellipse ? 'border-radius:50%;' : 'border-radius:2px'}"></div>`) || {};
+          const saFillModel = saFindFill(SA_EXP.half, true);
+          const saOpaqueModel = saFindFill('#AABBCC', false);
+          const saTxtBgModel = saBlocks.find((b) => (b.content || '').includes(`background:${SA_EXP.textHalf};`) && (b.content || '').includes('半透文字底') && !(b.content || '').includes('+')) || {};
+          const saTxtGradModel = saBlocks.find((b) => (b.content || '').includes(`background:${SA_EXP.textGrad};`) && (b.content || '').includes('半透文字底+渐变')) || {};
+          const saTxtColorModel = saBlocks.find((b) => (b.content || '').includes(`color:${SA_EXP.half};`) && (b.content || '').includes('半透字色')) || {};
+          const saTxtNoBgModel = saBlocks.find((b) => (b.content || '').includes('透明底文字')) || {};
+          const saTableModel = saBlocks.find((b) => /<table/.test(b.content || '') && (b.content || '').includes('甲')) || {};
+          const saContentOk = saBlocks.length === 22 && liveSlides().length === saN0 + 1 && !!saEl
+            && !!saFillModel.id && !!saOpaqueModel.id && !!saTxtBgModel.id && !!saTxtGradModel.id && !!saTxtColorModel.id && !!saTableModel.id
+            && /;background:rgba\(0, 170, 0, 0\.5\);text-align:left;">半透文字底\+渐变/.test(saTxtGradModel.content || '')
+            && !/background:/.test(saTxtNoBgModel.content || '')
+            && (saTableModel.content || '').includes('background:rgba(255, 0, 0, 0.5);')
+            && (saTableModel.content || '').includes('border-bottom:1px solid rgba(0, 128, 0, 0.25);')
+            && (saTableModel.content || '').includes('color:rgba(0, 0, 255, 0.75);');
+          t('clip: solidFill alpha paste — 22 blocks (13 fill + 8 text + table), exact rgba content for fill/text-bg/run-color/table, transparent skipped/no-bg, opaque legacy markup unchanged',
+            saContentOk,
+            JSON.stringify({ n: saBlocks.length, pages: liveSlides().length - saN0, ids: [!!saFillModel.id, !!saOpaqueModel.id, !!saTxtBgModel.id, !!saTxtGradModel.id, !!saTxtColorModel.id, !!saTableModel.id], fill: saFillModel.content, noBg: saTxtNoBgModel.content }).slice(0, 1100));
+          let saDomOk = false, saDomDbg = {};
+          if (saEl) {
+            try {
+              const cv = saEl.querySelector('.stage-canvas') || saEl;
+              const bgComp = getComputedStyle(cv).backgroundColor || '';
+              const elOf = (m) => m && m.id ? saEl.querySelector(`.edit-block[data-bid="${m.id}"]`) : null;
+              const fEl = elOf(saFillModel), tEl = elOf(saTxtBgModel), tcEl = elOf(saTxtColorModel), tbEl = elOf(saTableModel);
+              const fIn = fEl && fEl.querySelector('div[style*="background:rgba(255, 0, 0, 0.5)"]');
+              const tIn = tEl && tEl.querySelector('div[style*="background:rgba(255, 0, 0, 0.5)"]');
+              const tcIn = tcEl && tcEl.querySelector('div[style*="color:rgba(255, 0, 0, 0.5)"]');
+              const tds = tbEl ? Array.from(tbEl.querySelectorAll('td')) : [];
+              const cs = (el, k) => el ? getComputedStyle(el)[k] || '' : '';
+              saDomOk = bgComp === SA_EXP.page
+                && cs(fIn, 'backgroundColor') === SA_EXP.half && cs(fIn, 'borderTopLeftRadius') === '50%'
+                && cs(tIn, 'backgroundColor') === SA_EXP.half
+                && cs(tcIn, 'color') === SA_EXP.half
+                && tds.length === 5
+                && cs(tds[0], 'backgroundColor') === SA_EXP.half && cs(tds[0], 'color') === 'rgb(170, 187, 204)'
+                && cs(tds[1], 'backgroundColor') === SA_EXP.scheme
+                && cs(tds[2], 'backgroundColor') === SA_EXP.sys
+                && cs(tds[3], 'backgroundColor') === SA_EXP.prst && cs(tds[3], 'borderBottomColor') === 'rgba(0, 128, 0, 0.25)' && cs(tds[3], 'color') === 'rgba(0, 0, 255, 0.75)'
+                && cs(tds[4], 'backgroundColor') === 'rgb(238, 238, 238)' && cs(tds[4], 'borderBottomColor') === 'rgb(17, 34, 51)' && cs(tds[4], 'color') === 'rgb(51, 51, 51)';
+              saDomDbg = { bgComp, fBg: cs(fIn, 'backgroundColor'), fRad: cs(fIn, 'borderTopLeftRadius'), tBg: cs(tIn, 'backgroundColor'), tcColor: cs(tcIn, 'color'), tds: tds.map((td) => [cs(td, 'backgroundColor'), cs(td, 'borderBottomColor'), cs(td, 'color')]) };
+            } catch (_) {}
+          }
+          t('clip: solidFill alpha DOM — page/fill/text-bg/run-color/table cell bg + lnB bottom border resolve to rgba in computed styles; opaque control rgb unchanged',
+            saDomOk, JSON.stringify(saDomDbg).slice(0, 1100));
+          // Re-render idempotence: renderBlock twice keeps exact rgba content and computed styles.
+          let saRerenderOk = false;
+          if (saEl && saFillModel.id && saTxtBgModel.id && saTableModel.id) {
+            try {
+              const before = [saFillModel.content, saTxtBgModel.content, saTableModel.content].join('|');
+              renderBlock(saEl, saSid, saFillModel);
+              renderBlock(saEl, saSid, saTxtBgModel);
+              renderBlock(saEl, saSid, saTableModel);
+              const after = [saFillModel.content, saTxtBgModel.content, saTableModel.content].join('|');
+              const fEl = saEl.querySelector(`.edit-block[data-bid="${saFillModel.id}"]`);
+              const tbEl = saEl.querySelector(`.edit-block[data-bid="${saTableModel.id}"]`);
+              const fIn = fEl && fEl.querySelector('div[style*="background:rgba(255, 0, 0, 0.5)"]');
+              const tds = tbEl ? Array.from(tbEl.querySelectorAll('td')) : [];
+              saRerenderOk = before === after && (slideStoreBySid(saSid).blocks || []).length === 22
+                && !!fIn && getComputedStyle(fIn).backgroundColor === SA_EXP.half
+                && tds.length === 5 && getComputedStyle(tds[3]).borderBottomColor === 'rgba(0, 128, 0, 0.25)'
+                && !!tbEl.querySelector('table') && /background:rgba\(255, 0, 0, 0\.5\)/.test(tbEl.innerHTML);
+            } catch (_) {}
+          }
+          t('clip: solidFill alpha re-render is idempotent — rgba content/model/DOM preserved after renderBlock', saRerenderOk);
+
+          // Office HTML: page solid rgba wrapper + free-block fill/text rgba + table cell rgba bg/border/color.
+          let saOffOk = false, saOffDbg = {};
+          if (saEl) {
+            try {
+              const off = buildOfficeSlideHtml(saEl) || '';
+              const od = new DOMParser().parseFromString(off, 'text/html');
+              const wrap = od.body.firstElementChild;
+              const ws = wrap ? wrap.getAttribute('style') || '' : '';
+              const offTds = Array.from(od.querySelectorAll('td'));
+              const offTd = (txt) => offTds.find((td) => (td.textContent || '').trim() === txt) || null;
+              const osOf = (el) => el ? el.getAttribute('style') || '' : '';
+              const ts甲 = osOf(offTd('甲')), ts丁 = osOf(offTd('丁')), ts戊 = osOf(offTd('戊'));
+              saOffDbg = { ws: ws.slice(0, 220), hasFill: /background:\s*rgba\(255, 0, 0, 0\.5\)/.test(off), hasTextBg: /background:\s*rgba\(0, 170, 0, 0\.5\)/.test(off), hasColor: /color:\s*rgba\(255, 0, 0, 0\.5\)/.test(off), t甲: ts甲, t丁: ts丁, t戊: ts戊 };
+              saOffOk = !!wrap && wrap.style.width === '960pt' && wrap.style.height === '540pt'
+                && /background-color:\s*rgba\(170, 187, 204, 0\.5\)/.test(ws)
+                && saOffDbg.hasFill && saOffDbg.hasTextBg && saOffDbg.hasColor
+                && /background:\s*rgba\(255, 0, 0, 0\.5\)/.test(ts甲) && /color:\s*#AABBCC/.test(ts甲)
+                && /background:\s*rgba\(255, 0, 0, 0\.75\)/.test(ts丁)
+                && /border-bottom:\s*1px solid rgba\(0, 128, 0, 0\.25\)/.test(ts丁)
+                && /color:\s*rgba\(0, 0, 255, 0\.75\)/.test(ts丁)
+                && /background:\s*#EEEEEE/.test(ts戊) && /color:\s*#333333/.test(ts戊) && !/rgba\(/.test(ts戊)
+                && !/&quot;|&#34;|&amp;quot;/.test(off);
+            } catch (_) {}
+          }
+          t('clip: solidFill alpha Office HTML — 960×540pt wrapper background-color rgba, fill/text-bg/run-color rgba, table cell background-color/border-bottom-color/color rgba; no escaping',
+            saOffOk, JSON.stringify(saOffDbg).slice(0, 1300));
+
+          // Object copy payload / external HTML + whole-slide copy payload/strings for fill/text/table.
+          let saPayOk = false, saSlideCopyOk = false, saPayDbg = {};
+          if (saEl && saFillModel.id && saTxtColorModel.id && saTableModel.id) {
+            try {
+              const readPay = (model) => {
+                clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+                const el = saEl.querySelector(`.edit-block[data-bid="${model.id}"]`);
+                if (el) selectBlock(el);
+                const pay = collectSelectionClipboardPayload();
+                const it = pay && pay.items && pay.items[0];
+                const str = pay ? copyPayloadStrings(pay) : { html: '', plain: '' };
+                clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+                return { it, str };
+              };
+              const pf = readPay(saFillModel), pt = readPay(saTxtColorModel), ptab = readPay(saTableModel);
+              const chk = (r, needle) => !!(r.it && r.it.kind === 'block' && r.it.model && String(r.it.model.content || '').includes(needle) && String(r.it.html || '').includes(needle) && String(r.str.html || '').startsWith('<!--lcdeck-clip:') && String(r.str.html || '').includes(needle) && !/&quot;|&#34;|&amp;quot/.test(String(r.it.html || '')));
+              saPayOk = chk(pf, `background:${SA_EXP.half}`) && !/rgba\(255, 0, 0, 0\.5\)/.test(pf.it.plain || '')
+                && chk(pt, `color:${SA_EXP.half}`) && !/rgba\(255, 0, 0, 0\.5\)/.test(pt.it.plain || '')
+                && chk(ptab, 'background:rgba(255, 0, 0, 0.5);') && chk(ptab, 'border-bottom:1px solid rgba(0, 128, 0, 0.25);') && chk(ptab, 'color:rgba(0, 0, 255, 0.75);')
+                && !/rgba\(255, 0, 0, 0\.5\)/.test(ptab.it.plain || '');
+              const idx = liveSlides().indexOf(saEl);
+              const spPayload = buildCopiedSlidePayload(idx);
+              const spStr = slidePayloadStrings(spPayload, saEl);
+              const blocksStr = JSON.stringify((spPayload && spPayload.blocks) || []);
+              saSlideCopyOk = !!spPayload && blocksStr.includes(`background:${SA_EXP.half}`)
+                && blocksStr.includes('border-bottom:1px solid rgba(0, 128, 0, 0.25);')
+                && String(spPayload.html || '').includes(SA_EXP.page)
+                && String(spStr.html || '').includes(SA_EXP.page)
+                && String(spStr.office || '').includes(`background:${SA_EXP.half}`)
+                && String(spStr.office || '').includes('border-bottom:1px solid rgba(0, 128, 0, 0.25)');
+              saPayDbg = { pf: chk(pf, `background:${SA_EXP.half}`), pt: chk(pt, `color:${SA_EXP.half}`), ptab: chk(ptab, 'background:rgba(255, 0, 0, 0.5);'), slide: saSlideCopyOk, blocksBg: blocksStr.includes(`background:${SA_EXP.half}`), blocksBd: blocksStr.includes('border-bottom:1px solid rgba(0, 128, 0, 0.25);'), pageInHtml: String(spPayload && spPayload.html || '').includes(SA_EXP.page), pageInStr: String(spStr.html || '').includes(SA_EXP.page), offBg: String(spStr.office || '').includes(`background:${SA_EXP.half}`), offBd: String(spStr.office || '').includes('border-bottom:1px solid rgba(0, 128, 0, 0.25)') };
+            } catch (_) {}
+          }
+          t('clip: solidFill alpha object copy payload + external HTML keeps fill/text/table rgba (plain stays text); whole-slide copy payload/strings keep page + block rgba',
+            saPayOk && saSlideCopyOk, JSON.stringify(saPayDbg).slice(0, 900));
+
+          // Whole-slide re-paste + undo chain (no alpha loss); then bgRef page paste.
+          let saReOk = false, saReDbg = {};
+          if (saEl && saSid) {
+            try {
+              const idx = liveSlides().indexOf(saEl);
+              const spPayload = buildCopiedSlidePayload(idx);
+              const nBeforeRe = liveSlides().length;
+              const reSid = pasteSlidePayloadAsNewSlide(spPayload);
+              const reEl = liveSlides().find((s) => sidOf(s) === reSid) || null;
+              const reBlocks = reSid ? (slideStoreBySid(reSid).blocks || []) : [];
+              const reCv = reEl ? (reEl.querySelector('.stage-canvas') || reEl) : null;
+              const reBg = reCv ? getComputedStyle(reCv).backgroundColor || '' : '';
+              saReOk = !!reSid && liveSlides().length === nBeforeRe + 1 && !!reEl && reBg === SA_EXP.page
+                && reBlocks.length === 22
+                && reBlocks.some((b) => (b.content || '').includes(`background:${SA_EXP.half};`))
+                && reBlocks.some((b) => (b.content || '').includes('border-bottom:1px solid rgba(0, 128, 0, 0.25);'))
+                && reBlocks.some((b) => (b.content || '').includes(`color:${SA_EXP.half};`));
+              undo();
+              const nAfterReUndo = liveSlides().length;
+              undo();
+              const nAfterAllUndo = liveSlides().length;
+              saReOk = saReOk && nAfterReUndo === nBeforeRe && nAfterAllUndo === saN0;
+              saReDbg = { re: !!reSid, reBg, reBlocks: reBlocks.length, nAfterReUndo, nAfterAllUndo, saN0 };
+            } catch (_) {}
+          }
+          t('clip: solidFill alpha whole-slide copy re-paste preserves page + block rgba; two undos restore pages to baseline',
+            saReOk, JSON.stringify(saReDbg));
+          let saRefOk = false, saRefBg = '';
+          try {
+            const nRef0 = liveSlides().length;
+            const refSid = await pastePptxSlideAsNewSlide(saParsed, 1);
+            const refEl = liveSlides().find((s) => sidOf(s) === refSid) || null;
+            const refCv = refEl ? (refEl.querySelector('.stage-canvas') || refEl) : null;
+            saRefBg = refCv ? getComputedStyle(refCv).backgroundColor || '' : '';
+            saRefOk = !!refSid && liveSlides().length === nRef0 + 1 && saRefBg === SA_EXP.pageRef;
+            undo();
+            saRefOk = saRefOk && liveSlides().length === nRef0;
+          } catch (_) {}
+          t('clip: solidFill alpha p:bg bgRef rgba pasted as page background and undo restores pages', saRefOk, `bg=${saRefBg}`);
+          showSlide(0);
+        } catch (e) { t('clip: solidFill alpha fixture selftest block', false, String(e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —
