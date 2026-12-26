@@ -211,9 +211,28 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   overflow:hidden` div，裁剪按 `vw=1-l-r`、`vh=1-t-b` 拉伸填满（img `position:absolute; width:(100/vw)%;
   height:(100/vh)%; left:-(l/vw*100)%; top:-(t/vh*100)%`，3 位小数），flip 用 wrapper 的 `transform:scaleX(-1)` /
   `scaleY(-1)`（同时 `scaleX(-1) scaleY(-1)`），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
-  **p:sp 图片填充与预设几何**：共用 `a:blipFill` 解析（`a:stretch` 支持；`a:tile` 无 `a:stretch` 不支持：
-  `p:pic` 计 skipped，`p:sp` 回退 solidFill/text）；`p:sp` 无文字且有有效图片填充 → `kind:'img'`（同带
-  src/crop/flipH/flipV/opacity + geom），有文字仍走 text 路径（不叠图片）。`lcPptxGeomParse(spPr)`：
+  **p:sp 图片填充与预设几何**：共用 `a:blipFill` 解析（`a:stretch` 支持且优先；仅 tile-only 走 `a:tile` 平铺，
+  见下）；`p:sp` 无文字且有有效图片填充（stretch 或 tile）→ `kind:'img'`（同带 src/crop/flipH/flipV/opacity + geom，
+  tile 时另带 `tile`；blipFill 优先于 solidFill），有文字仍走 text 路径（忽略 blipFill/tile）。
+  **`a:tile` 平铺图片填充**：`lcPptxBlipFillParse` 仅在无 `a:stretch` 时读 `a:tile`：`lcPptxTileParse` 解析
+  `sx/sy`（ST_Percentage：带 `%` → parseFloat/100，否则 /100000；非有限或 ≤0 → 1；clamp 0.01..100；4 位小数）、
+  `tx/ty`（EMU÷12700 → pt，允许负值，2 位小数）、`algn` 白名单 `tl/t/tr/l/ctr/r/bl/b/br` 缺省/未知 → `tl`、
+  `flip` 白名单 `none/x/y/xy` 缺省/未知 → `none`；`lcPptxImageSize` 用 `new Image()` 解码 dataURL 取自然像素
+  `nw/nh`（PNG/JPEG/GIF/WebP），解码失败或 0 尺寸 → `{unsupported:true}`（`p:pic` skipped、`p:sp` 旧回退）；
+  平铺单元 96dpi 口径 `w=round2(nw*cropW*0.75*sx)`、`h=round2(nh*cropH*0.75*sy)`（cropW=1-l-r、cropH=1-t-b，
+  无 crop 为 1），w/h≤0 → unsupported；成功返回 `{src, crop?, opacity, tile:{sx,sy,tx,ty,algn,w,h,nw,nh, flip?}}`
+  （无 crop 不写 crop，`flip==='none'` 不写 flip），`p:pic`/无文字 `p:sp` 的 img 输出把 `tile` 附在 payload 末尾。
+  渲染（`kind:'img'` 且 `tile.w>0 && tile.h>0`）：wrapper `position:relative;width:100%;height:100%;overflow:hidden;
+  display:block;` + 既有 flipH/flipV transform + geom CSS，fixedH；内部 `<svg class="lc-tile" width="100%" height="100%"
+  viewBox="0 0 p.w p.h" preserveAspectRatio="none" style="width:100%;height:100%;display:block;[opacity:…]">`，
+  `<defs><pattern id="lctpN" patternUnits="userSpaceOnUse" width=cellW height=cellH x=originX y=originY>`（id 模块级
+  递增唯一）放 tile 图像，末尾 `<rect width="100%" height="100%" fill="url(#lctpN)"/>`；对齐 `ax(l/tl/bl=0,ctr=0.5,
+  r/tr/br=1)`、`ay(t/tl/tr=0,ctr=0.5,b/bl/br=1)`（单字符 `t`→ax.5/ay0、`l`→ax0/ay.5），`originX=ax*(p.w-tile.w)+tx`、
+  `originY=ay*(p.h-tile.h)+ty`（3 位小数）；cell/图像数：flip none `w×h` 1 个，flip x `2w×h` 2 个（[w,2w]
+  `<g transform="translate(2w 0) scale(-1,1)">`），flip y `w×2h` 2 个（`translate(0 2h) scale(1,-1)`），flip xy
+  `2w×2h` 4 个（含 `translate(2w 2h) scale(-1,-1)`）；crop 用嵌套 `<svg x y width=tile.w height=tile.h
+  viewBox="l*nw t*nh cw ch" preserveAspectRatio="none"><image href x=0 y=0 width=nw height=nh/></svg>`；opacity<0.999
+  写 svg style；`tile` 异常回退旧 `<img>` 路径，无 tile 旧 markup 一字不变。`lcPptxGeomParse(spPr)`：
   `ellipse` → `geom:{prst:'ellipse'}`；`roundRect` → `a:gd[@name="adj"]/@fmla` 的 `val N`（缺省 16667，
   clamp 0..50000，4 位小数 frac，仅 >0 写入 `{prst:'roundRect',adj}`）；`rect`/其它不写。渲染时 img
   wrapper 追加 `border-radius`（ellipse `50%`；roundRect `rad=adj*min(p.w,p.h)` →
@@ -228,7 +247,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   90deg 近似）；≥2 色标 → `linear-gradient(<deg>deg, <c> <p>%, …)`，1 色标回退 `#RRGGBB`，0 色标为空。
   应用：`p:bg/p:bgPr/a:gradFill` 整页背景（fixed-stage 写 `.stage-canvas`，流式主题写页节点）；`p:sp` 无文字无
   solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且仅 gradFill 时写入 text 的 `bg`；
-  solidFill 优先级与旧 markup 不变。未做：`a:xfrm@rot`、`a:tile` 平铺、图片填充+文字叠加、外链图片、gradFill
+  solidFill 优先级与旧 markup 不变。未做：`a:xfrm@rot`、图片填充+文字叠加（tile+文字仍走 text）、`a:tile`
+  平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、gradFill
   alpha/径向精确渲染、未列预设（按矩形）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
@@ -262,7 +282,13 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   裁剪/翻转/透明/普通/非法裁剪图 + 文本的解析字段、DOM 计算几何、未裁剪 markup 不变、undo）；
   `tools/pptx_fill_probe.json`（`tests/fixtures/clip_fill_fixture.pptx`，由 `tests/make_pptx_fill_fixture.py` 生成：
   roundRect/ellipse pic、p:sp blipFill+crop/flip/alphaModFix+roundRect、solidFill ellipse/rect/roundRect clamp、
-  tile pic skipped / tile sp 回退、border-radius 百分比与 50%、计算样式、画布内、undo）；
+  tile-only pic / sp → tile img（带 tile，无 solidFill 回退）、旧 img markup 不变、border-radius 百分比与 50%、
+  计算样式、画布内、undo）；
+  `tools/pptx_tile_probe.json`（`tests/fixtures/clip_tile_fixture.pptx`，由 `tests/make_pptx_tile_fixture.py` 生成：
+  sx/sy 缩放与 clamp、tx/ty 偏移（含负值）、algn tl/ctr/br/t/bl、flip none/x/y/xy 的 pattern cell/图像数/镜像 transform、
+  p:pic tile、无文字 p:sp tile、p:sp 有文字仍 text、tile+stretch 走 stretch、tile+srcRect crop+alphaModFix+roundRect、
+  非等比 sx/sy、tile 胜过 solidFill、非法属性默认值、pattern id 唯一、DOM 计算样式（display/opacity/transform/clipPath）、
+  画布内、单步 undo）；
   `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
   透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、

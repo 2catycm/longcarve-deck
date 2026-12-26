@@ -11,8 +11,8 @@ One 960x540pt slide (stdlib zipfile, DEFLATE) using a 4-quadrant solid-colour PN
   7.  p:sp    solidFill rect #AABBCC @ 480,230 200x150      (control: border-radius:2px)
   8.  p:sp    solidFill roundRect adj=90000 → clamp 0.5 #EE8822 @ 700,230 180x150
   9.  p:pic   roundRect adj=0 → no geom (plain img control) @ 40,420 160x80
-  10. p:pic   a:tile only → unsupported/skipped @ 220,420 160x80
-  11. p:sp    a:tile + solidFill #22AA66 → falls back to fill @ 400,420 160x80
+  10. p:pic   a:tile only → tiled img (SVG pattern, 160x90 → 120x67.5pt cells) @ 220,420 160x80
+  11. p:sp    a:tile + solidFill #22AA66 → tile img wins over solidFill @ 400,420 160x80
   12. p:sp    text "填充与几何对照" @ 600,420 300x60
 
 Usage: python3 tests/make_pptx_fill_fixture.py [out_path]

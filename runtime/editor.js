@@ -6319,14 +6319,52 @@ function lcPptxGradFillParse(gradFill, theme) {
   const css = `linear-gradient(${deg}deg, ${list.map((s) => `${s.c} ${pct(s.p)}`).join(', ')})`;
   return { css, solid: '' };
 }
-// Shared a:blipFill parser for p:pic and p:sp picture fills. Returns
-// { unsupported:true } for a:tile without a:stretch, { src, crop, opacity } on success, null otherwise.
+// Natural pixel size of a data-URL image (PNG/JPEG/GIF/WebP) via Image() decode; null on failure.
+function lcPptxImageSize(dataUrl) {
+  return new Promise((resolve) => {
+    try {
+      const im = new Image();
+      im.onload = () => resolve({ w: im.naturalWidth || im.width || 0, h: im.naturalHeight || im.height || 0 });
+      im.onerror = () => resolve(null);
+      im.src = dataUrl;
+    } catch (_) { resolve(null); }
+  });
+}
+// a:tile attribute parsing: ST_Percentage sx/sy (number/100000 or "N%" → fraction; ≤0/non-finite → 1;
+// clamp 0.01..100, 4 decimals), ST_Coordinate tx/ty (EMU → pt, round 2), algn/flip whitelists.
+function lcPptxTileParse(tileEl) {
+  const pct = (v) => {
+    if (v == null || String(v).trim() === '') return 1;
+    const str = String(v).trim();
+    const n = /%$/.test(str) ? parseFloat(str) / 100 : parseFloat(str) / 100000;
+    if (!isFinite(n) || n <= 0) return 1;
+    return Math.round(Math.max(0.01, Math.min(100, n)) * 10000) / 10000;
+  };
+  const emuPt = (v) => {
+    const n = parseFloat(v || '0');
+    return isFinite(n) ? Math.round((n / LC_PPTX_EMU_PER_PT) * 100) / 100 : 0;
+  };
+  const algnRaw = tileEl.getAttribute('algn') || '';
+  const flipRaw = tileEl.getAttribute('flip') || '';
+  return {
+    sx: pct(tileEl.getAttribute('sx')), sy: pct(tileEl.getAttribute('sy')),
+    tx: emuPt(tileEl.getAttribute('tx')), ty: emuPt(tileEl.getAttribute('ty')),
+    algn: /^(tl|t|tr|l|ctr|r|bl|b|br)$/.test(algnRaw) ? algnRaw : 'tl',
+    flip: /^(none|x|y|xy)$/.test(flipRaw) ? flipRaw : 'none',
+  };
+}
+// Shared a:blipFill parser for p:pic and p:sp picture fills.
+// a:stretch wins when both stretch and tile are present. Stretch → { src, crop, opacity }.
+// tile-only → decodes the image for its natural pixel size and returns
+// { src, crop?, opacity, tile:{sx,sy,tx,ty,algn,w,h,nw,nh,flip?} } with 96dpi tile-cell size
+// w=round2(nw*cropW*0.75*sx), h=round2(nh*cropH*0.75*sy). Undecodable image / non-positive cell →
+// { unsupported:true } (p:pic counts as skipped, p:sp falls back to solidFill/gradFill/text). null otherwise.
 async function lcPptxBlipFillParse(blipFill, ctx) {
   if (!blipFill) return null;
   const kids = Array.from(blipFill.children || []);
-  const hasTile = kids.some((c) => c.localName === 'tile');
+  const tileEl = kids.find((c) => c.localName === 'tile');
+  const hasTile = !!tileEl;
   const hasStretch = kids.some((c) => c.localName === 'stretch');
-  if (hasTile && !hasStretch) return { unsupported: true };
   const blip = blipFill.getElementsByTagNameNS('*', 'blip')[0] || kids.find((c) => c.localName === 'blip');
   const rid = blip ? lcXmlAttr(blip, 'embed') : null;
   if (!rid) return null;
@@ -6349,6 +6387,21 @@ async function lcPptxBlipFillParse(blipFill, ctx) {
   if (alphaFix) {
     const amt = parseFloat(alphaFix.getAttribute('amt') || '100000');
     if (isFinite(amt)) opacity = Math.round(Math.max(0, Math.min(1, amt / 100000)) * 1000) / 1000;
+  }
+  if (hasTile && !hasStretch) {
+    const sz = await lcPptxImageSize(dataUrl);
+    if (!sz || !(sz.w > 0) || !(sz.h > 0)) return { unsupported: true };
+    const ta = lcPptxTileParse(tileEl);
+    const cw = 1 - (crop ? crop.l : 0) - (crop ? crop.r : 0);
+    const ch = 1 - (crop ? crop.t : 0) - (crop ? crop.b : 0);
+    const tw = Math.round(sz.w * cw * 0.75 * ta.sx * 100) / 100;
+    const th = Math.round(sz.h * ch * 0.75 * ta.sy * 100) / 100;
+    if (!(tw > 0) || !(th > 0)) return { unsupported: true };
+    const tile = {
+      sx: ta.sx, sy: ta.sy, tx: ta.tx, ty: ta.ty, algn: ta.algn, w: tw, h: th, nw: sz.w, nh: sz.h,
+      ...(ta.flip !== 'none' ? { flip: ta.flip } : {}),
+    };
+    return { src: dataUrl, ...(crop ? { crop } : {}), opacity, tile };
   }
   return { src: dataUrl, crop, opacity };
 }
@@ -6414,8 +6467,8 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
         });
       } else {
-        // p:sp picture fill (a:blipFill + a:stretch) when the shape has no text. tile-only blipFill is
-        // unsupported and falls back to the existing solidFill / empty path.
+        // p:sp picture fill (a:blipFill stretch or tile-only) when the shape has no text; an unsupported
+        // blipFill (undecodable tile media) falls back to the existing solidFill / gradFill / empty path.
         const spBfEl = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'blipFill') : null;
         const spBf = spBfEl ? await lcPptxBlipFillParse(spBfEl, ctx) : null;
         const geom = lcPptxGeomParse(spPr);
@@ -6424,6 +6477,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
             kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: spBf.src,
             ...(spBf.crop ? { crop: spBf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
             ...(spBf.opacity < 0.999 ? { opacity: spBf.opacity } : {}), ...(geom ? { geom } : {}),
+            ...(spBf.tile ? { tile: spBf.tile } : {}),
           });
         } else if (fillCol) {
           out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}) });
@@ -6441,7 +6495,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       if (!xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; }
       const blipFill = Array.from(el.children || []).find((c) => c.localName === 'blipFill');
       const bf = await lcPptxBlipFillParse(blipFill, ctx);
-      if (!bf || bf.unsupported || !bf.src) { out.skipped++; continue; } // includes a:tile-only fills (unsupported)
+      if (!bf || bf.unsupported || !bf.src) { out.skipped++; continue; } // unsupported tile / undecodable media
       const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
       const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
       if (w < 0.5 || h < 0.5) continue;
@@ -6450,6 +6504,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
         kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: bf.src,
         ...(bf.crop ? { crop: bf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
         ...(bf.opacity < 0.999 ? { opacity: bf.opacity } : {}), ...(geom ? { geom } : {}),
+        ...(bf.tile ? { tile: bf.tile } : {}),
       });
       continue;
     }
@@ -6619,6 +6674,52 @@ const LC_GEOM_POLY = {
   plus: '35% 0%, 65% 0%, 65% 35%, 100% 35%, 100% 65%, 65% 65%, 65% 100%, 35% 100%, 35% 65%, 0% 65%, 0% 35%, 35% 35%',
   star5: '50% 0%, 61% 35%, 98% 35%, 68% 57%, 79% 91%, 50% 70%, 21% 91%, 32% 57%, 2% 35%, 39% 35%',
 };
+let lcTilePatSeq = 0;
+// a:tile alignment → fractional anchor within the shape: l/ctr/r → 0/0.5/1, t/ctr/b → 0/0.5/1
+// (single-letter 't'/'b' centers horizontally, 'l'/'r' centers vertically; unknown → tl).
+function lcTileAlign(algn) {
+  const a = /^(tl|t|tr|l|ctr|r|bl|b|br)$/.test(algn || '') ? algn : 'tl';
+  const ax = (a === 'l' || a === 'tl' || a === 'bl') ? 0 : (a === 'r' || a === 'tr' || a === 'br') ? 1 : 0.5;
+  const ay = (a === 't' || a === 'tl' || a === 'tr') ? 0 : (a === 'b' || a === 'bl' || a === 'br') ? 1 : 0.5;
+  return { ax, ay };
+}
+// Inline SVG tile pattern for a:blipFill a:tile shape. Uses viewBox = source pt box so the pattern
+// cell (tile.w × tile.h pt at 96dpi) scales with the shape. flip x/y/xy doubles the cell and draws
+// mirrored copies via <g transform="translate(...) scale(±1,±1)">. crop draws each tile inside a
+// nested <svg viewBox="cx cy cw ch"> so only the srcRect region is stretched into tile.w × tile.h.
+function lcTileSvgContent(p, src, useOp, op, flCss, geomCss) {
+  const tile = p.tile;
+  const fmt = (n) => String(Math.round(n * 1000) / 1000);
+  const tw = +tile.w, th = +tile.h;
+  const nw = +tile.nw > 0 ? +tile.nw : tw, nh = +tile.nh > 0 ? +tile.nh : th;
+  const { ax, ay } = lcTileAlign(tile.algn);
+  const ttx = isFinite(+tile.tx) ? +tile.tx : 0, tty = isFinite(+tile.ty) ? +tile.ty : 0;
+  const ogx = Math.round((ax * (p.w - tw) + ttx) * 1000) / 1000;
+  const ogy = Math.round((ay * (p.h - th) + tty) * 1000) / 1000;
+  const cr = p.crop && typeof p.crop === 'object' ? p.crop : null;
+  const cL = cr ? Math.max(0, Math.min(1, +cr.l || 0)) : 0, cT = cr ? Math.max(0, Math.min(1, +cr.t || 0)) : 0;
+  const cR = cr ? Math.max(0, Math.min(1, +cr.r || 0)) : 0, cB = cr ? Math.max(0, Math.min(1, +cr.b || 0)) : 0;
+  const vw = 1 - cL - cR, vh = 1 - cT - cB;
+  const useCrop = !!cr && vw > 0.02 && vh > 0.02;
+  const eSrc = escapeHtml(src);
+  const draw = () => useCrop
+    ? `<svg x="0" y="0" width="${fmt(tw)}" height="${fmt(th)}" viewBox="${fmt(cL * nw)} ${fmt(cT * nh)} ${fmt(vw * nw)} ${fmt(vh * nh)}" preserveAspectRatio="none"><image href="${eSrc}" x="0" y="0" width="${fmt(nw)}" height="${fmt(nh)}" preserveAspectRatio="none"/></svg>`
+    : `<image href="${eSrc}" x="0" y="0" width="${fmt(tw)}" height="${fmt(th)}" preserveAspectRatio="none"/>`;
+  const tf = tile.flip === 'x' || tile.flip === 'y' || tile.flip === 'xy' ? tile.flip : 'none';
+  const cellW = tw * (tf === 'x' || tf === 'xy' ? 2 : 1);
+  const cellH = th * (tf === 'y' || tf === 'xy' ? 2 : 1);
+  let body = draw();
+  if (tf !== 'none') {
+    const parts = [draw()];
+    if (tf === 'x' || tf === 'xy') parts.push(`<g transform="translate(${fmt(2 * tw)} 0) scale(-1,1)">${draw()}</g>`);
+    if (tf === 'y' || tf === 'xy') parts.push(`<g transform="translate(0 ${fmt(2 * th)}) scale(1,-1)">${draw()}</g>`);
+    if (tf === 'xy') parts.push(`<g transform="translate(${fmt(2 * tw)} ${fmt(2 * th)}) scale(-1,-1)">${draw()}</g>`);
+    body = parts.join('');
+  }
+  const pid = 'lctp' + (++lcTilePatSeq);
+  const opCss = useOp ? `opacity:${op.toFixed(3)};` : '';
+  return `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}${geomCss}"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 ${fmt(p.w)} ${fmt(p.h)}" preserveAspectRatio="none" style="width:100%;height:100%;display:block;${opCss}"><defs><pattern id="${pid}" patternUnits="userSpaceOnUse" width="${fmt(cellW)}" height="${fmt(cellH)}" x="${fmt(ogx)}" y="${fmt(ogy)}">${body}</pattern></defs><rect width="100%" height="100%" fill="url(#${pid})"/></svg></div>`;
+}
 function lcGeomCss(geom, w, h) {
   if (!geom || typeof geom !== 'object') return '';
   if (geom.prst === 'ellipse') return 'border-radius:50%;';
@@ -6676,7 +6777,12 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
             const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
             const useOp = op < 0.999;
             const geomCss = lcGeomCss(p.geom, p.w, p.h);
-            if (!useCrop && !flipH && !flipV && !useOp && !geomCss) {
+            const flCss = flipH && flipV ? 'transform:scaleX(-1) scaleY(-1);' : flipH ? 'transform:scaleX(-1);' : flipV ? 'transform:scaleY(-1);' : '';
+            // a:tile picture fill → inline SVG pattern (invalid tile w/h falls back to the plain img path).
+            const tileOk = p.tile && typeof p.tile === 'object' && +p.tile.w > 0 && +p.tile.h > 0;
+            if (tileOk) {
+              content = lcTileSvgContent(p, src, useOp, op, flCss, geomCss);
+            } else if (!useCrop && !flipH && !flipV && !useOp && !geomCss) {
               content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
             } else {
               const f3 = (n) => n.toFixed(3);
@@ -6684,7 +6790,6 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
                 ? `position:absolute;width:${f3(100 / vw)}%;height:${f3(100 / vh)}%;left:${f3(-(cL / vw) * 100)}%;top:${f3(-(cT / vh) * 100)}%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill`
                 : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
               const opCss = useOp ? `;opacity:${f3(op)}` : '';
-              const flCss = flipH && flipV ? 'transform:scaleX(-1) scaleY(-1);' : flipH ? 'transform:scaleX(-1);' : flipV ? 'transform:scaleY(-1);' : '';
               content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
             }
             fixedH = true;
@@ -8037,7 +8142,8 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const fFills = fSl.filter((x) => x.kind === 'fill');
           const fText = fSl.find((x) => x.kind === 'text') || {};
           const fI1 = fImgs[0] || {}, fI2 = fImgs[1] || {}, fI3 = fImgs[2] || {}, fI4 = fImgs[3] || {}, fI5 = fImgs[4] || {}, fI9 = fImgs[5] || {};
-          const fF6 = fFills[0] || {}, fF7 = fFills[1] || {}, fF8 = fFills[2] || {}, fF11 = fFills[3] || {};
+          const fI11 = fImgs[6] || {}, fI12 = fImgs[7] || {};
+          const fF6 = fFills[0] || {}, fF7 = fFills[1] || {}, fF8 = fFills[2] || {};
           t('clip: PPTX preset geometry parses ellipse + roundRect adj (default 16667, clamp 0..50000)',
             !!fI1.geom && fI1.geom.prst === 'roundRect' && fI1.geom.adj === 0.25
               && !!fI2.geom && fI2.geom.prst === 'ellipse' && !('adj' in fI2.geom)
@@ -8047,16 +8153,20 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && !('geom' in fI9) && !('geom' in fF7),
             JSON.stringify({ i1: fI1.geom, i2: fI2.geom, f6: fF6.geom, f8: fF8.geom, i9: fI9.geom }));
           t('clip: p:sp blipFill parses as img with srcRect crop / flip / alphaModFix + roundRect (default adj)',
-            fImgs.length === 6 && fFills.length === 4 && fS0.skipped === 1 && fText.text === '填充与几何对照'
+            fImgs.length === 8 && fFills.length === 3 && fS0.skipped === 0 && fText.text === '填充与几何对照'
               && fI3.src === fI1.src && fI3.x === 480 && fI3.y === 40 && fI3.w === 200 && fI3.h === 150
               && !!fI3.crop && fI3.crop.l === 0.1 && fI3.crop.t === 0.1 && fI3.crop.r === 0.2 && fI3.crop.b === 0.1 && !('geom' in fI3)
               && fI4.flipH === true && fI4.flipV === true && !('geom' in fI4) && !('crop' in fI4)
               && fI5.opacity === 0.4 && !!fI5.geom && fI5.geom.prst === 'roundRect' && fI5.geom.adj === 0.1667 && !('crop' in fI5),
             JSON.stringify({ n: fSl.length, imgs: fImgs.length, fills: fFills.length, sk: fS0.skipped, g5: fI5.geom }));
-          t('clip: a:tile-only blipFill is unsupported (p:pic skipped; p:sp falls back to solidFill/text)',
-            fF11.kind === 'fill' && fF11.bg === '#22AA66' && !('geom' in fF11) && fF7.bg === '#AABBCC'
-              && !('kind' in fI9) === false && fI9.kind === 'img' && !('geom' in fI9) && !('crop' in fI9) && !('opacity' in fI9),
-            JSON.stringify({ f11: fF11, i9: fI9 }).slice(0, 120));
+          t('clip: a:tile-only blipFill parses as img with tile (p:pic + p:sp; blipFill beats solidFill)',
+            fI11.kind === 'img' && !!fI11.tile && fI11.tile.w === 0.75 && fI11.tile.h === 0.75 && fI11.tile.nw === 1 && fI11.tile.nh === 1
+              && fI11.tile.sx === 1 && fI11.tile.sy === 1 && fI11.tile.tx === 0 && fI11.tile.ty === 0 && fI11.tile.algn === 'tl' && !('flip' in fI11.tile)
+              && !('crop' in fI11) && !('geom' in fI11)
+              && fI12.kind === 'img' && !!fI12.tile && fI12.tile.w === 0.75 && fI12.tile.h === 0.75 && fI12.tile.algn === 'tl' && !('crop' in fI12)
+              && fI9.kind === 'img' && !('geom' in fI9) && !('crop' in fI9) && !('opacity' in fI9) && !('tile' in fI9)
+              && fF7.bg === '#AABBCC' && fS0.skipped === 0 && fFills.length === 3,
+            JSON.stringify({ t11: fI11.tile, t12: fI12.tile, fills: fFills.length }).slice(0, 160));
           const npF = liveSlides().length;
           const sidF = await pastePptxSlideAsNewSlide(fParsed, 0);
           const fBlocks = sidF ? (slideStoreBySid(sidF).blocks || []) : [];
@@ -8071,11 +8181,11 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const fbFillEllipse = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#3366CC;border-radius:50%;"></div>') || {};
           const fbFillRect = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#AABBCC;border-radius:2px"></div>') || {};
           const fbFillClamp = fBlocks.find((b) => /border-radius:41\.667% \/ 50\.000%;/.test(b.content || '')) || {};
-          const fbFillTile = fBlocks.find((b) => (b.content || '') === '<div style="width:100%;height:100%;background:#22AA66;border-radius:2px"></div>') || {};
+          const fbTileImgs = fBlocks.filter((b) => /<svg class="lc-tile" /.test(b.content || ''));
           t('clip: pasted preset-geometry pics/fills render border-radius (50% ellipse, roundRect % from adj)',
-            !!sidF && liveSlides().length === npF + 1 && fBlocks.length === 11
+            !!sidF && liveSlides().length === npF + 1 && fBlocks.length === 12
               && !!fbRound.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:18\.750% \/ 25\.000%;"><img src="data:image\/png/.test(fbRound.content || '')
-              && !!fbEllipsePic.id && !!fbFillEllipse.id && !!fbFillRect.id && !!fbFillClamp.id && !!fbFillTile.id
+              && !!fbEllipsePic.id && !!fbFillEllipse.id && !!fbFillRect.id && !!fbFillClamp.id && fbTileImgs.length === 2
               && fbAlphaRound.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:[^"]+"><img /.test(fbAlphaRound.content || ''),
             `pages=${liveSlides().length} blocks=${fBlocks.length} round=${(fbRound.content || '').slice(0, 96)}`);
           t('clip: sp blipFill keeps crop/flip/alphaModFix rendering; plain pic markup unchanged',
@@ -8083,7 +8193,12 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && !!fbFlip.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(fbFlip.content || '')
               && fBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1,
             `crop=${!!fbCrop.id} flip=${!!fbFlip.id}`);
-          let fDomOk = false, fIn = false;
+          const tileRe = /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 160 80" preserveAspectRatio="none" style="width:100%;height:100%;display:block;"><defs><pattern id="(lctp\d+)" patternUnits="userSpaceOnUse" width="0\.75" height="0\.75" x="0" y="0"><image href="data:image\/png;base64,[^"]+" x="0" y="0" width="0\.75" height="0\.75" preserveAspectRatio="none"\/><\/pattern><\/defs><rect width="100%" height="100%" fill="url\(#\1\)"\/><\/svg><\/div>$/;
+          t('clip: a:tile-only img renders an inline SVG pattern (viewBox=shape box, 0.75×0.75pt cell, unique pattern ids)',
+            fbTileImgs.length === 2 && fbTileImgs.every((b) => tileRe.test(b.content || ''))
+              && !fBlocks.some((b) => (b.content || '').includes('background:#22AA66')),
+            fbTileImgs.map((b) => (b.content || '').slice(0, 120)).join(' | ').slice(0, 200));
+          let fDomOk = false, fIn = false, fSvgDom = false;
           if (fEl && fbRound.id && fbEllipsePic.id && fbFillEllipse.id) {
             try {
               const rBe = fEl.querySelector(`.edit-block[data-bid="${fbRound.id}"]`);
@@ -8108,6 +8223,18 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             } catch (_) {}
           }
           t('clip: preset-geometry DOM has non-zero computed border-radius; all blocks inside canvas', fDomOk && fIn);
+          if (fEl && fbTileImgs.length === 2) {
+            try {
+              const svgT = fEl.querySelector(`.edit-block[data-bid="${fbTileImgs[0].id}"] svg.lc-tile`);
+              const rT = svgT ? svgT.getBoundingClientRect() : null;
+              const patT = svgT ? svgT.querySelector('pattern') : null;
+              const rectT = svgT ? svgT.querySelector('rect') : null;
+              const patId = patT ? patT.getAttribute('id') : '';
+              fSvgDom = !!svgT && getComputedStyle(svgT).display === 'block' && !!rT && rT.width > 10 && rT.height > 5
+                && /^lctp\d+$/.test(patId || '') && (rectT ? rectT.getAttribute('fill') : '') === `url(#${patId})`;
+            } catch (_) {}
+          }
+          t('clip: tile SVG resolves in DOM (block display, real box, rect fill → its own pattern id)', fSvgDom);
           undo();
           t('clip: one undo removes the pasted fill/geometry fixture page', liveSlides().length === npF, `pages=${liveSlides().length}`);
           showSlide(0);
@@ -8279,6 +8406,148 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted grad/clip fixture page', liveSlides().length === npGG, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: grad/clip fixture selftest block', false, String(e)); }
+
+        // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
+        //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —
+        try {
+          const cvT = document.createElement('canvas'); cvT.width = 160; cvT.height = 90;
+          const cxT = cvT.getContext('2d');
+          cxT.fillStyle = '#DC1E1E'; cxT.fillRect(0, 0, 80, 45); cxT.fillStyle = '#1EAA3C'; cxT.fillRect(80, 0, 80, 45);
+          cxT.fillStyle = '#1E46DC'; cxT.fillRect(0, 45, 80, 45); cxT.fillStyle = '#F0C81E'; cxT.fillRect(80, 45, 80, 45);
+          const pngT = Uint8Array.from(atob(cvT.toDataURL('image/png').split(',')[1]), (c) => c.charCodeAt(0));
+          const tXf = (x, y, w, h, a) => `<a:xfrm${a || ''}><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const tGeom = (k, adj) => k === 'roundRect' && adj != null
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : `<a:prstGeom prst="${k || 'rect'}"><a:avLst/></a:prstGeom>`;
+          const tTile = (attrs) => `<a:tile${attrs ? ' ' + attrs : ''}/>`;
+          const tPic = (id, x, y, w, h, bf, o) => {
+            o = o || {};
+            return `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="TP${id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${bf}</p:blipFill><p:spPr>${tXf(x, y, w, h)}${tGeom(o.geom, o.adj)}</p:spPr></p:pic>`;
+          };
+          const tSp = (id, x, y, w, h, fill, o) => {
+            o = o || {};
+            return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="TS${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${tXf(x, y, w, h, o.xfrm)}${tGeom(o.geom, o.adj)}${fill || ''}</p:spPr>${o.txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"/><a:t>${o.txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          };
+          const tB = '<a:blip r:embed="rId2"/>';
+          const tSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + tPic(2, 20, 20, 200, 120, tB + tTile(''))
+            + tPic(3, 240, 20, 200, 120, tB + tTile('sx="50000" sy="25000" tx="635000" ty="-127000" algn="ctr"'))
+            + tPic(4, 460, 20, 200, 120, tB + tTile('sx="200%" sy="150%" algn="br" flip="x"'))
+            + tSp(5, 680, 20, 200, 120, '<a:blipFill>' + tB + tTile('flip="y" algn="t"') + '</a:blipFill>')
+            + tSp(6, 20, 170, 200, 120, '<a:blipFill>' + tB + tTile('flip="xy" algn="r"') + '</a:blipFill>')
+            + tSp(7, 240, 170, 200, 120, '<a:blipFill><a:blip r:embed="rId2"><a:alphaModFix amt="50000"/></a:blip><a:srcRect l="25000" r="25000" b="50000"/>' + tTile('') + '</a:blipFill>', { geom: 'roundRect', adj: 25000, xfrm: ' flipH="1"' })
+            + tSp(8, 460, 170, 200, 120, '<a:blipFill>' + tB + tTile('') + '</a:blipFill>', { txt: '平铺上文字' })
+            + tPic(9, 680, 170, 200, 120, tB + '<a:stretch><a:fillRect/></a:stretch>' + tTile('sx="50000"'))
+            + tSp(10, 20, 320, 200, 120, '<a:blipFill>' + tB + tTile('') + '</a:blipFill><a:solidFill><a:srgbClr val="22AA66"/></a:solidFill>')
+            + tPic(11, 240, 320, 200, 120, tB + tTile('tx="-1270000" ty="1270000" algn="bl" sx="0.00001" sy="10000000"'))
+            + tPic(12, 460, 320, 200, 120, tB + tTile('algn="weird" flip="zz" sx="0" sy="-5"'))
+            + tSp(13, 680, 320, 200, 120, '', { txt: '平铺对照' })
+            + '</p:spTree></p:cSld></p:sld>';
+          const tPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const tPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const tSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const tPptx = zipStore([
+            ['ppt/presentation.xml', tPres], ['ppt/_rels/presentation.xml.rels', tPresRels],
+            ['ppt/slides/slide1.xml', tSlide], ['ppt/slides/_rels/slide1.xml.rels', tSlideRels],
+            ['ppt/media/quad.png', pngT],
+          ]);
+          const tParsed = await parsePptxBytes(tPptx);
+          const tS0 = tParsed.slides[0] || {};
+          const tSl = tS0.shapes || [];
+          const tI = tSl.filter((x) => x.kind === 'img');
+          const tF = tSl.filter((x) => x.kind === 'fill');
+          const tTx = tSl.filter((x) => x.kind === 'text');
+          const T0 = tI[0] || {}, T1 = tI[1] || {}, T2 = tI[2] || {}, T3 = tI[3] || {}, T4 = tI[4] || {};
+          const T5 = tI[5] || {}, T6 = tI[6] || {}, T7 = tI[7] || {}, T8 = tI[8] || {}, T9 = tI[9] || {};
+          const tTxtTile = tTx.find((x) => /平铺上文字/.test(x.text || '')) || {};
+          const tTxtPlain = tTx.find((x) => /平铺对照/.test(x.text || '')) || {};
+          t('clip: a:tile parse — 96dpi cell from natural PNG size, sx/sy (number + %, clamp), tx/ty pt, bad attrs fallback',
+            tS0.skipped === 0 && tSl.length === 12 && tI.length === 10 && tF.length === 0 && tTx.length === 2
+              && !!T0.tile && T0.tile.sx === 1 && T0.tile.sy === 1 && T0.tile.tx === 0 && T0.tile.ty === 0 && T0.tile.algn === 'tl'
+              && T0.tile.w === 120 && T0.tile.h === 67.5 && T0.tile.nw === 160 && T0.tile.nh === 90 && !('flip' in T0.tile) && !('crop' in T0)
+              && !!T1.tile && T1.tile.sx === 0.5 && T1.tile.sy === 0.25 && T1.tile.tx === 50 && T1.tile.ty === -10 && T1.tile.algn === 'ctr'
+              && T1.tile.w === 60 && T1.tile.h === 16.88 && !('flip' in T1.tile)
+              && !!T2.tile && T2.tile.sx === 2 && T2.tile.sy === 1.5 && T2.tile.algn === 'br' && T2.tile.w === 240 && T2.tile.h === 101.25 && T2.tile.flip === 'x'
+              && !!T8.tile && T8.tile.tx === -100 && T8.tile.ty === 100 && T8.tile.algn === 'bl' && T8.tile.sx === 0.01 && T8.tile.sy === 100 && T8.tile.w === 1.2 && T8.tile.h === 6750
+              && !!T9.tile && T9.tile.sx === 1 && T9.tile.sy === 1 && T9.tile.algn === 'tl' && T9.tile.w === 120 && T9.tile.h === 67.5 && !('flip' in T9.tile),
+            JSON.stringify({ t0: T0.tile, t1: T1.tile, t2: T2.tile, t8: T8.tile, t9: T9.tile }).slice(0, 300));
+          t('clip: a:tile parse — flip y/xy, stretch beats tile, p:sp tile beats solidFill, p:sp with text stays text',
+            !!T3.tile && T3.tile.flip === 'y' && T3.tile.algn === 't' && T3.tile.w === 120 && T3.tile.h === 67.5
+              && !!T4.tile && T4.tile.flip === 'xy' && T4.tile.algn === 'r'
+              && T6.kind === 'img' && !('tile' in T6) && !('crop' in T6) && !('geom' in T6)
+              && !!T7.tile && T7.tile.w === 120 && T7.tile.h === 67.5 && T7.kind === 'img'
+              && tF.length === 0 && !('tile' in tTxtTile) && !('bg' in tTxtTile) && !('bg' in tTxtPlain)
+              && tTxtTile.kind === 'text' && /平铺上文字/.test(tTxtTile.text || '') && /平铺对照/.test(tTxtPlain.text || ''),
+            JSON.stringify({ t3: T3.tile, t4: T4.tile, t6tile: 'tile' in T6, t7: !!T7.tile, txt: tTxtTile.kind }).slice(0, 220));
+          t('clip: a:tile parse — srcRect crop shrinks cell; alphaModFix → opacity; shape flipH + roundRect geom kept; stretch parity',
+            !!T5.tile && T5.tile.w === 60 && T5.tile.h === 33.75 && T5.tile.nw === 160 && T5.tile.nh === 90 && T5.tile.algn === 'tl' && !('flip' in T5.tile)
+              && !!T5.crop && T5.crop.l === 0.25 && T5.crop.t === 0 && T5.crop.r === 0.25 && T5.crop.b === 0.5
+              && T5.opacity === 0.5 && T5.flipH === true && !T5.flipV
+              && !!T5.geom && T5.geom.prst === 'roundRect' && T5.geom.adj === 0.25,
+            JSON.stringify({ t5: T5.tile, crop: T5.crop, op: T5.opacity, g: T5.geom }).slice(0, 220));
+          const npT = liveSlides().length;
+          const sidT = await pastePptxSlideAsNewSlide(tParsed, 0);
+          const tBlocks = sidT ? (slideStoreBySid(sidT).blocks || []) : [];
+          const tEl = liveSlides().find((s) => sidOf(s) === sidT);
+          const tSvgBlocks = tBlocks.filter((b) => /<svg class="lc-tile" /.test(b.content || ''));
+          const tb0 = tSvgBlocks[0] || {}, tb1 = tSvgBlocks[1] || {}, tb2 = tSvgBlocks[2] || {}, tb3 = tSvgBlocks[3] || {};
+          const tb4 = tSvgBlocks[4] || {}, tb5 = tSvgBlocks[5] || {}, tb6 = tSvgBlocks[6] || {}, tb7 = tSvgBlocks[7] || {}, tb8 = tSvgBlocks[8] || {};
+          // svg blocks: T0..T5 (6) + T7 SpTileBeatsSolid (tb6) + T8 PicTileNegShift (tb7) + T9 PicTileBadAttrs (tb8)
+          t('clip: a:tile render — default cell at algn tl origin (0,0); ctr + tx/ty shift; clamped tiny/huge cell; bad attrs = default',
+            tBlocks.length === 12 && tSvgBlocks.length === 9
+              && (tb0.content || '').includes('<pattern id="lctp') && (tb0.content || '').includes('patternUnits="userSpaceOnUse" width="120" height="67.5" x="0" y="0"><image href="data:image/png;base64,') && (tb0.content || '').includes('x="0" y="0" width="120" height="67.5" preserveAspectRatio="none"/></pattern></defs><rect width="100%" height="100%" fill="url(#')
+              && (tb1.content || '').includes('width="60" height="16.88" x="120" y="41.56"><image href="data:image/png;base64,')
+              && (tb7.content || '').includes('width="1.2" height="6750" x="-100" y="-6530"><image href="data:image/png;base64,')
+              && (tb8.content || '').includes('width="120" height="67.5" x="0" y="0"><image href="data:image/png;base64,')
+              && (tb6.content || '').includes('width="120" height="67.5" x="0" y="0"><image href="data:image/png;base64,'),
+            JSON.stringify({ n: tBlocks.length, svg: tSvgBlocks.length, p0: (tb0.content || '').match(/<pattern[^>]*>/)?.[0] || '', p1: (tb1.content || '').match(/<pattern[^>]*>/)?.[0] || '' }).slice(0, 300));
+          const cntImg = (s) => ((s || '').match(/<image /g) || []).length;
+          t('clip: a:tile render — flip x doubles cell + 1 mirrored <g>, flip y vertical, flip xy 4 tiles (2w×2h cell)',
+            cntImg(tb0.content) === 1 && !/<g transform/.test(tb0.content || '')
+              && cntImg(tb2.content) === 2 && (tb2.content || '').includes('width="480" height="101.25" x="-40" y="18.75"') && (tb2.content || '').includes('<g transform="translate(480 0) scale(-1,1)">')
+              && cntImg(tb3.content) === 2 && (tb3.content || '').includes('width="120" height="135" x="40" y="0"') && (tb3.content || '').includes('<g transform="translate(0 135) scale(1,-1)">')
+              && cntImg(tb4.content) === 4 && (tb4.content || '').includes('width="240" height="135" x="80" y="26.25"')
+              && (tb4.content || '').includes('<g transform="translate(240 0) scale(-1,1)">') && (tb4.content || '').includes('<g transform="translate(0 135) scale(1,-1)">') && (tb4.content || '').includes('<g transform="translate(240 135) scale(-1,-1)">'),
+            JSON.stringify({ i0: cntImg(tb0.content), ix: cntImg(tb2.content), iy: cntImg(tb3.content), ixy: cntImg(tb4.content), p2: (tb2.content || '').match(/<pattern[^>]*>/)?.[0] || '' }).slice(0, 220));
+          t('clip: a:tile render — crop draws each tile via nested viewBox svg; alphaModFix → svg opacity; flipH + roundRect on wrapper; stretch/text controls unchanged',
+            !!tb5.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\);border-radius:15\.000% \/ 25\.000%;"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 200 120" preserveAspectRatio="none" style="width:100%;height:100%;display:block;opacity:0\.500;"><defs><pattern id="lctp\d+" patternUnits="userSpaceOnUse" width="60" height="33\.75" x="0" y="0"><svg x="0" y="0" width="60" height="33\.75" viewBox="40 0 80 45" preserveAspectRatio="none"><image href="data:image\/png;base64,[^"]+" x="0" y="0" width="160" height="90" preserveAspectRatio="none"\/><\/svg><\/pattern><\/defs><rect width="100%" height="100%" fill="url\(#lctp\d+\)"\/><\/svg><\/div>$/.test(tb5.content || '')
+              && tBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1
+              && !tBlocks.some((b) => /平铺上文字/.test(b.content || '') && /lc-tile|background:/.test(b.content || ''))
+              && !tBlocks.some((b) => (b.content || '').includes('background:#22AA66')),
+            JSON.stringify({ t5: (tb5.content || '').slice(0, 150) }).slice(0, 220));
+          let tDomOk = false, tIn = false;
+          if (tEl && tb0.id && tb5.id) {
+            try {
+              const svg0 = tEl.querySelector(`.edit-block[data-bid="${tb0.id}"] svg.lc-tile`);
+              const r0 = svg0 ? svg0.getBoundingClientRect() : null;
+              const pat0 = svg0 ? svg0.querySelector('pattern') : null;
+              const rect0 = svg0 ? svg0.querySelector('rect') : null;
+              const pid0 = pat0 ? pat0.getAttribute('id') : '';
+              const allIds = Array.from(tEl.querySelectorAll('svg.lc-tile pattern')).map((n) => n.getAttribute('id'));
+              const uniqIds = new Set(allIds).size === allIds.length && allIds.length === 9;
+              const be5 = tEl.querySelector(`.edit-block[data-bid="${tb5.id}"]`);
+              const wrap5 = be5 && be5.querySelector('div[style*="position:relative"]');
+              const svg5 = be5 && be5.querySelector('svg.lc-tile');
+              const w5tr = wrap5 ? getComputedStyle(wrap5).transform : '';
+              const w5br = wrap5 ? getComputedStyle(wrap5).borderTopLeftRadius : '';
+              const svg5op = svg5 ? getComputedStyle(svg5).opacity : '';
+              tDomOk = !!svg0 && getComputedStyle(svg0).display === 'block' && !!r0 && r0.width > 10 && r0.height > 5
+                && /^lctp\d+$/.test(pid0 || '') && (rect0 ? rect0.getAttribute('fill') : '') === `url(#${pid0})` && uniqIds
+                && /matrix\(-1,/.test(w5tr) && !!w5br && w5br !== '0px' && svg5op === '0.5';
+              const srT = slideCanvasScreenRect(tEl);
+              tIn = tBlocks.every((b) => {
+                const be = tEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
+                if (!be) return false;
+                const r = be.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.left >= srT.x - 8 && r.top >= srT.y - 8 && r.right <= srT.x + srT.w + 8 && r.bottom <= srT.y + srT.h + 10;
+              });
+            } catch (_) {}
+          }
+          t('clip: a:tile DOM — svg.lc-tile rendered with real box, 9 unique pattern ids matched by rect fill, flipH/opacity/border-radius computed, blocks in canvas', tDomOk && tIn);
+          undo();
+          t('clip: one undo removes the pasted tile fixture page', liveSlides().length === npT, `pages=${liveSlides().length}`);
+          showSlide(0);
+        } catch (e) { t('clip: tile fixture selftest block', false, String(e)); }
 
 
         // object-level copy HTML must keep style attributes intact when the computed font stack has quotes
