@@ -2,16 +2,16 @@
 id = "dengtan-selfdemo"
 title = "登壇 <span class=\"accent\">Dengtan</span>"
 kicker = "LongCarve Deck · 用它自己讲它自己"
-subtitle = "零依赖、单文件、离线可用的 HTML 演讲框架 —— 你现在看到的这一页，就是它的产物"
-notes = "这份 deck 是引擎的自我介绍，由 CI 每次 push 构建后发到 GitHub Pages。它同时是一次真实的 e2e：能看到这句话，说明构建链路是通的。"
-# theme 整行不写 = 家族默认 雕龍 longcarve
+subtitle = "单文件 HTML 幻灯片框架 × 浏览器内 Studio × 现代剪贴板：22 页覆盖近期 45 个提交"
+notes = "这份 deck 是引擎的自我介绍，由 CI 每次 push 构建并过 qa_smoke 闸门后发到 GitHub Pages。它同时是一次真实的端到端验收：能看到这句话，说明构建链路是通的。"
+theme = "atlas"
 
-# 标题页左下的等宽装饰块(引擎缺省不画, 由 deck 自己给)。这一份讲的是引擎本身,
-# 所以画它的构建形状: 三类输入进 build.py, 出来一个离线单文件。
+# 标题页左下的等宽装饰块（引擎缺省不画，由 deck 自己给）。
 deco = """
 sections/*.html  ─┐
-runtime/*.js|css  ┼─ build.py ─→ index.html
-vendor/*.js      ─┘             single file · offline"""
+runtime/*.js|css  ┼─ build.py ─→ index.html  (5.78 MB core / 5.85 MB file)
+vendor/*.js       ─┘               22 slides · offline · editable"""
 
+# 家族默认讲法：聚焦优先（best-practices/README.md §1）。
 [behavior]
 fragments = "spotlight"

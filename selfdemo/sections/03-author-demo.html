@@ -1,0 +1,209 @@
+<!-- 03 · 作者能力与页内演示：布局/引文/knobs、单文件代价互动页、LCDemo 状态契约。 -->
+<section class="slide layout-two-cols" data-title="布局、引文与 knobs"
+         data-knobs="cols:2-4=2|show:1-5=4|accent:violet,cyan,amber,rose=violet">
+  <h2>布局、可点引文与 knobs：页面既能读，也能当场调</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>命名布局</b>：<code>layout-*</code> 提供 default / two-cols / three-cols / image-left / image-right / center / quote / section / statement / cover / agenda / timeline / compare；类留在 DOM，演示与导出都保留 <span class="cite">[SPEC.md 动画与交互; x-layouts.css]</span></li>
+        <li><b>可点引文</b>：在 <code>cites.toml</code> 登记 <code>pdf</code> + <code>page</code>/<code>q</code>，正文写 <code>data-cite-key</code>；构建期渲染原文证据，裸鼠标直接点开，<code>cite_find.py --verify</code> 体检 <span class="cite">[README.md §4.8]</span></li>
+        <li><b>论文原图</b>：<code>&lt;img data-paper-src="paper.pdf#page=3&amp;clip=l,t,w,h"&gt;</code> 构建期用 pdftoppm + PIL 裁切并以 data URI 内嵌，不手截图 <span class="cite">[SPEC.md 硬规则一]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <div class="knob-grid" data-knob-count="show">
+        <div class="kcard"><strong>cols 滑杆</strong><p>改这一页的列数</p></div>
+        <div class="kcard"><strong>show 滑杆</strong><p>只保留前 N 个模块</p></div>
+        <div class="kcard"><strong>accent 下拉</strong><p>风格内 5 组配色</p></div>
+        <div class="kcard"><strong>density / focus</strong><p>讲述↔自读密度与重点块</p></div>
+        <div class="kcard"><strong>第 5 块</strong><p>默认被 show=4 藏起来</p></div>
+      </div>
+      <p class="note">旋钮只写 CSS 变量 <code>--k-*</code> 与 <code>data-k-*</code>；按 <code>E</code> 进 Studio 后右栏直接拖，值随 <code>edits.json</code> 走。 <span class="cite">[README.md §3.8]</span></p>
+    </div>
+  </div>
+  <p class="takeaway">👉 可调的一页不是再跑一轮生成，而是当场拧旋钮；但请先用命名布局。</p>
+  <aside class="notes">进 Studio 后右栏「设计」可看到本页参数；show 默认 4，把第 5 块放出来可现场演示栅格重排。</aside>
+</section>
+
+<!-- 护城河页：保留并更新「单文件代价」互动演示，数字来自 runtime/ 与 vendor/ 的真实字节。 -->
+<section class="slide" id="demo-inline-cost" data-title="演示 · 单文件的代价">
+  <h2>「全部内联」到底贵在哪：自己点掉一样，看体积和能力同时掉下去</h2>
+
+  <style>
+    #demo-inline-cost .ic-wrap { display: flex; gap: 18px; align-items: stretch; margin-top: 2px; }
+    #demo-inline-cost .ic-left { flex: 1.05; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+    #demo-inline-cost .ic-right { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+    #demo-inline-cost .ic-ctrl { display: flex; flex-wrap: wrap; gap: 8px 10px; }
+    #demo-inline-cost .ic-btn { font-size: 14px; padding: 5px 12px; border-radius: 8px; cursor: pointer;
+      border: 1px solid rgba(127,127,127,.42); background: rgba(127,127,127,.10); font-weight: 600;
+      font-family: inherit; transition: background .18s, border-color .18s, opacity .18s; }
+    #demo-inline-cost .ic-btn[data-on="1"] { background: rgba(200,72,47,.22); border-color: rgba(200,72,47,.66); }
+    #demo-inline-cost .ic-btn[data-on="0"] { opacity: .55; text-decoration: line-through; }
+    #demo-inline-cost .ic-bar { display: flex; height: 30px; border-radius: 8px; overflow: hidden;
+      border: 1px solid rgba(127,127,127,.35); background: rgba(127,127,127,.08); }
+    #demo-inline-cost .ic-seg { display: flex; align-items: center; justify-content: center;
+      font-size: 11.5px; font-weight: 700; letter-spacing: .02em; white-space: nowrap; overflow: hidden;
+      transition: flex-grow .45s ease, opacity .3s; color: #14100e; }
+    #demo-inline-cost .ic-seg-base { background: #8d8578; }
+    #demo-inline-cost .ic-seg-katex { background: #d9a441; }
+    #demo-inline-cost .ic-seg-fonts { background: #b9873a; }
+    #demo-inline-cost .ic-seg-hljs { background: #6f9e7a; }
+    #demo-inline-cost .ic-seg-mermaid { background: #c8482f; color: #fdf6ec; }
+    #demo-inline-cost .ic-total { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 15px; }
+    #demo-inline-cost .ic-total b { font-size: 25px; }
+    #demo-inline-cost .ic-pane { border: 1px solid rgba(127,127,127,.3); border-radius: 9px; padding: 8px 11px;
+      font-size: 13.5px; line-height: 1.5; }
+    #demo-inline-cost .ic-pane h4 { margin: 0 0 5px; font-size: 12.5px; letter-spacing: .06em;
+      opacity: .72; font-weight: 700; font-family: inherit; }
+    #demo-inline-cost .ic-loss { margin: 0; padding-left: 1.1em; }
+    #demo-inline-cost .ic-loss li { padding: 1px 0; }
+    #demo-inline-cost .ic-ok { opacity: .62; font-style: italic; }
+    #demo-inline-cost .ic-note { font-size: 12.5px; opacity: .74; }
+  </style>
+
+  <div class="ic-wrap">
+    <div class="ic-left">
+      <div class="ic-ctrl">
+        <button class="ic-btn" id="ic-katex" type="button" data-on="1">KaTeX 引擎</button>
+        <button class="ic-btn" id="ic-fonts" type="button" data-on="1">KaTeX 字体（base64）</button>
+        <button class="ic-btn" id="ic-hljs" type="button" data-on="1">highlight.js</button>
+        <button class="ic-btn" id="ic-mermaid" type="button" data-on="1">mermaid</button>
+        <button class="ic-btn" id="ic-reset" type="button">↺ 全开</button>
+      </div>
+      <div class="ic-bar" id="ic-bar"></div>
+      <div class="ic-total" id="ic-total"></div>
+      <div class="ic-note" id="ic-note"></div>
+    </div>
+    <div class="ic-right">
+      <div class="ic-pane"><h4>省下体积的代价</h4><ul class="ic-loss" id="ic-loss"></ul></div>
+      <div class="ic-pane"><h4>为什么不做成 CDN 外链</h4>
+        一旦外链，断网 / 十年后 / 审稿人的隔离网络里就打不开了；而单文件的代价是<strong>一次性</strong>的
+        ——5.78 MB 拷进 U 盘不心疼，讲到一半加载不出公式才心疼。
+        <span class="cite">[README.md §设计原则]</span></div>
+      <p class="note">字体税：base64 把 $n$ 字节变成 $\lceil n/3 \rceil \cdot 4$ 字节，约 $1.37\times$；
+        这行公式本身也是 KaTeX 现场排的。 <span class="cite">[build.py §6.1]</span></p>
+    </div>
+  </div>
+
+  <p class="takeaway">👉 mermaid 一个库就占 3.57 MB（约 62%）。知道这件事，才谈得上「这页图值不值得用流程图画」。</p>
+
+  <aside class="notes">⏱ 约 90 秒，全场唯一必须动手的一页。
+    脚本：①先点掉 mermaid——体积条塌掉一大截，右侧立刻列出「流程图退化成纯文本」；
+    ②再点掉 KaTeX 字体——这一项是 woff2 转 base64，约 347 KB；
+    ③全部点掉，剩下 runtime 1.44 MB；④点「全开」回到出厂状态。
+    诚实边界：数字取自当前仓 runtime/ 与 vendor/ 的实际字节：runtime 1,443,299；KaTeX JS+CSS 300,053；
+    字体 base64 约 346,389；hljs 130,120；mermaid 3,565,102，合计 5,784,963 bytes ≈ 5.78 MB。</aside>
+
+  <script>
+  // 真相只在 state 里：四个开关。体积、占比、损失清单全部是它的纯函数（DEMO_STATE.md §派生量不进 state）。
+  LCDemo('demo-inline-cost', {
+    state: { katex: true, fonts: true, hljs: true, mermaid: true },
+    render: function (root, s) {
+      // 真实内联字节：runtime/ + KaTeX JS/CSS + woff2 base64 估算 + hljs + mermaid.min.js。
+      var PARTS = [
+        { key: 'base',    cls: 'ic-seg-base',    bytes: 1443299, label: 'runtime', on: true },
+        { key: 'katex',   cls: 'ic-seg-katex',   bytes: 300053,  label: 'KaTeX',   on: s.katex },
+        { key: 'fonts',   cls: 'ic-seg-fonts',   bytes: 346389,  label: '字体',    on: s.fonts },
+        { key: 'hljs',    cls: 'ic-seg-hljs',    bytes: 130120,  label: 'hljs',    on: s.hljs },
+        { key: 'mermaid', cls: 'ic-seg-mermaid', bytes: 3565102, label: 'mermaid', on: s.mermaid }
+      ];
+      var total = 0, i;
+      for (i = 0; i < PARTS.length; i++) if (PARTS[i].on) total += PARTS[i].bytes;
+
+      var bar = root.querySelector('#ic-bar');
+      bar.textContent = '';
+      for (i = 0; i < PARTS.length; i++) {
+        var p = PARTS[i];
+        if (!p.on) continue;
+        var seg = document.createElement('div');
+        seg.className = 'ic-seg ' + p.cls;
+        seg.style.flexGrow = String(p.bytes);
+        seg.style.flexBasis = '0';
+        var share = Math.round(p.bytes / total * 100);
+        seg.textContent = share >= 7 ? (p.label + ' ' + share + '%') : '';
+        seg.title = p.label + ' ≈ ' + Math.round(p.bytes / 1000) + ' KB';
+        bar.appendChild(seg);
+      }
+
+      var mb = (total / 1e6).toFixed(2);
+      root.querySelector('#ic-total').innerHTML =
+        '核心内联体积 ≈ <b>' + mb + ' MB</b>　（全开 5.78 MB；runtime 1.44 + vendor 4.34）';
+
+      var LOSS = [
+        { on: !s.katex,   t: '行内与块级公式退回原始 <code>$…$</code> 文本' },
+        { on: !s.fonts,   t: '公式仍排版，但字形回落到系统字体，断网时更明显' },
+        { on: !s.hljs,    t: '代码块变成无高亮的等宽文本（行步进仍在）' },
+        { on: !s.mermaid, t: '<code>&lt;pre class="mermaid"&gt;</code> 原样显示成流程图源码' }
+      ];
+      var ul = root.querySelector('#ic-loss');
+      ul.textContent = '';
+      var any = false;
+      for (i = 0; i < LOSS.length; i++) {
+        if (!LOSS[i].on) continue;
+        any = true;
+        var li = document.createElement('li');
+        li.innerHTML = LOSS[i].t;
+        ul.appendChild(li);
+      }
+      if (!any) {
+        var okli = document.createElement('li');
+        okli.className = 'ic-ok';
+        okli.textContent = '全开：公式、代码高亮、流程图、离线字体都在。';
+        ul.appendChild(okli);
+      }
+
+      root.querySelector('#ic-note').innerHTML = s.mermaid
+        ? 'mermaid 占 <b>' + Math.round(3565102 / total * 100) + '%</b> —— 一个只在少数页用到的库，扛走了大半产物。'
+        : '关掉 mermaid，产物立刻回到 <b>2.2 MB 级</b>：这就是「这页图要不要用流程图」的真实代价。';
+
+      var KEYS = ['katex', 'fonts', 'hljs', 'mermaid'];
+      for (i = 0; i < KEYS.length; i++) {
+        root.querySelector('#ic-' + KEYS[i]).dataset.on = s[KEYS[i]] ? '1' : '0';
+      }
+    },
+    wire: function (root, api) {
+      var KEYS = ['katex', 'fonts', 'hljs', 'mermaid'];
+      KEYS.forEach(function (k) {
+        root.querySelector('#ic-' + k).addEventListener('click', function (e) {
+          e.stopPropagation();
+          var patch = {};
+          patch[k] = !api.state[k];
+          api.set(patch);
+        });
+      });
+      root.querySelector('#ic-reset').addEventListener('click', function (e) {
+        e.stopPropagation();
+        api.reset();
+      });
+    }
+  });
+  </script>
+</section>
+
+<section class="slide layout-two-cols" data-title="LCDemo 状态契约">
+  <h2>页内演示：状态不进闭包，观众窗口才能画出同一帧</h2>
+  <div class="cols">
+    <div class="col">
+      <div class="note" style="border-left:3px solid var(--accent);padding:8px 12px;font-style:italic;background:rgba(127,127,127,.07);border-radius:0 8px 8px 0">一个手写演示把「第几步」存在闭包变量里，引擎看不见；讲者点了按钮，投影一动不动——不是同步坏了，是状态不在可同步的容器里。</div>
+      <ul>
+        <li><b>state</b> 只放 JSON 值；<b>render(root, s)</b> 幂等全量重画；事件第一行 <code>stopPropagation()</code>，只调 <code>api.set()</code> <span class="cite">[DEMO_STATE.md §三条铁律]</span></li>
+        <li>派生量不进 state，每次 render 现算；晚开的窗口用 <code>demoask</code> 追问当前状态 <span class="cite">[DEMO_STATE.md §派生量]</span></li>
+        <li>它走独立频道 <code>lcdeck-demo::&lt;deck.id&gt;</code>，与 deck 的 nav 频道并行 <span class="cite">[README.md §2.5]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <pre><code class="language-javascript">LCDemo('demo-id', {
+  state:  { step: 0, thr: 50 },
+  render: function (root, s, api) {
+    /* 只读 s，全量重画 DOM */
+  },
+  wire: function (root, api) {
+    /* 只绑一次事件，只调 api.set / api.reset */
+  }
+});</code></pre>
+      <p class="note">上一页的体积条就是这套契约的最小实例：开关在 state，占比与损失清单是纯函数派生。</p>
+    </div>
+  </div>
+  <p class="takeaway">👉 做方法演示前先读 <code>DEMO_STATE.md</code>：让「可同步」成为结构，而不是事后补的逻辑。</p>
+  <aside class="notes">这一页解释上一页为什么能同步到观众窗口；三条铁律：状态 JSON 化、render 幂等、事件只改状态。</aside>
+</section>

@@ -1,0 +1,48 @@
+<!-- 02 · 演示模式与内容作者核心：先看台上怎么讲，再看内容怎么写。 -->
+<section class="slide layout-two-cols" data-title="演示模式">
+  <h2>演示模式：一页舞台，三种「手」，两个窗口</h2>
+  <div class="cols">
+    <div class="col">
+      <h3>键盘与三支笔</h3>
+      <ul>
+        <li class="fragment"><b>裸鼠标</b>只翻页（左右 32% 分界），但真控件和<strong>可点引文</strong>照常可点；<code>L</code> 激光笔左键交互、右键翻页；<code>I</code> 指月 / <code>Z</code> 放大镜吞掉所有点击 <span class="cite">[README.md §2.1–2.2]</span></li>
+        <li class="fragment"><code>→ / Space</code> 步进，<code>Shift+→</code> 整页跳，连按进入 rush 快进；<code>G</code> 跳页、<code>/</code> 搜标题、<code>B/W</code> 黑/白屏、<code>H</code> 帮助 <span class="cite">[README.md §2.1]</span></li>
+        <li class="fragment"><code>O</code> 总览网格，<code>Esc</code> 优先关演讲者台；<code>E</code> 进编辑器、<code>T</code> 循环主题 <span class="cite">[README.md §2.1]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>讲者台、观众同步与图片卡</h3>
+      <ul>
+        <li><code>P</code> 演讲者台：当前页是<strong>真身</strong>（KaTeX / Mermaid / LCDemo 都可交互），加下一页预览、备注、计时器与观众窗口 <span class="cite">[README.md §2.3]</span></li>
+        <li><code>?audience=1</code> 观众窗口通过 <code>BroadcastChannel</code> 同步：nav / fragment / theme / 激光 / spotlight / cite / pause / mag / imgcard / draw <span class="cite">[README.md §2.4]</span></li>
+        <li><code>L</code> + 点图弹图片卡：滚轮以光标缩放 1–8×、<code>Alt</code> 快挡、拖拽平移、双击 1×⇄2.5×，放大到哪观众看到哪 <span class="cite">[README.md §2.2.1]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 台上看不见鼠标指针，所以「指哪」交给三种手；「要同步什么」交给明确的协议消息。</p>
+  <aside class="notes">现场可按 L 点一条要点看聚焦，按 P 看演讲者台；提醒观众窗口用 ?audience=1 打开。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="内容作者能力">
+  <h2>写作者能力：内容是一段 HTML，交互是引擎原生</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li class="fragment"><b>fragments / spotlight</b>：默认一进页内容全在，点哪条亮哪条；<code>.fragment</code> 支持 fade-up / grow / highlight-red，<code>data-fragment-index</code> 成组同步 <span class="cite">[README.md §4.2]</span></li>
+        <li class="fragment"><b>代码行步进</b>：<code>data-line-steps="1|2-4|5|all"</code> 只切 class（<code>.is-active</code> / <code>.hl-dim</code>），不改布局 <span class="cite">[README.md §4.3]</span></li>
+        <li class="fragment"><b>KaTeX / hljs / Mermaid</b>：公式、代码高亮、流程图全部离线内联；换主题时 Mermaid 按明暗重渲染 <span class="cite">[README.md §4.4–4.6]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <pre data-line-steps="1|2-4|5"><code class="language-python">def build(deck_dir):
+    cfg = load_config(deck_dir)
+    body = read_sections(deck_dir)
+    out = inline_assets(body, cfg)   # 内联资源
+    return write(out)                # 单个 HTML</code></pre>
+      <div class="eq">$$\hat{A}_i = \frac{r_i - \operatorname{mean}(r)}{\operatorname{std}(r)}$$</div>
+      <p class="note">公式、代码、流程图都离线渲染，不请求 CDN。 <span class="cite">[README.md §4.4–4.6]</span></p>
+    </div>
+  </div>
+  <p class="takeaway">👉 一页一条信息：装不下就拆页，不靠缩小字号硬塞。</p>
+  <aside class="notes">这里演示默认 spotlight 讲法；代码块按行分三步高亮，右下公式是 KaTeX 现场排的。</aside>
+</section>

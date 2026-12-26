@@ -1,0 +1,73 @@
+<!-- 04 · Studio 三栏编辑器：左缩略图 / 中舞台 / 右栏，对象操作、透视眼与批注闭环。 -->
+<section class="slide layout-three-cols" data-title="Studio 三栏">
+  <h2>按 <code>E</code>：Studio 三栏把 WYSIWYG 和工程化落盘放进同一屏</h2>
+  <div class="cols">
+    <div class="col">
+      <h3>左栏 · 缩略图</h3>
+      <ul>
+        <li>实时缩略图，拖拽排序、双击改名、悬停复制/删除，支持筛选页码或标题 <span class="cite">[README.md Studio 三栏]</span></li>
+        <li><code>＋</code> 新建页；缩略图 <code>⎘</code> 可直接复制整页到剪贴板 <span class="cite">[runtime/studio.js]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>中栏 · 舞台</h3>
+      <ul>
+        <li>舞台缩放适配视口，拖动/缩放/双击改字仍由 <code>editor.js</code> 负责 <span class="cite">[README.md §3.5–3.7]</span></li>
+        <li>磁吸参考线、<code>x,y</code> / <code>w×h</code> HUD、方向键 1px 微调、Shift 多选与框选 <span class="cite">[README.md §3.7]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>右栏 · 四 tab</h3>
+      <ul>
+        <li>设计（主题/版式/本页 knobs）、插入（文本/图片/HTML/模板页）、备注、检查（对象属性/存储） <span class="cite">[runtime/studio.js]</span></li>
+        <li>顶栏：撤销/重做、<code>⌘K</code> 命令、导出 HTML/JSON/PDF、⇧ 提升全部、▶ 放映 <span class="cite">[README.md Studio 三栏]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 旧的浮动工具栏与旋钮面板在 Studio 下隐藏，旋钮改为右栏内联；编辑仍是 DOM 即真源。</p>
+  <aside class="notes">按 E 实机演示左栏缩略图拖动、右栏切四 tab、⌘K 打开命令面板；本页三栏就是 Studio 的布局隐喻。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="舞台对象与编辑操作">
+  <h2>舞台上的对象：原生 DOM 与自由块共用一套 WPS 式操控</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>统一对象层</b>：文本框、图片、表格与自由块共用选择层；单选 8 个手柄；表格拖列边界改列宽、<code>⊞</code> 整表移动；原生对象支持直接拖动与双击改字 <span class="cite">[README.md §3.7]</span></li>
+        <li><b>磁吸与排列</b>：吸附页面与其它块的左/中/右、上/中/下，阈值 6px，<code>Alt</code> 临时关闭；方向键 1px / <code>Shift</code> 10px；多选后对齐、等距、<code>↑层/↓层</code>、锁定 <span class="cite">[README.md §3.7]</span></li>
+        <li><b>格式刷</b>：刷字号、字重、斜体、颜色；刷一次自动退出，按住 <code>Alt</code> 连续刷，<code>Esc</code> 取消 <span class="cite">[README.md §3.3]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>提升（promote）</b>：悬浮 <code>⤴</code>、右键、<code>⌘K</code>、右栏「转为自由块」或顶栏 ⇧ 提升全部；克隆到 <code>.edit-overlay</code>，原元素保留占位，整批只记一条历史 <span class="cite">[README.md §3.2]</span></li>
+        <li><b>收回（demote）</b>：手柄 <code>⤵</code> 把内容收回流内并恢复占位；固定舞台按 <code>--stage-scale</code> 换算坐标、保留宽高 <span class="cite">[README.md §3.2]</span></li>
+        <li><b>诚实边界</b>：流式主题整页「提升全部」会破坏祖先 CSS 作用域，且 px 快照不随主题/视口重算；要自由版式先用命名布局，或逐个提升当场检查 <span class="cite">[SPEC.md 提升的已知风险]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 提升是显式动作，不是默认编辑方式；平时单击选中、直接拖动、双击改字都不会克隆节点。</p>
+  <aside class="notes">现场可选中一个原生文本框看 8 手柄与右栏检查面板；提升后用 ⤵ 收回，演示一次撤销。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="透视眼、批注与插件">
+  <h2>人 → AI 的闭环，以及可插拔的主题 / 模板 / 存储</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>共用锚点</b>：<code>{deck, slide, slides, sid, title, path, kind, tag, cls, bid}</code>；<code>path</code> 是 childIndex 链，<code>__deckPathEl(slide, path)</code> 可一步回到同一元素 <span class="cite">[README.md §3.9]</span></li>
+        <li><b>👁 透视</b>：悬停高亮并标出组件类型；点击弹卡看类型 / 锚点 / 代码，自由块给作者 Markdown/HTML 源码，其它剥离编辑脚手架；可复制代码或直接转批注 <span class="cite">[README.md §3.9]</span></li>
+        <li><b>☝ 批注</b>：写意见 + P0/P1/P2；先存 <code>store.feedback</code>，再 POST <code>/__feedback__</code> 写 <code>feedback.jsonl</code> 并建 board 卡，卡号回写页面徽标；不可达时 <code>pending:true</code> 本地保留 <span class="cite">[README.md §3.9]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>统一插件发现</b>：<code>build.py</code> 从最近 <code>plugins/catalog.json</code> 读取已装插件，再读每个插件根的 <code>longcarve-plugin.json</code> 的 <code>provides.deck</code>（主题 / 模板 / 版式） <span class="cite">[README.md Studio 三栏与统一插件]</span></li>
+        <li><b>Markdown 往返</b>：<code>tools/deck_md.py from-md</code> / <code>to-md</code> 支持简单稿双向转换（有损，保留 HTML 原稿优先） <span class="cite">[README.md Studio 三栏]</span></li>
+        <li><b>三种存储后端</b>：<code>file</code>（默认写 <code>edits.json</code>，构建权威）、<code>plugin-data</code>（Board 数据面 + 本地缓存）、<code>board-card</code>（隐藏索引卡）；断网回退写本地并提示 <span class="cite">[README.md §7]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 批注不是「第 3 页那个框有点怪」，而是带坐标和当时 HTML 的可执行任务卡。</p>
+  <aside class="notes">说明批注卡片会带 artifact:deck:<id> 与组件锚点；存储选择器在右栏检查 tab 底部，qa_smoke 会检查三个 option 值。</aside>
+</section>

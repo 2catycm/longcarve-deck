@@ -1,0 +1,117 @@
+<!-- 06 · 主题、发布、质量闸门与边界：收口到「怎么用」和「哪些不做」。 -->
+<section class="slide layout-two-cols" data-title="主题矩阵与发布">
+  <h2>主题矩阵、Pages CI 与两种 PPTX 路径</h2>
+  <div class="cols">
+    <div class="col">
+      <h3>主题矩阵</h3>
+      <ul>
+        <li>8 个 <code>data-theme</code> 值：<code>""</code> Dark-Tech、<code>atlas</code>（缺省）、<code>longcarve/2</code>、<code>thu</code>、<code>thu-dark</code>、<code>thu-ppt</code>、<code>minimal</code>；<code>T</code> 循环、Studio 下拉、观众同步 <span class="cite">[README.md §5; runtime/editor.js THEMES]</span></li>
+        <li><code>theme</code> 缺省 Atlas，显式 <code>theme=""</code> 才是 Dark-Tech；<code>thu-ppt</code> 固定 1280×720 舞台（<code>.stage-frame/.stage-canvas</code> + <code>--stage-scale</code>） <span class="cite">[README.md §5]</span></li>
+        <li>固定舞台双向：<code>pptx_to_thu_ppt.py</code> 逐页复刻；<code>thu_ppt_to_pptx.py</code> 把色块/图片/文本/表格/备注/页码导回原生 OOXML <span class="cite">[SPEC.md 复刻型固定舞台]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>发布与导出</h3>
+      <ul>
+        <li><b>Pages CI</b>：构建 <code>selfdemo</code> → <code>qa_smoke.py</code> → 部署 <code>_site/index.html</code>；配 <code>pages_url</code> 比对本地产物与 <code>latest.json</code>，线上更新则 <code>location.replace</code> 保留 <code>#N</code>，离线/404/CORS 留本地 <span class="cite">[README.md §6.5; .github/workflows/pages.yml]</span></li>
+        <li><b>多 deck 站点</b>：<code>tools/pages.py</code> 生成 <code>_site/&lt;deck&gt;/index.html</code> + <code>latest.json</code> + <code>decks.json</code> + 入口页；模板可复用 <span class="cite">[README.md §6.5]</span></li>
+        <li><b>PPTX 导出</b>：<code>node export_deck.mjs &lt;deck-dir&gt; [--pptx] [--pdf]</code> 每页全幅图 + 真实 notes（KaTeX/Mermaid 保真；可编辑原稿仍是 HTML）；固定舞台走原生 OOXML <span class="cite">[export_deck.mjs; README.md §8]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 发布不是把文件丢上服务器：CI 每次 push 先过构建 + 闸门，线上永远是过闸门的版本。</p>
+  <aside class="notes">按 T 可现场循环 8 个主题；thu-ppt 只在固定舞台 deck 里完整呈现，切换时注意演示主题与内容匹配。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="质量闸门">
+  <h2>质量闸门：交互自检、三遍渲染与版式审计都过才算能上台</h2>
+  <div class="cols">
+    <div class="col">
+      <div class="two">
+        <div class="kpi"><div class="kpi-num">275</div>selftest PASS / 0 FAIL</div>
+        <div class="kpi"><div class="kpi-num">0</div>page errors</div>
+        <div class="kpi"><div class="kpi-num" style="font-size:38px">1600×900</div>audit 固定视口</div>
+        <div class="kpi"><div class="kpi-num">55/55</div>真实 OS 剪贴板探针</div>
+      </div>
+      <p class="note">示例 deck 与 midterm 固定舞台 deck 双跑；独立验收脚本另跑真实系统剪贴板，m2e 23/23、chain 23/23。</p>
+    </div>
+    <div class="col">
+      <ul>
+        <li><code>?selftest=1</code>：页面内断言编辑器、磁吸/对齐/微调/锁定、knobs、整页/对象级/跨主题/PPTX/RTF/URI 剪贴板路径，结果写 <code>#lcdeck-selftest</code> <span class="cite">[runtime/editor.js §15; qa_smoke.py]</span></li>
+        <li><code>qa_smoke.py</code> 三遍渲染：DOM/特性断言（按 deck 源码是否使用 gated）→ selftest → Studio shell/thumbs/knobs/storage selector；<code>?audit=1</code> 在 1600×900 量溢出/出舞台/字号 &lt;11px/重叠 <span class="cite">[qa_smoke.py]</span></li>
+        <li>夹具与探针：clip / cross_theme_font / object_fidelity / object_rich / object_extras / portable_extras / portable_table_recopy / RTF / chooser / PPTX geom·fill·tile·rot·grp·grad·custGeom·textBgGeom·solidAlpha <span class="cite">[README.md §3.3; tools/*_probe.json]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 一个演讲工具最贵的 bug 是<strong>上台前十分钟才发现</strong>，所以闸门优先于新特性。</p>
+  <aside class="notes">强调 selftest 275 是 example 与 midterm 都通过；本页 deck 自身在构建后也会跑同一套 selftest 与 audit。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="诚实边界">
+  <h2>还没做好的地方，写在 README/SPEC 里而不是藏起来</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>提升与流式版式</b>：流式主题整页「提升全部」会破坏祖先 CSS 作用域，块是一次性 px 快照，换主题/视口不重排；优先命名布局或逐个提升当场检查 <span class="cite">[README.md §3.2; SPEC.md 提升的已知风险]</span></li>
+        <li><b>跨应用剪贴板</b>：浏览器读不到 Office 私有对象模型，SmartArt/组合矢量/动画不能无损互转；macOS 版 WPS 教育版常只写图片口味，WPS→longcarve 实际走 <code>image/png</code> + 尺寸启发式 <span class="cite">[README.md §3.3]</span></li>
+        <li><b>跨主题便携</b>：root <code>transform</code> 明确不做；filter 仅白名单，<code>url()/expression()</code> 或未知函数整条丢弃；伪元素仅纯字符串 static/relative，absolute/fixed 跳过；单表格自由块与文本并列或非唯一单表仍走 text 路径 <span class="cite">[README.md §3.3 portable extras]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>PPTX 解析</b>：图表 / SmartArt / 动画 / 母版背景计 skipped；祖先组非等比缩放 + 子旋转剪切按轴因子 + 角度相加近似；组内文字字号不随组缩放；表格只解析 <code>lnB</code>；tile 按 96dpi 估算 <span class="cite">[README.md §3.3 仍未做]</span></li>
+        <li><b>Finder / RTF</b>：Finder 只给 <code>.pptx</code> URI 时无法读取本地文件本体，只能诊断 + toast，需复制文件本体再 <code>⌘V</code>；RTF 不保留字体名、复杂表格降级为制表符/换行 <span class="cite">[README.md §3.3 仍未做]</span></li>
+        <li><b>设计边界</b>：正文不做滚动，不溢出、低于 11px 会触发 audit；装不下就拆页，autofit 是安全网不是排版手段 <span class="cite">[SPEC.md 排版底线]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 把边界写清楚，剩下的承诺才可信：能用的地方给足，不能做的明说。</p>
+  <aside class="notes">这一页是诚实清单；遇到观众问「能不能直接改 PPTX 原稿」，回答固定舞台可走 thu_ppt_to_pptx.py，流式 deck 走 export_deck.mjs 一页一图 + notes。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="定位与取舍">
+  <h2>不是又一个 reveal.js 封装：分歧在「产物是什么」与「谁能改它」</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>reveal.js / Slidev</b>：原生实现 fragments / overview / pause / 搜索 / swipe / 演讲者台 / PDF，吸收命名布局、代码步进与画笔；差别是单文件即托管即离线 + 浏览器内 WYSIWYG <span class="cite">[README.md §8]</span></li>
+        <li><b>PPTist</b>：编辑体验标杆，吸收磁吸对齐、屏幕位移换算、读数、多选、层级与锁定；不吸收 Vue 画布元素模型，守住 DOM 即真源 <span class="cite">[README.md §8]</span></li>
+        <li><b>dashi-ppt-skill</b>：吸收每页 knob 与构建期 SSR 版式库（theme01 84 个版式），运行时不含 React；代价是 AGPL-3.0 与页面体积 <span class="cite">[README.md §3.8–3.9; §8]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <div class="note" style="border-left:3px solid var(--accent);padding:8px 12px;font-style:italic;background:rgba(127,127,127,.07);border-radius:0 8px 8px 0">依赖立场变了：不追求零依赖，构建期可以用 Node / Vite / React / pptxgenjs；但产物必须仍是单文件、<code>file://</code> 可开、离线可用。</div>
+      <ul>
+        <li><b>独家处</b>：单文件离线交付 + 浏览器内 WYSIWYG 拖拽编辑器（Slidev 明确没有 GUI 编辑器） <span class="cite">[README.md §8]</span></li>
+        <li><b>方法演示</b>：LCDemo 让听众亲手拨参数、看结论跟着动——这是静态 PPT 与多数 AI PPT 站点给不了的 <span class="cite">[DEMO_STATE.md]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 选它的理由：讲的是方法，而方法值得被演示一遍；同时讲稿还要能归档、能被人和 AI 接着改。</p>
+  <aside class="notes">不要展开竞品细节；强调有效依赖与可归档产物的取舍，以及 DOM 即真源如何支撑 WYSIWYG 与 AI 可编辑。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="怎么用">
+  <h2>三条命令，一个约定，两个入口</h2>
+  <div class="cols">
+    <div class="col">
+      <pre><code class="language-bash"># 1. 拿引擎
+git clone https://github.com/2catycm/longcarve-deck.git
+cd longcarve-deck
+# 2. 建一场讲演：一个目录 + deck.toml + sections/*.html
+cp -r selfdemo talks/my-talk
+# 3. 构建并过闸门（无需 npm，vendor/ 有离线依赖）
+python3 build.py --deck talks/my-talk
+python3 qa_smoke.py --deck talks/my-talk</code></pre>
+    </div>
+    <div class="col">
+      <ul>
+        <li><code>deck.id</code> 是 <code>localStorage</code> / <code>BroadcastChannel</code> / 观众窗口的命名空间；一经使用不要改，改标题文案不影响 <span class="cite">[SPEC.md 讲稿目录形状]</span></li>
+        <li>做新讲稿先读 <code>best-practices/README.md</code>；做页内演示前读 <code>DEMO_STATE.md</code>；引文走 <code>cites.toml</code> / <code>data-cite-q</code> <span class="cite">[README.md §4.8]</span></li>
+        <li>在线看它讲自己：<a href="https://2catycm.github.io/longcarve-deck/">2catycm.github.io/longcarve-deck/</a>；README 面向查，Pages 面向讲 <span class="cite">[README.md 顶部入口; .github/workflows/pages.yml]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 你现在这一页，就是 <code>build.py</code> + <code>qa_smoke.py</code> 构建、经 GitHub Pages 发布的单文件产物。</p>
+  <aside class="notes">收口：GitHub 不渲染仓库里的 HTML，所以 README 是 Markdown、Pages 是这份 deck；两者互链，各司其职。按 E 可以现场看 Studio 三栏，按 T 切主题。</aside>
+</section>

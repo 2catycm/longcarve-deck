@@ -1,0 +1,132 @@
+<!-- 05 · 现代剪贴板子系统：对象级 / 整页多 flavor / 跨主题三跳 / PPTX 纯浏览器解析 / 兜底与诊断。 -->
+<section class="slide layout-two-cols" data-title="对象级剪贴板桥">
+  <h2>对象级剪贴板：剪贴板里不是截图，是可编辑的富文本与表格</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>跨应用口味</b>：<code>text/html</code> + <code>text/plain</code> + <code>image/png</code> + longcarve 注释 payload <code>&lt;!--lcdeck-clip:…--&gt;</code>；兼容 PowerPoint / WPS / Keynote，非打字选中对象按 <code>Cmd/Ctrl+C</code> 走原生 <code>copy</code> 事件 <span class="cite">[README.md §3.3 跨应用剪贴板桥]</span></li>
+        <li><b>外部 → longcarve</b>：解析优先级为 marker payload &gt; 外部富文本 HTML（文字/表格优先于附带 PNG 预览）&gt; 非空纯文本 &gt; 纯图片 Blob；清洗 <code>mso-*</code>/<code>class</code>，拆分段落与表格为独立块并避让叠放，整批一次撤销 <span class="cite">[README.md §3.3 跨应用剪贴板桥]</span></li>
+        <li><b>打字态放行</b>：焦点在 <code>contenteditable</code>/input/textarea 时 <code>Cmd/Ctrl+C/X/V/Z</code> 一律交还浏览器原生文本编辑 <span class="cite">[README.md §3.3]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>原生文本/表格保真</b>：<code>lcClipOverlayScale</code> 把局部 CSS px 映射到 1600×900 overlay；TABLE 走独立 <code>nativeTableToClipboardHtml</code>，输出真实网格、colgroup 列宽、逐行高、每 cell 四边 border/底色/padding/colspan/rowspan <span class="cite">[README.md §3.3 对象级剪贴板视觉保真]</span></li>
+        <li><b>rich inline + 合并表格</b>：递归保留语义标签、<code>href</code>/<code>alt</code>、列表嵌套与缩进；采集时临时剥离选区 chrome；旧 <code>cleanInlineCssHtml</code>/Office/PPTX 输出逐字节不变 <span class="cite">[README.md §3.3 对象级富文本]</span></li>
+        <li><b>伪元素与特效</b>：static/relative 的纯字符串 <code>::before</code>/<code>::after</code> 合成 <code>&lt;span&gt;</code>；<code>text-shadow</code>/<code>box-shadow</code>/白名单 <code>filter</code>/matrix transform 按 k 缩放；absolute/fixed 装饰、counter/attr/url 跳过 <span class="cite">[README.md §3.3 对象级伪元素与视觉特效]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 对象级桥的目标是「粘进 WPS/PPT 是可编辑文本框与表格，粘回 longcarve 仍是模型」，不是位图近似。</p>
+  <aside class="notes">可结合 fixtures 说明：object_fidelity / object_rich / object_extras 三组探针分别覆盖原生文本表格、富文本合并单元格、伪元素特效。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="整页剪贴板">
+  <h2>整页剪贴板：多 flavor 写出，外部整页弹选择器</h2>
+  <div class="cols">
+    <div class="col">
+      <h3>复制整页出去</h3>
+      <ul>
+        <li>入口：不选任何对象按 <code>Cmd/Ctrl+C</code>、右键空白、命令面板、缩略图 <code>⎘</code>、<code>__lcDeckEditor.copySlideToClipboard(i)</code> / <code>copySlideAsImage(i)</code> <span class="cite">[README.md §3.3 整页]</span></li>
+        <li>多 flavor：<code>text/html</code>（960×540pt Office 绝对定位快照 + <code>&lt;!--lcdeck-slide:base64--&gt;</code>）+ <code>text/plain</code> + 可选 <code>application/x-lcdeck-slide+json</code> + 可选 <code>image/png</code>（Canvas 1600×900）；写失败重试标准口味，再回退隐藏 textarea + <code>execCommand('copy')</code> <span class="cite">[SPEC.md 整页复制粘贴契约]</span></li>
+        <li>同一 profile 两个 tab 可经 OS 剪贴板 marker 往返；非前台 tab 需先聚焦（headless <code>NotAllowedError</code> 是安全模型） <span class="cite">[README.md §3.3 跨 tab]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <h3>粘贴整页进来</h3>
+      <ul>
+        <li>分类顺序：<code>lc-slide → lc-objects → pptx-file → pptx-uri → ext-slide/html → rtf → plain-text → image</code>；自家整页直接贴新页，保留 title/layout/knobs/notes/自由块，toast 带撤销 <span class="cite">[README.md §3.3 整页]</span></li>
+        <li>外部整页/16:9 图片：识别 16:9 框架 + ≥2 绝对定位 shape 后弹 <code>#lc-paste-chooser</code>：贴新页（可编辑）/ 贴新页（整页图片）/ 只贴当前页 / 取消；标准 16:9 图片默认整页，非标准默认对象 <span class="cite">[README.md §3.3 整页]</span></li>
+        <li>选择器键盘：Enter 首项、1–9 选 n、Esc 取消；焦点在控件时交原生；已开再粘贴只轻闪不叠加 <span class="cite">[README.md §3.3 粘贴选择器]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 整页复制的核心不是「复制一张图」，而是把 Office 可编辑 HTML、自家模型和位图一起写进多 flavor。</p>
+  <aside class="notes">提醒：macOS 版 WPS 教育版复制常只有图片口味，实际走 image/png + 尺寸启发式；HTML 嗅探主要对浏览器间复制 / Windows Office 有效。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="跨主题便携快照">
+  <h2>跨主题整页：便携快照三跳，再复制仍保持形状与主题中立</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>theme + portable</b>：带源主题与 <code>portable</code>（960×540、bg、shapes、notes）；主题不同走 <code>pastePortableSlideAsNewSlide</code>；流式 <code>padding=0</code>、<code>data-lc-page-fit="1"</code>、16:9 铺满；fixed 落 <code>.stage-canvas</code> <span class="cite">[README.md §3.3 跨主题]</span></li>
+        <li><b>形状范围</b>：标题/段落/列表/表格/图片/填充/自由块；计算样式转 <code>em</code>、剥离 class/编辑 chrome；SVG/KaTeX 保留 raw；字号 ±15%、标题不换行 <span class="cite">[SPEC.md 整页契约]</span></li>
+        <li><b>特效/伪元素</b>：shape <code>fx</code> 记 opacity / text-shadow / box-shadow / 安全 filter；static/relative 纯字符串伪元素合成；absolute/fixed、counter/attr/url 跳过；root transform 不做 <span class="cite">[README.md §3.3 portable extras]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>三跳稳定</b>：M→E→M→E 每次 recopy 保持 <code>kind:'table'</code> + 位置/尺寸/rot/flip/fixedH/text/fsPt/fontFamily/lineHeight/html；wrapper fx 进 <code>shape.fx</code> <span class="cite">[README.md §3.3 portable 边界]</span></li>
+        <li><b>表格根归一化</b>：TABLE 根不内联 background/margin/padding/border/radius/overflow/box-shadow；cell 背景、border、padding、字号/字体、特效、伪元素、colspan/列宽完整保留；目标根 computed 同参考 plain table <span class="cite">[README.md §3.3]</span></li>
+        <li><b>recopy 修复</b>：物化伪元素 SPAN 保留盒模型 em；TABLE pin <code>font-size:1em</code> 防 <code>.slide table</code> 缩小 18%；两 deck 夹具 <b>5/5 + 7/7</b>、真实 OS 剪贴板 <b>55/55</b> <span class="cite">[tools/portable_*_probe.json]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 跨主题不是截图搬运：每次再复制都输出同一套归一化形状，主题 chrome 不跨越主题累计。</p>
+  <aside class="notes">三跳指 M→E→M→E；表格自由块 body → 可选 wrapper div → 唯一 table 才能在 recopy 提升为 table shape，与文本并列时仍走 text 路径。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="PPTX 纯浏览器解析">
+  <h2>PPTX 文件：不引第三方库，浏览器里手读 ZIP / XML 并变可编辑页</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>手读 ZIP</b>：EOCD → 中央目录 → 本地头；method 0 直取，method 8 用 <code>DecompressionStream('deflate-raw')</code>；条目名按 UTF-8 解码，找不到/损坏抛可诊断错误 <span class="cite">[README.md §3.3 PPTX 文件]</span></li>
+        <li><b>按演示顺序读页</b>：<code>ppt/presentation.xml</code> 的 <code>p:sldSz</code>（EMU÷12700=pt）与 <code>p:sldIdLst</code> 经 rels 映射到 <code>slideN.xml</code>，不按文件名排序 <span class="cite">[README.md §3.3 PPTX 文件]</span></li>
+        <li><b>XML → shapes</b>：<code>p:bg</code> 页背景；<code>p:sp</code> 文本/纯填充；<code>p:pic</code> 关系解析 media → data URL；<code>p:graphicFrame</code> 的 <code>a:tbl</code> → 干净 HTML 表格；<code>p:grpSp</code> 组变换递归展平；<code>p:cxnSp</code>/图表/SmartArt 计 skipped <span class="cite">[README.md §3.3 PPTX 文件]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>选择器</b>：打开即显示「文件：… · 解析中…」并禁用插入；完成后页下拉 + 贴单页 / 插入全部 N 页（单次历史、整批一次撤销）/ 取消；解析失败框内红字显示原因 + toast <span class="cite">[README.md §3.3 PPTX 选择器]</span></li>
+        <li><b>落位</b>：复用 <code>pasteShapeListAsNewSlide</code>（归一化几何 + 字号换算）；thu-ppt 写 <code>.stage-canvas</code> 背景，流式主题清 padding 并铺满 16:9；新增页统一 <code>.lc-imported-slide</code> <span class="cite">[README.md §3.3; SPEC.md 整页契约]</span></li>
+        <li><b>可诊断</b>：<code>__lcDeckEditor.parsePptxBytes / pastePptxSlideAsNewSlide / pastePptxSlidesAsNewSlides / lastPptxParsed</code>；夹具覆盖 geom / fill / tile / rot / grp / grad / custGeom / textBgGeom / solidAlpha <span class="cite">[README.md §3.3 可诊断性; tools/pptx_*_probe.json]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 一个 .pptx 拖进剪贴板，就能在浏览器里选页、贴成可编辑块，并一次撤销整批插入。</p>
+  <aside class="notes">强调不是 pptx→图片：文字、表格、图片、填充和组变换都尽力还原为自由块，再接对象级/整页剪贴板继续编辑。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="PPTX 几何与特效保真">
+  <h2>PPTX 保真：裁剪、翻转、旋转、渐变、自定义几何与 tile 平铺</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>图片</b>：<code>a:xfrm</code> flipH/flipV、<code>srcRect</code> crop、<code>alphaModFix</code> opacity；<code>a:blipFill</code> stretch 优先于 tile；tile-only 输出 <code>svg.lc-tile</code> + <code>&lt;pattern&gt;</code>（sx/sy、tx/ty、algn、flip none/x/y/xy、crop）；<code>p:sp</code> 图片填充 + 文字用 <code>.eb-fillbg</code>，不进入可编辑文本 <span class="cite">[README.md §3.3 PPTX 文件]</span></li>
+        <li><b>几何与填充</b>：<code>ellipse</code>、<code>roundRect</code> adj、16 种预设 <code>clip-path:polygon</code>、自定义 <code>a:custGeom</code>（moveTo/lnTo/cubic/quad/arcTo/close 采样）；solidFill <code>a:alpha</code> → rgba；gradFill 线性/径向 + 全部色标 + <code>fillToRect</code>；文字背景几何用 <code>.eb-bgshape</code> <span class="cite">[README.md §3.3 PPTX 文件]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>旋转与组</b>：<code>a:xfrm@rot</code> 归一化到 [0,360)；组变换 <code>q = C + R(gxf.rot)·F·(S·p+Tg−C)</code>，嵌套 <code>M=A∘G</code>；朝向 <code>O_new=O_tf·R(grot)·D(gflip)</code>，flip XOR 传播到 text/fill/img/table；block model 的 <code>rot/flipH/flipV</code> 统一外层 transform <span class="cite">[SPEC.md 整页契约 xfrm/grpSp]</span></li>
+        <li><b>翻转块编辑</b>：inline 改字时只对编辑中的 <code>.eb-body</code> 施加 counter transform，文字/光标方向正常；退出立即清除，不写入 model/导出/Office HTML <span class="cite">[README.md §3.3 翻转块 inline 编辑态]</span></li>
+        <li><b>边界</b>：组非等比缩放 + 子形状自身旋转的剪切按轴因子 + 角度相加近似；组内文字字号不随组缩放；表格只解析 <code>lnB</code>；tile 单元按 96dpi 自然像素估算 <span class="cite">[README.md §3.3 仍未做]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 保真不是宣称「PPTX 全支持」：能还原的给 DOM/模型，不能还原的明确写边界。</p>
+  <aside class="notes">可展示相应夹具：clip_geom / clip_fill / clip_tile / clip_rot / clip_grp / clip_grad_geom / clip_cust_geom / clip_text_bg_geom / clip_solid_alpha。</aside>
+</section>
+
+<section class="slide layout-two-cols" data-title="RTF、Finder 与诊断">
+  <h2>兜底与可诊断：RTF、Finder 文件 URL、失败原因都说清楚</h2>
+  <div class="cols">
+    <div class="col">
+      <ul>
+        <li><b>RTF 兜底</b>：<code>parseRtfToHtml(rtf)</code> 纯函数，支持 <code>\b \i \ul \strike \fsN \cfN \highlightN \pard</code> 与对齐、<code>\par/\line/\tab/\cell/\row</code>、<code>\uN</code> 与 <code>\ansicpgN</code> 解码（936 GBK / 950 Big5 / 1252）；跳过 fonttbl/pict/object 等组 <span class="cite">[README.md §3.3 RTF 兜底]</span></li>
+        <li><b>优先级</b>：<code>text/html</code> 最优先；只有 <code>text/rtf</code> 且解析非空才在 plain 之前走 <code>rtf</code>；空/垃圾 RTF 不吞普通 paste；RTF 走对象管线单个可编辑 html 块、单次 undo <span class="cite">[SPEC.md 整页契约 RTF]</span></li>
+      </ul>
+    </div>
+    <div class="col">
+      <ul>
+        <li><b>Finder / .pptx URI</b>：同步 <code>readClipboardPartsSync</code> 与异步 <code>pasteClipboard</code> 都读 <code>text/uri-list</code> / <code>public.file-url</code> / <code>text/x-moz-url</code>；只接受 <code>file:</code> + <code>.pptx</code>（percent-decode、query/hash 不影响扩展名），真实 File 恒优先于 URI <span class="cite">[README.md §3.3 Finder]</span></li>
+        <li><b>URI-only 降级</b>：不建页/块、不进选择器，写 <code>lastClipPaste={kind:'pptx-uri', uri, name}</code> 并 toast「请从 Finder 重新复制 PPTX 文件本身」；普通 https / 文字仍走 plain-text <span class="cite">[README.md §3.3 Finder]</span></li>
+        <li><b>可诊断性</b>：<code>window.__lcDeckEditor</code> 暴露 <code>readClipboardPartsSync / classifyClipboardParts / copySlideToClipboard / buildCopiedSlidePayload / parsePptxBytes / parseRtfToHtml / openPasteChooser</code> 等；失败原因进 <code>lastClipPaste.reason</code> + toast <span class="cite">[README.md §3.3 可诊断性]</span></li>
+      </ul>
+    </div>
+  </div>
+  <p class="takeaway">👉 兜底不是猜用户想粘什么：拿不到文件本体，就告诉我为什么、下一步该怎么做。</p>
+  <aside class="notes">可现场演示 __lcDeckEditor.lastClipPaste 与 classifyClipboardParts；不要把它当普通纯文本粘贴，否则会把 .pptx 文件名贴成一块文字。</aside>
+</section>

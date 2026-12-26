@@ -1,60 +1,59 @@
-<!-- 论点页:先证明产物形态,再谈能力。这一页的所有数字都能被读者当场验证。 -->
-<section class="slide" data-title="你在读的是一个文件">
-  <h2>你现在打开的不是一个网站，是一个文件</h2>
+<!-- 01 · 产物与构建：先证明产物形态，再谈能力。数字全部可当场核对。 -->
+<section class="slide" data-title="一个文件，讲完一场">
+  <h2>你现在打开的不是网站，是一个 <span class="accent">5.8 MB 的文件</span></h2>
   <div class="cols">
     <div class="col">
       <ul>
-        <li>右键「另存为」，拿到的 <code>index.html</code> 断网双击照样能讲
+        <li>右键「另存为」拿到 <code>index.html</code>，断网双击照样能讲；主题、KaTeX、highlight.js、mermaid、base64 字体全部在构建期内联
           <span class="cite">[README.md §设计原则]</span></li>
-        <li>主题、KaTeX、highlight.js、mermaid、字体（base64）全部在构建期内联进这一个文件
-          <span class="cite">[build.py §6.1 构建流程]</span></li>
-        <li>运行时是两个 vanilla ES module：<code>deck.js</code> + <code>editor.js</code>，没有框架
-          <span class="cite">[runtime/deck.js, runtime/editor.js]</span></li>
-        <li>所以它能进邮件附件、进论文补充材料、进十年后还打得开的归档
-          <span class="cite">[README.md §设计原则]</span></li>
+        <li>运行时是三个 vanilla 模块：<code>deck.js</code> + <code>editor.js</code> + <code>studio.js</code>，没有前端框架
+          <span class="cite">[README.md §1]</span></li>
+        <li>内容是一串 HTML / Markdown / data-URL 字符串；人在浏览器里改 DOM，AI 改同一份字符串与 JSON
+          <span class="cite">[README.md §7 持久化]</span></li>
       </ul>
     </div>
     <div class="col">
       <div class="two">
-        <div class="kpi"><div class="kpi-num">1</div>个文件</div>
-        <div class="kpi"><div class="kpi-num">0</div>次网络请求</div>
-        <div class="kpi"><div class="kpi-num">0</div>个运行时依赖</div>
-        <div class="kpi"><div class="kpi-num">e</div>按一下进编辑器</div>
+        <div class="kpi"><div class="kpi-num">1</div>个 index.html</div>
+        <div class="kpi"><div class="kpi-num">0</div>次运行时网络请求</div>
+        <div class="kpi"><div class="kpi-num">3</div>个 vanilla 模块</div>
+        <div class="kpi"><div class="kpi-num">E</div>按一下进 Studio</div>
       </div>
-      <p class="note">这四个数字是它与 reveal.js / Slidev / 各类 AI PPT 站点的全部分歧所在，
-        后面几页逐个交代代价。</p>
+      <p class="note">核心内联账：mermaid 3.57 MB、KaTeX 与字体 0.65 MB、runtime 1.44 MB、hljs 0.13 MB，合计 5.78 MB（十进制）；加壳与内容后 <code>index.html</code> 约 5.85 MB。</p>
     </div>
   </div>
-  <p class="takeaway">👉 单文件不是洁癖，是**可归档**：一份讲稿的寿命应该比它的构建工具链更长。</p>
-  <aside class="notes">开场 30 秒。如果观众是从 GitHub Pages 点进来的，提醒他们这份页面本身就是 CI 产物。</aside>
+  <p class="takeaway">👉 单文件不是洁癖，是<strong>可归档</strong>：一份讲稿的寿命应该比它的构建工具链更长。</p>
+  <aside class="notes">开场 30 秒：如果观众是从 GitHub Pages 点进来的，提醒他们这一页本身就是 CI 的产物；5.78 MB 是 runtime/ 与 vendor/ 内联字节之和。</aside>
 </section>
 
 <section class="slide layout-two-cols" data-title="构建链路">
   <h2>一条命令：目录进，单文件出</h2>
   <div class="cols">
     <div class="col">
-      <pre data-line-steps="1|2|3|all"><code class="language-bash"># 讲稿是一个目录,不是一个 webapp
+      <pre data-line-steps="1|2|3|all"><code class="language-bash"># 讲稿是一个目录，不是 webapp
 python3 build.py --deck selfdemo
-# 产物: selfdemo/index.html (单文件, 离线)
+# 产物：selfdemo/index.html（单文件、离线）
 python3 qa_smoke.py --deck selfdemo</code></pre>
       <ul>
-        <li>引擎在仓根，讲稿在 <code>&lt;deck&gt;/</code>：<code>deck.toml</code>（必填 <code>id</code>/<code>title</code>）+ <code>sections/*.html</code>
+        <li><code>deck.toml</code>（必填 id/title）+ <code>sections/*.html</code>；引擎在仓根，讲稿在目录
           <span class="cite">[SPEC.md 讲稿目录形状]</span></li>
-        <li>引擎里不许出现任何具体讲稿的信息——换话题只换 <code>--deck</code>
-          <span class="cite">[build.py 模块 docstring]</span></li>
+        <li><code>theme</code> 缺省 Atlas 纸本，<code>theme=""</code> 才是 Dark-Tech；<code>edits.json</code> 存在会烘焙进产物
+          <span class="cite">[README.md §5–6.1]</span></li>
       </ul>
     </div>
     <div class="col">
       <pre class="mermaid">
+%%{init: {'theme': 'default'}}%%
 flowchart TB
   A["deck.toml"] --> B["build.py"]
   C["sections/*.html"] --> B
   D["runtime/ + vendor/"] --> B
-  E["edits.json (人在浏览器里改的)"] --> B
-  B --> F["index.html<br/>单文件 · 离线 · 可编辑"]
+  E["edits.json"] --> B
+  B --> F["index.html · 单文件 · 离线 · 可编辑"]
 </pre>
-      <figcaption class="cite" style="text-align:center">构建链路（示意，自绘） <span class="cite">[README.md §6.1]</span></figcaption>
+      <p class="note" style="text-align:center">构建链路（示意） <span class="cite">[README.md §6.1]</span></p>
     </div>
   </div>
   <p class="takeaway">👉 「一场讲演 = 一个目录」这条契约，是它没有被做成前端工程的原因。</p>
+  <aside class="notes">强调 build.py 自动收录 sections/*.html 与 runtime/x-*.css、theme-*.css；换话题只换 --deck。</aside>
 </section>
