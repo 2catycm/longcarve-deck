@@ -220,7 +220,30 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   裁剪后的可见框同样随外层翻转），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
   **p:sp 图片填充与预设几何**：共用 `a:blipFill` 解析（`a:stretch` 支持且优先；仅 tile-only 走 `a:tile` 平铺，
   见下）；`p:sp` 无文字且有有效图片填充（stretch 或 tile）→ `kind:'img'`（同带 src/crop/flipH/flipV/opacity + geom，
-  tile 时另带 `tile`；blipFill 优先于 solidFill），有文字仍走 text 路径（忽略 blipFill/tile）。
+  tile 时另带 `tile`；blipFill 优先于 solidFill）。**`p:sp` 图片填充 + 文字叠加**：`p:sp` 有非空 `txBody` 文字且
+  `a:blipFill`（stretch 或 tile-only）有效（`lcPptxBlipFillParse` 返回非 unsupported 且有 src）时，仍输出
+  `kind:'text'`，保留 text/x/y/w/h/fsPt/color/bold/italic/align/font/html/rot/flipH/flipV/isTitle 等字段，并新增
+  可选 `imgFill:{src, crop?, opacity?, tile?, geom?}`：`src` 为内嵌 data URL；`crop` 仅有效时；`opacity` 仅 <0.999
+  时；`tile` 仅 tile-only 路径；`geom` 仅 `lcPptxGeomParse` 识别出的非 rect 预设。形状自身 `a:xfrm` 的
+  `rot/flipH/flipV` 留在 text 顶层（外层块翻转/旋转），**不放进** `imgFill`；`a:tile@flip` 仍只在 `imgFill.tile.flip`。
+  有效 blipFill 作为形状填充优先于 solidFill/gradFill（此时 text 形状不带 `bg`）；blipFill 无法解析/不支持（缺 rel、
+  外链、图不可解码的 tile 等）时**完全回退**现有 `solidFill > gradFill > 无 bg` 文本背景逻辑，旧行为不变。
+  粘贴/渲染：带 `imgFill` 的 text shape 落为可编辑 html 块，model 保留 `imgFill`（深拷贝/对象复制粘贴/duplicate/
+  undo-redo/reload 全保留），并附带可选 `imgFillW/imgFillH` = 源形状 pt 盒（供 tile viewBox/origin/cell 与
+  roundRect 百分比和同源 `kind:'img'` 块逐字一致；缺省回退 block w/h）。`renderBlock` 在 `.edit-block` 下、`.eb-body`
+  之前维护直接子层 `div.eb-fillbg`（`position:absolute;inset:0;overflow:hidden;pointer-events:none;`，不标
+  data-editor-chrome），内部复用 `kind:'img'` 图片填充 markup：plain `<img>`（无 crop/opacity/geom 时保持旧样式）、
+  crop 百分比定位、opacity、`lcGeomCss` clip/圆角、tile-only 的 `svg.lc-tile` + `<pattern>`（唯一 id、viewBox/原点/
+  cell 与同尺寸 img 块一致）；文字 `.eb-body` 设 `position:relative;z-index:1` 在背景层之上；背景层不得放进
+  `.eb-body`，不得进入可编辑文本/model.content/innerText；块固定 h（与 img/fill 一致）。无 `imgFill` 的块不出现
+  `.eb-fillbg` 且旧 DOM/样式逐字节不变。翻转块 inline 编辑 counter 只作用于 `.eb-body`，背景层继续随外层
+  `.edit-block` 的 rot/flip；handle/选择/拖拽/缩放/删除不回归。`renderBlock` 重渲染幂等：相同 `imgFill` + 源盒复用
+  现有 `.eb-fillbg` 节点与 pattern id（不重建 innerHTML）；模型去掉 `imgFill` 时移除 `.eb-fillbg` 并清除 body 的
+  position/z-index；再恢复时重建于 `.eb-body` 之前。复制/导出：`buildOfficeSlideHtml` 对带 `imgFill` 的自由块在
+  同一绝对盒（保持 rot/flip transform 与源布局）内输出背景层 + 文字层（不重复输出两套文字/盒）；无 `imgFill` 块
+  输出保持原字符串不变。对象复制 `collectSelectionClipboardPayload` 的 `payload.items[].model.imgFill` 保留供
+  longcarve 回贴；外部 HTML 对带 `imgFill` 的 text 块自包含背景 data URL + 文字（`absolute` 背景层 + `z-index:1`
+  文字层），`plain` 仍只含文字；`copyPayloadStrings` 保持 marker+body。
   **`a:tile` 平铺图片填充**：`lcPptxBlipFillParse` 仅在无 `a:stretch` 时读 `a:tile`：`lcPptxTileParse` 解析
   `sx/sy`（ST_Percentage：带 `%` → parseFloat/100，否则 /100000；非有限或 ≤0 → 1；clamp 0.01..100；4 位小数）、
   `tx/ty`（EMU÷12700 → pt，允许负值，2 位小数）、`algn` 白名单 `tl/t/tr/l/ctr/r/bl/b/br` 缺省/未知 → `tl`、
@@ -253,8 +276,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   跳过）→ 升序；`a:lin@ang`(1/60000°) → `deg=(ang/60000+90) mod 360`（缺 a:lin → 90deg；`a:path` 径向按首末两色
   90deg 近似）；≥2 色标 → `linear-gradient(<deg>deg, <c> <p>%, …)`，1 色标回退 `#RRGGBB`，0 色标为空。
   应用：`p:bg/p:bgPr/a:gradFill` 整页背景（fixed-stage 写 `.stage-canvas`，流式主题写页节点）；`p:sp` 无文字无
-  solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且仅 gradFill 时写入 text 的 `bg`；
-  solidFill 优先级与旧 markup 不变。未做：图片填充+文字叠加（tile+文字仍走 text）、`a:tile`
+  solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且 blipFill 无效/无、仅 gradFill 时写入 text 的 `bg`；
+  solidFill 优先级与旧 markup 不变。未做：`a:tile`
   平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、gradFill
   alpha/径向精确渲染、未列预设（按矩形）。
   **`a:xfrm@rot` 形状旋转与 `p:grpSp` 组旋转/翻转传播**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针，→

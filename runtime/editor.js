@@ -840,6 +840,30 @@ function renderBlock(slide, sid, model) {
   let body = el.querySelector('.eb-body');
   if (!body) { body = document.createElement('div'); body.className = 'eb-body'; el.appendChild(body); }
 
+  // Text blocks with a picture fill (model.imgFill) render a separate background layer as a
+  // direct child of .edit-block, always before .eb-body. It never enters model.content / the
+  // editable body / innerText. Re-render is idempotent: unchanged imgFill keeps the existing
+  // layer DOM (stable tile pattern id); model.imgFill removal drops the layer and clears the
+  // body stacking styles. Blocks without imgFill keep the exact legacy DOM/style.
+  let fillBg = el.querySelector(':scope > .eb-fillbg');
+  const fillKey = lcBlockImgFillKey(model);
+  if (fillKey) {
+    if (!fillBg) { fillBg = document.createElement('div'); fillBg.className = 'eb-fillbg'; }
+    if (fillBg.parentNode !== el || fillBg.nextSibling !== body) el.insertBefore(fillBg, body);
+    fillBg.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;';
+    if (fillBg._lcKey !== fillKey) {
+      const fillHtml = lcBlockImgFillHtml(model);
+      fillBg.innerHTML = fillHtml;
+      fillBg._lcKey = fillKey;
+    }
+    body.style.position = 'relative';
+    body.style.zIndex = '1';
+  } else {
+    if (fillBg) fillBg.remove();
+    if (body.style.position) body.style.removeProperty('position');
+    if (body.style.zIndex) body.style.removeProperty('z-index');
+  }
+
   if (model.type === 'markdown')   body.innerHTML = renderMarkdown(model.content || '');
   else if (model.type === 'image') body.innerHTML = `<img src="${model.src || ''}" alt="">`;
   else if (model.type === 'html')  body.innerHTML = model.content || ''; // raw HTML injection
@@ -4720,6 +4744,11 @@ function computeTextPlainAndHtml(model) {
   if (model.color) st += `color:${model.color};`;
   if (model.bold) st += 'font-weight:700;';
   if (model.align) st += `text-align:${model.align};`;
+  const fillHtml = lcBlockImgFillHtml(model);
+  if (fillHtml) {
+    const bgLayer = `<div style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;">${fillHtml}</div>`;
+    return { plain, html: `<div style="position:relative;${st}">${bgLayer}<div style="position:relative;z-index:1;">${tmp.innerHTML}</div></div>`, isImg: false };
+  }
   return { plain, html: `<div style="${st}">${tmp.innerHTML}</div>`, isImg: false };
 }
 function collectSelectionClipboardPayload() {
@@ -5753,6 +5782,13 @@ function buildOfficeSlideHtml(slide) {
       }
       const fsPt = Math.max(6, (parseFloat(bcs.fontSize) || 20) * k * ptPerPx);
       const extra = `font-family:${cssFontFamily(bcs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:1.3;color:${bcs.color};font-weight:${bcs.fontWeight};text-align:${m.align || 'left'};` + hCss;
+      const fillHtml = lcBlockImgFillHtml(m);
+      if (fillHtml) {
+        // One absolute box (same transform/geometry), background layer + text layer inside.
+        const fillLayer = `<div style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;">${fillHtml}</div>`;
+        boxes.push(`<div style="${boxStyle}${extra}">${fillLayer}<div style="position:relative;z-index:1;">${inner}</div></div>`);
+        return;
+      }
       boxes.push(`<div style="${boxStyle}${extra}">${inner}</div>`);
     });
     let bg = '#ffffff';
@@ -6732,22 +6768,31 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       }
       const tb = lcPptxTxBodyInfo(txBody, ctx.theme, isTitlePh);
       const txt = (tb.text || '').trim();
+      // p:sp picture fill (a:blipFill stretch or tile-only) is parsed once for both text and no-text
+      // shapes. a valid blipFill is the shape fill (wins over solidFill/gradFill); a null/unsupported
+      // one falls back completely to the old text bg logic / no-text fill path.
+      const spBfEl = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'blipFill') : null;
+      const spBf = spBfEl ? await lcPptxBlipFillParse(spBfEl, ctx) : null;
+      const geom = lcPptxGeomParse(spPr);
       if (txt) {
-        const textBg = fillCol || gradBgOf();
+        let imgFill = null;
+        if (spBf && !spBf.unsupported && spBf.src) {
+          imgFill = { src: spBf.src };
+          if (spBf.crop) imgFill.crop = spBf.crop;
+          if (typeof spBf.opacity === 'number' && spBf.opacity < 0.999) imgFill.opacity = spBf.opacity;
+          if (spBf.tile) imgFill.tile = spBf.tile;
+          if (geom) imgFill.geom = geom;
+        }
+        const textBg = imgFill ? '' : (fillCol || gradBgOf());
         out.shapes.push({
           kind: 'text', x: pg.x, y: pg.y, w: pg.w, h: pg.h,
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
-          font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
+          font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(imgFill ? { imgFill } : {}), ...(isTitlePh ? { isTitle: true } : {}),
           ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
         });
       } else {
-        // p:sp picture fill (a:blipFill stretch or tile-only) when the shape has no text; an unsupported
-        // blipFill (undecodable tile media) falls back to the existing solidFill / gradFill / empty path.
-        const spBfEl = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'blipFill') : null;
-        const spBf = spBfEl ? await lcPptxBlipFillParse(spBfEl, ctx) : null;
-        const geom = lcPptxGeomParse(spPr);
-        if (spBf && spBf.src) {
+        if (spBf && !spBf.unsupported && spBf.src) {
           out.shapes.push({
             kind: 'img', x: pg.x, y: pg.y, w: pg.w, h: pg.h, src: spBf.src,
             ...(spBf.crop ? { crop: spBf.crop } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
@@ -7008,6 +7053,52 @@ function lcGeomCss(geom, w, h) {
   if (Object.prototype.hasOwnProperty.call(LC_GEOM_POLY, geom.prst)) return `clip-path:polygon(${LC_GEOM_POLY[geom.prst]});`;
   return '';
 }
+// Shared picture-fill / img content markup: p carries { crop, opacity, geom, tile, w, h }
+// (w/h are source pt box for tile viewBox + geom percentages; img blocks pass their parsed shape
+// payload, text imgFill blocks pass the preserved source pt box). Exact legacy markup for plain img.
+function lcImgPayloadContentHtml(p, src) {
+  const cr = p.crop && typeof p.crop === 'object' ? p.crop : null;
+  const cL = cr ? Math.max(0, Math.min(1, +cr.l || 0)) : 0, cT = cr ? Math.max(0, Math.min(1, +cr.t || 0)) : 0;
+  const cR = cr ? Math.max(0, Math.min(1, +cr.r || 0)) : 0, cB = cr ? Math.max(0, Math.min(1, +cr.b || 0)) : 0;
+  const vw = 1 - cL - cR, vh = 1 - cT - cB;
+  const useCrop = !!cr && vw > 0.02 && vh > 0.02;
+  const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
+  const useOp = op < 0.999;
+  const geomCss = lcGeomCss(p.geom, p.w, p.h);
+  const tileOk = p.tile && typeof p.tile === 'object' && +p.tile.w > 0 && +p.tile.h > 0;
+  if (tileOk) return lcTileSvgContent(p, src, useOp, op, geomCss);
+  if (!useCrop && !useOp && !geomCss) {
+    return `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
+  }
+  const f3 = (n) => n.toFixed(3);
+  const imgStyle = useCrop
+    ? `position:absolute;width:${f3(100 / vw)}%;height:${f3(100 / vh)}%;left:${f3(-(cL / vw) * 100)}%;top:${f3(-(cT / vh) * 100)}%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill`
+    : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
+  const opCss = useOp ? `;opacity:${f3(op)}` : '';
+  return `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
+}
+// ImgFill layer for text blocks: imgFill keeps only {src,crop,opacity,tile,geom} in the model; the
+// optional source pt box (imgFillW/imgFillH) rides on the block model so tile viewBox/origins/cells
+// and roundRect aspect match a same-source `kind:'img'` block at render/reload time.
+function lcBlockImgFillBox(model) {
+  const w = model && typeof model.imgFillW === 'number' && model.imgFillW > 0 ? model.imgFillW : (model && +model.w > 0 ? +model.w : 1);
+  const h = model && typeof model.imgFillH === 'number' && model.imgFillH > 0 ? model.imgFillH : (model && +model.h > 0 ? +model.h : 1);
+  return { w, h };
+}
+function lcBlockImgFillHtml(model) {
+  const f = model && model.imgFill;
+  if (!f || typeof f !== 'object') return '';
+  const src = f.src || '';
+  if (!/^(data:|https?:|blob:)/i.test(src)) return '';
+  const box = lcBlockImgFillBox(model);
+  return lcImgPayloadContentHtml({ src, crop: f.crop, opacity: f.opacity, tile: f.tile, geom: f.geom, w: box.w, h: box.h }, src);
+}
+function lcBlockImgFillKey(model) {
+  const f = model && model.imgFill;
+  if (!f || typeof f !== 'object' || !/^(data:|https?:|blob:)/i.test(f.src || '')) return '';
+  const box = lcBlockImgFillBox(model);
+  return box.w + 'x' + box.h + '|' + JSON.stringify(f);
+}
 async function pasteShapeListAsNewSlide(shapes, opts) {
   opts = opts || {};
   const title = opts.title || '粘贴的幻灯片';
@@ -7042,36 +7133,16 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const nx = (p.x - ox) / srcW, ny = (p.y - oy) / srcH, nw = p.w / srcW, nh = p.h / srcH;
         if (!(nw >= 0.01) || !(nh >= 0.005)) return;
         const kind = p.kind || 'text';
-        let content = '', fixedH = false;
+        let content = '', fixedH = false, imgFill = null;
         if (kind === 'img') {
           const src = p.src || p.imgSrc || '';
           if (/^(data:|https?:|blob:)/i.test(src)) {
-            const cr = p.crop && typeof p.crop === 'object' ? p.crop : null;
-            const cL = cr ? Math.max(0, Math.min(1, +cr.l || 0)) : 0, cT = cr ? Math.max(0, Math.min(1, +cr.t || 0)) : 0;
-            const cR = cr ? Math.max(0, Math.min(1, +cr.r || 0)) : 0, cB = cr ? Math.max(0, Math.min(1, +cr.b || 0)) : 0;
-            const vw = 1 - cL - cR, vh = 1 - cT - cB;
-            const useCrop = !!cr && vw > 0.02 && vh > 0.02;
-            const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
-            const useOp = op < 0.999;
-            const geomCss = lcGeomCss(p.geom, p.w, p.h);
             // Shape flips (p.flipH/p.flipV) are NOT written on the inner wrapper: they live on the
             // free-block model and apply via the `.edit-block` outer transform (single source of truth
             // for render / drag / resize / copy / undo / reload / Office HTML). a:tile@flip pattern
             // mirroring inside lcTileSvgContent is unrelated and stays.
             // a:tile picture fill → inline SVG pattern (invalid tile w/h falls back to the plain img path).
-            const tileOk = p.tile && typeof p.tile === 'object' && +p.tile.w > 0 && +p.tile.h > 0;
-            if (tileOk) {
-              content = lcTileSvgContent(p, src, useOp, op, geomCss);
-            } else if (!useCrop && !useOp && !geomCss) {
-              content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
-            } else {
-              const f3 = (n) => n.toFixed(3);
-              const imgStyle = useCrop
-                ? `position:absolute;width:${f3(100 / vw)}%;height:${f3(100 / vh)}%;left:${f3(-(cL / vw) * 100)}%;top:${f3(-(cT / vh) * 100)}%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill`
-                : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
-              const opCss = useOp ? `;opacity:${f3(op)}` : '';
-              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
-            }
+            content = lcImgPayloadContentHtml(p, src);
             fixedH = true;
           } else { skippedImgs++; return; }
         } else if (kind === 'fill') {
@@ -7084,8 +7155,11 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
           content = `<div style="font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3">${p.html || ''}</div>`;
         } else {
           const fsLocal = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
-          const bgCss = p.bg ? 'background:' + p.bg + ';' : '';
+          const rawFill = (p.imgFill && typeof p.imgFill === 'object' && /^(data:|https?:|blob:)/i.test(p.imgFill.src || '')) ? JSON.parse(JSON.stringify(p.imgFill)) : null;
+          imgFill = rawFill;
+          const bgCss = (!imgFill && p.bg) ? 'background:' + p.bg + ';' : '';
           content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
+          if (imgFill) fixedH = true;
         }
         const wScreen = Math.max(24, nw * sr.w);
         const cx = sr.x + (nx + nw / 2) * sr.w;
@@ -7093,6 +7167,7 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const pRot = lcBlockRot(p.rot);
         const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)),
           ...(pRot ? { rot: pRot } : {}), ...(p.flipH ? { flipH: true } : {}), ...(p.flipV ? { flipV: true } : {}) };
+        if (imgFill) { model.imgFill = imgFill; model.imgFillW = p.w; model.imgFillH = p.h; }
         // Set the final box height up front for fills / asynchronously-decoded images so
         // the placement maths measures the real footprint (not a not-yet-loaded img).
         if (fixedH) model.h = Math.max(12, Math.round((nh * sr.h) / sc));
@@ -8762,14 +8837,17 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && !!T8.tile && T8.tile.tx === -100 && T8.tile.ty === 100 && T8.tile.algn === 'bl' && T8.tile.sx === 0.01 && T8.tile.sy === 100 && T8.tile.w === 1.2 && T8.tile.h === 6750
               && !!T9.tile && T9.tile.sx === 1 && T9.tile.sy === 1 && T9.tile.algn === 'tl' && T9.tile.w === 120 && T9.tile.h === 67.5 && !('flip' in T9.tile),
             JSON.stringify({ t0: T0.tile, t1: T1.tile, t2: T2.tile, t8: T8.tile, t9: T9.tile }).slice(0, 300));
-          t('clip: a:tile parse — flip y/xy, stretch beats tile, p:sp tile beats solidFill, p:sp with text stays text',
+          t('clip: a:tile parse — flip y/xy, stretch beats tile, p:sp tile beats solidFill, p:sp with text keeps text + imgFill tile',
             !!T3.tile && T3.tile.flip === 'y' && T3.tile.algn === 't' && T3.tile.w === 120 && T3.tile.h === 67.5
               && !!T4.tile && T4.tile.flip === 'xy' && T4.tile.algn === 'r'
               && T6.kind === 'img' && !('tile' in T6) && !('crop' in T6) && !('geom' in T6)
               && !!T7.tile && T7.tile.w === 120 && T7.tile.h === 67.5 && T7.kind === 'img'
               && tF.length === 0 && !('tile' in tTxtTile) && !('bg' in tTxtTile) && !('bg' in tTxtPlain)
-              && tTxtTile.kind === 'text' && /平铺上文字/.test(tTxtTile.text || '') && /平铺对照/.test(tTxtPlain.text || ''),
-            JSON.stringify({ t3: T3.tile, t4: T4.tile, t6tile: 'tile' in T6, t7: !!T7.tile, txt: tTxtTile.kind }).slice(0, 220));
+              && tTxtTile.kind === 'text' && !!tTxtTile.imgFill && !!tTxtTile.imgFill.tile
+              && !('flip' in tTxtTile.imgFill.tile) && tTxtTile.imgFill.tile.algn === 'tl' && tTxtTile.imgFill.tile.w === 120 && tTxtTile.imgFill.tile.h === 67.5
+              && tTxtPlain.kind === 'text' && !('imgFill' in tTxtPlain)
+              && /平铺上文字/.test(tTxtTile.text || '') && /平铺对照/.test(tTxtPlain.text || ''),
+            JSON.stringify({ t3: T3.tile, t4: T4.tile, t6tile: 'tile' in T6, t7: !!T7.tile, txt: tTxtTile.kind, imgFill: !!tTxtTile.imgFill, tile: tTxtTile.imgFill && tTxtTile.imgFill.tile }).slice(0, 260));
           t('clip: a:tile parse — srcRect crop shrinks cell; alphaModFix → opacity; shape flipH + roundRect geom kept; stretch parity',
             !!T5.tile && T5.tile.w === 60 && T5.tile.h === 33.75 && T5.tile.nw === 160 && T5.tile.nh === 90 && T5.tile.algn === 'tl' && !('flip' in T5.tile)
               && !!T5.crop && T5.crop.l === 0.25 && T5.crop.t === 0 && T5.crop.r === 0.25 && T5.crop.b === 0.5
@@ -8816,7 +8894,8 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               const rect0 = svg0 ? svg0.querySelector('rect') : null;
               const pid0 = pat0 ? pat0.getAttribute('id') : '';
               const allIds = Array.from(tEl.querySelectorAll('svg.lc-tile pattern')).map((n) => n.getAttribute('id'));
-              const uniqIds = new Set(allIds).size === allIds.length && allIds.length === 9;
+              // 9 tile img blocks (content) + 1 text imgFill background layer (.eb-fillbg)
+              const uniqIds = new Set(allIds).size === allIds.length && allIds.length === 10;
               const be5 = tEl.querySelector(`.edit-block[data-bid="${tb5.id}"]`);
               const wrap5 = be5 && be5.querySelector('div[style*="position:relative"]');
               const svg5 = be5 && be5.querySelector('svg.lc-tile');
@@ -8842,6 +8921,239 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted tile fixture page', liveSlides().length === npT, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: tile fixture selftest block', false, String(e)); }
+
+        // — PPTX p:sp picture fill + text overlay: parse imgFill (stretch/tile/crop/opacity/geom),
+        //   fallbacks (missing/external rel, undecodable tile) to solidFill/gradFill/none, paste model +
+        //   .eb-fillbg/.eb-body layering (same-source tile parity with kind img), re-render idempotence,
+        //   inline edit + undo/redo, object copy payload, Office HTML —
+        try {
+          const cvF = document.createElement('canvas'); cvF.width = 160; cvF.height = 90;
+          const cxF = cvF.getContext('2d');
+          cxF.fillStyle = '#DC1E1E'; cxF.fillRect(0, 0, 80, 45); cxF.fillStyle = '#1EAA3C'; cxF.fillRect(80, 0, 80, 45);
+          cxF.fillStyle = '#1E46DC'; cxF.fillRect(0, 45, 80, 45); cxF.fillStyle = '#F0C81E'; cxF.fillRect(80, 45, 80, 45);
+          const pngF = Uint8Array.from(atob(cvF.toDataURL('image/png').split(',')[1]), (c) => c.charCodeAt(0));
+          const fXf = (x, y, w, h, attrs) => `<a:xfrm${attrs || ''}><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const fGeom = (prst, adj) => prst === 'roundRect' && adj != null
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : `<a:prstGeom prst="${prst || 'rect'}"><a:avLst/></a:prstGeom>`;
+          const fTxt = (txt) => `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr><a:t>${txt}</a:t></a:r></a:p></p:txBody>`;
+          const fSp = (id, name, x, y, w, h, xfAttrs, geomXml, fillXml, txt) =>
+            `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr${txt ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr><p:spPr>${fXf(x, y, w, h, xfAttrs)}${geomXml}${fillXml || ''}</p:spPr>${txt ? fTxt(txt) : ''}</p:sp>`;
+          const fTileB = '<a:tile sx="50000" sy="25000" tx="635000" ty="-127000" algn="ctr" flip="y"/>';
+          const fSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + fSp(2, 'SpFillTextA', 40, 40, 240, 120, ' rot="1800000" flipH="1"', fGeom('roundRect', 25000),
+                '<a:blipFill><a:blip r:embed="rId2"><a:alphaModFix amt="60000"/></a:blip><a:srcRect l="10000" t="10000" r="20000" b="10000"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:solidFill><a:srgbClr val="22AA66"/></a:solidFill>', '填充文字A')
+            + fSp(3, 'SpFillTextTileB', 300, 40, 200, 120, '', fGeom('ellipse'),
+                '<a:blipFill><a:blip r:embed="rId2"/>' + fTileB + '</a:blipFill><a:solidFill><a:srgbClr val="22AA66"/></a:solidFill>', '平铺文字B')
+            + fSp(4, 'SpFillTextSameTileImg', 540, 40, 200, 120, '', fGeom('rect'),
+                '<a:blipFill><a:blip r:embed="rId2"/>' + fTileB + '</a:blipFill>', '')
+            + fSp(5, 'SpFillTextFallbackSolidC', 40, 200, 240, 100, '', fGeom('rect'),
+                '<a:blipFill><a:blip r:embed="rId999"/></a:blipFill><a:solidFill><a:srgbClr val="22AA66"/></a:solidFill>', '回退文字C')
+            + fSp(6, 'SpFillTextFallbackGradD', 300, 200, 240, 100, '', fGeom('rect'),
+                '<a:blipFill><a:blip r:embed="rId4"/><a:tile/></a:blipFill><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0" scaled="1"/></a:gradFill>', '回退文字D')
+            + fSp(7, 'SpFillTextControlE', 560, 200, 200, 100, '', fGeom('rect'), '', '对照文字E')
+            + fSp(8, 'SpFillTextExternalF', 300, 330, 240, 80, '', fGeom('rect'),
+                '<a:blipFill><a:blip r:embed="rId5"/></a:blipFill><a:solidFill><a:srgbClr val="334455"/></a:solidFill>', '外链回退F')
+            + '</p:spTree></p:cSld></p:sld>';
+          const fPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const fPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const fSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+            + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/>'
+            + '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bad.png"/>'
+            + '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="http://example.invalid/x.png" TargetMode="External"/>'
+            + '</Relationships>';
+          const fPptx = zipStore([
+            ['ppt/presentation.xml', fPres], ['ppt/_rels/presentation.xml.rels', fPresRels],
+            ['ppt/slides/slide1.xml', fSlide], ['ppt/slides/_rels/slide1.xml.rels', fSlideRels],
+            ['ppt/media/quad.png', pngF], ['ppt/media/bad.png', Uint8Array.from([1, 2, 3, 4])],
+          ]);
+          const fParsed = await parsePptxBytes(fPptx);
+          const fS0 = fParsed.slides[0] || {};
+          const fSl = fS0.shapes || [];
+          const fTx = fSl.filter((x) => x.kind === 'text');
+          const fIm = fSl.filter((x) => x.kind === 'img');
+          const shA = fTx.find((x) => /填充文字A/.test(x.text || '')) || {};
+          const shB = fTx.find((x) => /平铺文字B/.test(x.text || '')) || {};
+          const shC = fTx.find((x) => /回退文字C/.test(x.text || '')) || {};
+          const shD = fTx.find((x) => /回退文字D/.test(x.text || '')) || {};
+          const shE = fTx.find((x) => /对照文字E/.test(x.text || '')) || {};
+          const shF = fTx.find((x) => /外链回退F/.test(x.text || '')) || {};
+          const shI = fIm[0] || {};
+          t('clip: p:sp text+blipFill parse — stretch text keeps text + imgFill(src/crop/opacity/geom) beats solidFill; tile text gets imgFill.tile; shape rot/flip stay top-level; no-text img unchanged',
+            fS0.skipped === 0 && fSl.length === 7 && fTx.length === 6 && fIm.length === 1
+              && shA.kind === 'text' && shA.imgFill && /^data:image\/png;base64,/.test(shA.imgFill.src || '')
+              && shA.imgFill.crop && shA.imgFill.crop.l === 0.1 && shA.imgFill.crop.t === 0.1 && shA.imgFill.crop.r === 0.2 && shA.imgFill.crop.b === 0.1
+              && shA.imgFill.opacity === 0.6 && !('tile' in shA.imgFill) && shA.imgFill.geom && shA.imgFill.geom.prst === 'roundRect' && shA.imgFill.geom.adj === 0.25
+              && !('bg' in shA) && shA.rot === 30 && shA.flipH === true && !shA.flipV
+              && !('rot' in shA.imgFill) && !('flipH' in shA.imgFill) && !('flipV' in shA.imgFill)
+              && shB.kind === 'text' && shB.imgFill && shB.imgFill.tile && shB.imgFill.tile.sx === 0.5 && shB.imgFill.tile.sy === 0.25
+              && shB.imgFill.tile.tx === 50 && shB.imgFill.tile.ty === -10 && shB.imgFill.tile.algn === 'ctr' && shB.imgFill.tile.flip === 'y'
+              && shB.imgFill.tile.w === 60 && shB.imgFill.tile.h === 16.88 && shB.imgFill.geom && shB.imgFill.geom.prst === 'ellipse'
+              && !('crop' in shB.imgFill) && !('opacity' in shB.imgFill) && !('bg' in shB)
+              && shI.kind === 'img' && shI.tile && shI.tile.w === 60 && shI.tile.h === 16.88 && !('imgFill' in shI),
+            JSON.stringify({ n: fSl.length, tx: fTx.length, im: fIm.length, a: shA.imgFill && { crop: shA.imgFill.crop, op: shA.imgFill.opacity, g: shA.imgFill.geom, rot: shA.rot, fh: shA.flipH }, bTile: shB.imgFill && shB.imgFill.tile, iTile: shI.tile }).slice(0, 420));
+          t('clip: p:sp text+blipFill fallbacks — missing rel → solidFill bg; undecodable tile → gradFill bg; external rel → solidFill bg; plain text keeps no bg/imgFill',
+            shC.kind === 'text' && !shC.imgFill && shC.bg === '#22AA66'
+              && shD.kind === 'text' && !shD.imgFill && /linear-gradient/.test(shD.bg || '')
+              && shE.kind === 'text' && !shE.imgFill && !('bg' in shE)
+              && shF.kind === 'text' && !shF.imgFill && shF.bg === '#334455',
+            JSON.stringify({ c: shC.bg, d: shD.bg, e: shE.bg, f: shF.bg, cFill: !!shC.imgFill, dFill: !!shD.imgFill, fFill: !!shF.imgFill }).slice(0, 300));
+
+          const npF = liveSlides().length;
+          const sidF = await pastePptxSlideAsNewSlide(fParsed, 0);
+          const fBlocks = sidF ? (slideStoreBySid(sidF).blocks || []) : [];
+          const fEl = liveSlides().find((s) => sidOf(s) === sidF);
+          const bA = fBlocks.find((b) => /填充文字A/.test(b.content || '')) || {};
+          const bB = fBlocks.find((b) => /平铺文字B/.test(b.content || '')) || {};
+          const bI = fBlocks.find((b) => !b.imgFill && /<svg class="lc-tile"/.test(b.content || '')) || {};
+          const bC = fBlocks.find((b) => /回退文字C/.test(b.content || '')) || {};
+          const bD = fBlocks.find((b) => /回退文字D/.test(b.content || '')) || {};
+          const bE = fBlocks.find((b) => /对照文字E/.test(b.content || '')) || {};
+          const bF = fBlocks.find((b) => /外链回退F/.test(b.content || '')) || {};
+          let elA = fEl && bA.id ? fEl.querySelector(`.edit-block[data-bid="${bA.id}"]`) : null;
+          let bgA = elA ? elA.querySelector(':scope > .eb-fillbg') : null;
+          const bodyA = elA ? elA.querySelector(':scope > .eb-body') : null;
+          const elB = fEl && bB.id ? fEl.querySelector(`.edit-block[data-bid="${bB.id}"]`) : null;
+          const bgB = elB ? elB.querySelector(':scope > .eb-fillbg') : null;
+          const bodyB = elB ? elB.querySelector(':scope > .eb-body') : null;
+          const elI = fEl && bI.id ? fEl.querySelector(`.edit-block[data-bid="${bI.id}"]`) : null;
+          const bodyI = elI ? elI.querySelector(':scope > .eb-body') : null;
+          const svgB = bgB ? bgB.querySelector('svg.lc-tile') : null;
+          const patB = svgB ? svgB.querySelector('pattern') : null;
+          const svgI = bodyI ? bodyI.querySelector('svg.lc-tile') : null;
+          const patI = svgI ? svgI.querySelector('pattern') : null;
+          const tileAttrSame = !!(patB && patI && svgB && svgI && ['width', 'height', 'x', 'y'].every((k) => patB.getAttribute(k) === patI.getAttribute(k)));
+          const bgAComp = bgA ? getComputedStyle(bgA) : {};
+          const bodyAComp = bodyA ? getComputedStyle(bodyA) : {};
+          const A1 = !!(bA.imgFill && fBlocks.length === 7 && elA && bgA && bodyA);
+          const A2 = !!(elA && bgA && bodyA && Array.from(elA.children).indexOf(bgA) >= 0 && Array.from(elA.children).indexOf(bgA) < Array.from(elA.children).indexOf(bodyA) && bgA.previousElementSibling !== bodyA && bodyA.previousElementSibling === bgA);
+          const A3 = !!(bgA && bodyA && bgA.style.position === 'absolute' && bgA.style.overflow === 'hidden' && bgA.style.pointerEvents === 'none' && bgAComp.top === '0px' && bgAComp.right === '0px' && bgAComp.bottom === '0px' && bgAComp.left === '0px' && bodyA.style.position === 'relative' && bodyAComp.zIndex === '1');
+          const A4 = !!(bodyA && bgA && !bodyA.querySelector('.eb-fillbg') && !bodyA.querySelector('img') && !/data:image/.test(bodyA.innerHTML) && /data:image\/png;base64,/.test(bgA.innerHTML));
+          const A5 = !!(bgA && bgA.innerHTML.includes('width:142.857%') && bgA.innerHTML.includes('height:125.000%') && bgA.innerHTML.includes('left:-14.286%') && bgA.innerHTML.includes('top:-12.500%') && bgA.innerHTML.includes('opacity:0.600;') && bgA.innerHTML.includes('border-radius:12.500% / 25.000%;'));
+          const A6 = !!(bodyA && /填充文字A/.test(bodyA.innerText || '') && /填充文字A/.test(bA.content || '') && !/data:image|<img|<svg|eb-fillbg/.test(bA.content || '') && bA.rot === 30 && bA.flipH === true && bA.imgFillW === 240 && bA.imgFillH === 120);
+          const A7 = !!(elA && /rotate\(30deg\) scaleX\(-1\)/.test(elA.style.transform || '') && getComputedStyle(bgA).transform === 'none' && bodyAComp.transform === 'none');
+          const A8 = !!(bB.imgFill && bB.imgFill.tile && bB.imgFill.tile.flip === 'y' && bB.imgFillW === 200 && bB.imgFillH === 120 && !!svgB && !!patB && patB.getAttribute('width') === '60' && patB.getAttribute('height') === '33.76' && patB.getAttribute('x') === '120' && patB.getAttribute('y') === '41.56' && svgB.getAttribute('viewBox') === '0 0 200 120' && /<g transform="translate\(0 33.76\) scale\(1,-1\)">/.test(bgB.innerHTML));
+          const A9 = !!(tileAttrSame && !!svgI && svgI.getAttribute('viewBox') === '0 0 200 120' && !/<svg|data:image/.test(bB.content || '') && /平铺文字B/.test(bodyB.innerText || ''));
+          const AOk = A1 && A2 && A3 && A4 && A5 && A6 && A7 && A8 && A9;
+          t('clip: p:sp text+imgFill paste — model keeps imgFill (+source pt box); .eb-fillbg direct child before .eb-body (abs inset0 pointer-events none), body relative z1; stretch crop/opacity/geom + tile DOM match same-source img tile; bg not in content/body', AOk,
+            JSON.stringify({ A1, A2, A3, A4, A5, A6, A7, A8, A9, n: fBlocks.length, bg: !!bgA, order: elA && bgA && bodyA ? Array.from(elA.children).map((n) => n.className || n.tagName) : [], aTf: elA && elA.style.transform, bgSt: bgA ? [bgA.style.position, bgA.style.overflow, bgA.style.pointerEvents, bgAComp.top, bgAComp.right, bgAComp.bottom, bgAComp.left, bgA.style.inset, bgAComp.inset] : [], bTf: getComputedStyle(bgA).transform, bodyTf: bodyAComp.transform, bgHtml: bgA ? bgA.innerHTML.replace(/base64,[^"']+/, 'base64,...').slice(0, 500) : '', patB: patB ? patB.outerHTML.slice(0, 150) : '', patI: patI ? patI.outerHTML.slice(0, 150) : '', same: tileAttrSame, bBfill: bB.imgFill && { w: bB.imgFillW, h: bB.imgFillH, tile: bB.imgFill.tile } }).slice(0, 900));
+          const elC = fEl && bC.id ? fEl.querySelector(`.edit-block[data-bid="${bC.id}"]`) : null;
+          const elE = fEl && bE.id ? fEl.querySelector(`.edit-block[data-bid="${bE.id}"]`) : null;
+          const elF = fEl && bF.id ? fEl.querySelector(`.edit-block[data-bid="${bF.id}"]`) : null;
+          const ctrlOk = !!(elC && elE && elF
+            && !elC.querySelector(':scope > .eb-fillbg') && !elE.querySelector(':scope > .eb-fillbg') && !elF.querySelector(':scope > .eb-fillbg')
+            && !bC.imgFill && !bE.imgFill && !bF.imgFill
+            && elC.querySelector(':scope > .eb-body').style.position === '' && elC.querySelector(':scope > .eb-body').style.zIndex === ''
+            && elE.querySelector(':scope > .eb-body').style.position === '' && elE.querySelector(':scope > .eb-body').style.zIndex === ''
+            && /background:#22AA66/.test(bC.content || '') && !/background:/.test(bE.content || '')
+            && /linear-gradient/.test(bD.content || '') && /334455/.test(bF.content || ''));
+          t('clip: p:sp text+imgFill controls — no-imgFill blocks (solid/grad fallback + plain text) have no .eb-fillbg and keep legacy body style/background markup', ctrlOk,
+            JSON.stringify({ c: elC && elC.querySelector(':scope > .eb-fillbg'), e: elE && elE.querySelector(':scope > .eb-fillbg'), cPos: elC && elC.querySelector(':scope > .eb-body').style.position, bC: (bC.content || '').slice(0, 120), bE: (bE.content || '').slice(0, 120) }).slice(0, 360));
+
+          // re-render idempotence + removal cleanup
+          const bgAHtml0 = bgA ? bgA.innerHTML : '';
+          const patIdB0 = patB ? patB.getAttribute('id') : '';
+          const reA = renderBlock(fEl, sidF, bA);
+          const bgARe = reA.querySelector(':scope > .eb-fillbg');
+          const idemA = !!(bgARe && bgARe === bgA && reA.querySelectorAll(':scope > .eb-fillbg').length === 1 && bgARe.innerHTML === bgAHtml0);
+          const reB = renderBlock(fEl, sidF, bB);
+          const bgBRe = reB.querySelector(':scope > .eb-fillbg');
+          const patB1 = bgBRe && bgBRe.querySelector('pattern') ? bgBRe.querySelector('pattern').getAttribute('id') : '';
+          const idemB = !!(bgBRe && bgBRe === bgB && patIdB0 && patB1 === patIdB0 && reB.querySelectorAll(':scope > .eb-fillbg').length === 1);
+          const idemStable = idemA && idemB;
+          const noModel = Object.assign({}, bA); delete noModel.imgFill; delete noModel.imgFillW; delete noModel.imgFillH;
+          const reNo = renderBlock(fEl, sidF, noModel);
+          const noBody = reNo.querySelector(':scope > .eb-body');
+          const removeOk = !reNo.querySelector(':scope > .eb-fillbg') && noBody && noBody.style.position === '' && noBody.style.zIndex === ''
+            && /填充文字A/.test(noBody.innerText || '');
+          const reBack = renderBlock(fEl, sidF, bA);
+          const bgBack = reBack.querySelector(':scope > .eb-fillbg');
+          const bodyBack = reBack.querySelector(':scope > .eb-body');
+          const restoreOk = !!bgBack && !!bodyBack && bgBack.nextElementSibling === bodyBack
+            && reBack.querySelectorAll(':scope > .eb-fillbg').length === 1
+            && bodyBack.style.position === 'relative' && getComputedStyle(bodyBack).zIndex === '1'
+            && /填充文字A/.test(bodyBack.innerText || '');
+          t('clip: p:sp text+imgFill renderBlock re-render is idempotent (same .eb-fillbg node/pattern id), removes layer+body stacking when imgFill dropped, recreates before .eb-body when restored',
+            idemStable && removeOk && restoreOk,
+            JSON.stringify({ idemA, idemB, idemStable, removeOk, restoreOk, patB0: patIdB0, patB1 }).slice(0, 260));
+          elA = reBack; bgA = bgBack; const bodyA2 = bodyBack;
+
+          // object copy payload: model imgFill preserved, external HTML self-contained bg + text, plain text only
+          clearSelection(true); clearAuthoredSelection(true); clearExtraSel(); if (elA) selectBlock(elA);
+          const fPay = collectSelectionClipboardPayload();
+          const fIt = fPay && fPay.items && fPay.items[0];
+          const fStr = fPay ? copyPayloadStrings(fPay) : { html: '', plain: '' };
+          const payOk = !!(fIt && fIt.kind === 'block' && fIt.model && fIt.model.imgFill
+            && JSON.stringify(fIt.model.imgFill) === JSON.stringify(bA.imgFill)
+            && fIt.isImg === false && /填充文字A/.test(fIt.plain || '') && !/data:image/.test(fIt.plain || '')
+            && /data:image\/png;base64,/.test(fIt.html || '') && /填充文字A/.test(fIt.html || '')
+            && /opacity:0\.600/.test(fIt.html || '') && /border-radius:12\.500% \/ 25\.000%/.test(fIt.html || '')
+            && fStr.html.startsWith('<!--lcdeck-clip:') && /data:image\/png;base64,/.test(fStr.html) && /填充文字A/.test(fStr.html)
+            && /填充文字A/.test(fStr.plain || '') && !/data:image/.test(fStr.plain || ''));
+          let payCOk = false;
+          if (elC) {
+            clearExtraSel(); clearSelection(true); selectBlock(elC);
+            const fPayC = collectSelectionClipboardPayload();
+            const fItC = fPayC && fPayC.items && fPayC.items[0];
+            payCOk = !!(fItC && fItC.model && !fItC.model.imgFill && !/data:image/.test(fItC.html || '') && /回退文字C/.test(fItC.html || '') && /回退文字C/.test(fItC.plain || ''));
+          }
+          clearExtraSel(); clearSelection(true);
+          t('clip: p:sp text+imgFill object copy — payload model.imgFill preserved; external HTML self-contained (data URL bg + text, opacity/geom) while plain stays text only; control no data image', payOk && payCOk,
+            JSON.stringify({ payOk, payCOk, html: fIt ? fIt.html.slice(0, 180) : '', plain: fIt ? fIt.plain : '' }).slice(0, 360));
+
+          // Office HTML: single absolute box per block with bg layer + text layer, transform preserved, no duplicate text/box; controls no fill layer
+          const offF = fEl ? (buildOfficeSlideHtml(fEl) || '') : '';
+          const fillLayerCnt = (offF.match(/position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;/g) || []).length;
+          const offOk = /transform:rotate\(30deg\) scaleX\(-1\)/.test(offF) && /transform-origin:50% 50%/.test(offF)
+            && (offF.match(/transform:rotate\(30deg\) scaleX\(-1\)/g) || []).length === 1
+            && (offF.match(/填充文字A/g) || []).length === 1 && (offF.match(/平铺文字B/g) || []).length === 1
+            && (offF.match(/回退文字C/g) || []).length === 1 && (offF.match(/对照文字E/g) || []).length === 1
+            && fillLayerCnt === 2
+            && /data:image\/png;base64,/.test(offF) && /<svg class="lc-tile"/.test(offF)
+            && /border-radius:12\.500% \/ 25\.000%/.test(offF) && /opacity:0\.600/.test(offF);
+          t('clip: p:sp text+imgFill Office HTML — one absolute box with bg layer + text layer inside; rot/flip transform kept; tile/crop/opacity/geom present; text appears once; only imgFill blocks get fill layer', offOk,
+            JSON.stringify({ fillLayerCnt, aOnce: (offF.match(/填充文字A/g) || []).length, cOnce: (offF.match(/回退文字C/g) || []).length, tf: (offF.match(/transform:rotate[^;]+/) || []).slice(0, 2) }).slice(0, 300));
+
+          // inline edit + undo/redo (flipH+rot block: counter only on .eb-body, bg layer stays, model.imgFill constant)
+          const baseContent = bA.content;
+          const baseFill = JSON.stringify(bA.imgFill);
+          const rA2 = bodyA2.getBoundingClientRect();
+          bodyA2.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: rA2.left + 8, clientY: rA2.top + 8 }));
+          const edEnter = textEditEl === bodyA2;
+          const editInOk = edEnter === true && textEditEl === bodyA2 && bodyA2.dataset.lcEditCounter === '1'
+            && bodyA2.style.transform === 'scaleX(-1)' && bodyA2.classList.contains('lc-inline-editing')
+            && !!elA.querySelector(':scope > .eb-fillbg') && !elA.querySelector(':scope > .eb-fillbg').hasAttribute('data-lc-edit-counter')
+            && getComputedStyle(elA.querySelector(':scope > .eb-fillbg')).transform === 'none';
+          const txtNode = bodyA2.firstElementChild;
+          if (txtNode) txtNode.textContent = '填充文字A改';
+          bodyA2.dispatchEvent(new Event('input', { bubbles: true }));
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          const bAe = slideStoreBySid(sidF).blocks.find((b) => b.id === bA.id) || {};
+          const editOutOk = textEditEl == null && bodyA2.style.transform === '' && !bodyA2.hasAttribute('data-lc-edit-counter')
+            && /填充文字A改/.test(bAe.content || '') && JSON.stringify(bAe.imgFill) === baseFill
+            && !!elA.querySelector(':scope > .eb-fillbg') && /填充文字A改/.test((elA.querySelector(':scope > .eb-body') || {}).innerText || '');
+          undo();
+          const bAu = slideStoreBySid(sidF).blocks.find((b) => b.id === bA.id) || {};
+          const elAu = fEl.querySelector(`.edit-block[data-bid="${bA.id}"]`);
+          const undOk = bAu.content === baseContent || (!/填充文字A改/.test(bAu.content || '') && /填充文字A/.test(bAu.content || ''));
+          const undoOk = !!(elAu && elAu.querySelector(':scope > .eb-fillbg') && elAu.querySelector(':scope > .eb-fillbg').innerHTML.includes('data:image/png;base64,')
+            && /填充文字A/.test((elAu.querySelector(':scope > .eb-body') || {}).innerText || '')
+            && JSON.stringify(bAu.imgFill) === baseFill && undOk);
+          redo();
+          const bAr = slideStoreBySid(sidF).blocks.find((b) => b.id === bA.id) || {};
+          const elAr = fEl.querySelector(`.edit-block[data-bid="${bA.id}"]`);
+          const redoOk = !!(elAr && elAr.querySelector(':scope > .eb-fillbg') && elAr.querySelector(':scope > .eb-fillbg').innerHTML.includes('data:image/png;base64,')
+            && /填充文字A改/.test(bAr.content || '') && JSON.stringify(bAr.imgFill) === baseFill
+            && /填充文字A改/.test((elAr.querySelector(':scope > .eb-body') || {}).innerText || ''));
+          t('clip: p:sp text+imgFill inline edit — dblclick/beginTextEdit counter only on .eb-body (bg layer stays under outer transform); input updates model.content, Esc clears; single undo/redo restores text + bg model.imgFill', editInOk && editOutOk && undoOk && redoOk,
+            JSON.stringify({ editInOk, editOutOk, undoOk, redoOk, bAu: (bAu.content || '').slice(-40), bAr: (bAr.content || '').slice(-40) }).slice(0, 380));
+
+          let fGuard = 0;
+          while (liveSlides().length > npF && fGuard++ < 12) undo();
+          t('clip: p:sp text+imgFill paste — undo history removes the pasted page', liveSlides().length === npF, `pages=${liveSlides().length} guards=${fGuard}`);
+          showSlide(0);
+        } catch (e) { t('clip: sp image fill + text overlay selftest block', false, String(e)); }
 
         // — PPTX a:xfrm@rot (shape rotation): parse (positive / negative / >360 / zero / invalid /
         //   fractional rounding), payload passthrough, DOM inline+computed transform, rotated
