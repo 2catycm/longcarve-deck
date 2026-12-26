@@ -1959,6 +1959,10 @@ function setStageZoom(z) {
 }
 function resetStageZoom() { setStageZoom(1); }
 function contentNeed(slide) {
+  // Whole-page imported slides are normalized 16:9 layouts (PPTX/absolute external page):
+  // shapes may legitimately bleed past the page edge (rotation AABB, crop, effects) and
+  // PowerPoint clips at the page boundary — that must never trigger fit-zoom shrinking.
+  if (slide.dataset && slide.dataset.lcPageFit === '1') return 0;
   let minTop = Infinity, maxBot = -Infinity;
   const s = store.slides[sidOf(slide)];
   const sc = 1; // caller clears slide zoom & transform to natural 1:1 layout before measuring
@@ -1967,6 +1971,10 @@ function contentNeed(slide) {
     if (el.closest('aside.notes') || el.closest('.eb-handle') || el.classList.contains('notes-handle')) return;
     if (el.classList.contains('eb-rs')) return;
     if (el.classList.contains('edit-overlay')) return;
+    // Only a free block's own outer box counts: descendants may be clipped by overflow:hidden
+    // (crop), rotated (AABB != visual box), or nested SVG/tile internals — they must not inflate need.
+    const owner = el.closest('.edit-block');
+    if (owner && el !== owner) return;
     const r = el.getBoundingClientRect();
     if (r.height === 0 || r.width === 0) return;
     // Neutralize drag/resize geo translate so dropping an object never changes stage fit/zoom.
@@ -6860,6 +6868,12 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
   if (hasBg && !isFixedStageDeck()) { node.style.background = opts.bg; }
   const prevSup = suppressHistory; suppressHistory = true;
   let atIdx = -1;
+  const list = (shapes || []).filter(Boolean);
+  // Normalized whole-page layout (shapes mapped from srcW×srcH onto the slide box, equivalent
+  // to a PowerPoint 16:9 page): mark the page so updateStage keeps fit=1 — rotated/cropped
+  // shapes bleeding past the page edge are clipped like PowerPoint, never fit-zoomed. The
+  // marker rides on the slide node, so store.created / undo / duplicate / reload all keep it.
+  if (list.length >= 1 && opts.srcW && opts.srcH) node.dataset.lcPageFit = '1';
   try {
     atIdx = registerImportedSlide(node, sid, patch, editIdx + 1);
     const slide = liveSlides()[atIdx];
@@ -6872,7 +6886,6 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
     const sr = slideCanvasScreenRect(slide);
     const sc = slideLocalScale(slide) || 1;
     const srcW = opts.srcW, srcH = opts.srcH, ox = opts.originX || 0, oy = opts.originY || 0;
-    const list = (shapes || []).filter(Boolean);
     if (list.length >= 1 && srcW && srcH) {
       let skippedImgs = 0;
       list.forEach((p) => {
@@ -7042,6 +7055,7 @@ async function pasteImageAsSlide(imgBlobOrUrl, title) {
   if (!src) return null;
   const ttl = title || '粘贴的幻灯片';
   const node = createPastedSlideSkeleton(ttl);
+  node.dataset.lcPageFit = '1';          // full-bleed picture page → never fit-zoom (see contentNeed)
   const sid = 'n' + (++uid).toString(36);
   const prevSup = suppressHistory; suppressHistory = true;
   let atIdx = -1;
@@ -8729,6 +8743,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const rElSlide = liveSlides().find((s) => sidOf(s) === sidR);
           let rDomOk = false, rOfficeOk = false, rResizeOk = false, rAnchorOk = false, rDragOk = false, rUndoOk = false, rRedoOk = false, rGeomKeepOk = false;
           let rCapFallbackOk = false, rCapFallbackDetail = '';
+          let rFlowFitOk = false, rFlowFitDetail = '';
           if (rElSlide && rBlocks.length === 12) {
             const rEl0 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[0].id}"]`);
             const rEl1 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[1].id}"]`);
@@ -8904,6 +8919,69 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
                 }
               }
             }
+            // --- flow-theme imported page: whole-page normalized layout must keep fit=1 ---
+            // A rotated + cropped shape bleeding past the page bottom (PowerPoint clips at the
+            // page edge) must not make updateStage shrink the page via fit-zoom, and contentNeed
+            // must count each .edit-block's outer box only (never clipped/rotated descendants).
+            try {
+              const rSynGif = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+              const rSynParsed = { slides: [{ title: 'flow-fit-selftest', bg: '', shapes: [
+                { kind: 'img', src: rSynGif, crop: { l: 0.25, t: 0, r: 0, b: 0 }, x: 40, y: 452, w: 300, h: 76, rot: 60 },
+                { kind: 'text', text: 'T', html: 'T', x: 40, y: 20, w: 200, h: 60, fsPt: 18, rot: 0 },
+              ] }], sizePt: { w: 960, h: 540 }, count: 1 };
+              const rSynSid = await pastePptxSlideAsNewSlide(rSynParsed, 0);
+              await new Promise((r) => setTimeout(r, 100));
+              const rSynSlide = liveSlides().find((s) => sidOf(s) === rSynSid);
+              const rSynBlocks = rSynSlide ? (slideStoreBySid(rSynSid).blocks || []) : [];
+              if (rSynSlide && rSynBlocks.length === 2) {
+                const rSynOv = rSynSlide.querySelector('.edit-overlay');
+                const rSynSc = slideLocalScale(rSynSlide);
+                const rSynZoom = rSynSlide.style.zoom || '';
+                const rSynExp = [[190 / 960, 490 / 540], [140 / 960, 50 / 540]];
+                const rSynEls = rSynBlocks.map((b) => rSynSlide.querySelector(`.edit-block[data-bid="${b.id}"]`));
+                const rSynCentersOk = rSynBlocks.every((b, i) => {
+                  const el = rSynEls[i] || {};
+                  const bh = (b.h != null) ? b.h : (el.offsetHeight || 0);
+                  const nx = (b.x + b.w / 2) / (rSynOv ? rSynOv.offsetWidth : 1);
+                  const ny = (b.y + bh / 2) / (rSynOv ? rSynOv.offsetHeight : 1);
+                  return Math.abs(nx - rSynExp[i][0]) <= 0.012 && Math.abs(ny - rSynExp[i][1]) <= 0.012;
+                });
+                const rSynMarkOk = rSynSlide.dataset.lcPageFit === '1' && contentNeed(rSynSlide) === 0
+                  && (rSynZoom === '' || rSynZoom === '1') && rSynSc > 0.2 && rSynSc < 2;
+                // contentNeed on natural layout: outer block boxes only, clipped/rotated children ignored
+                const rSynZ0 = rSynSlide.style.zoom, rSynT0 = rSynSlide.style.transform, rSynO0 = rSynSlide.style.transformOrigin;
+                rSynSlide.style.zoom = ''; rSynSlide.style.transform = 'none'; rSynSlide.style.transformOrigin = '0 0';
+                let rSynMn = Infinity, rSynMx = -Infinity;
+                rSynSlide.querySelectorAll('*').forEach((e) => {
+                  if (/^deck-/.test(e.id || '')) return;
+                  if (e.closest('aside.notes') || e.closest('.eb-handle') || e.classList.contains('notes-handle') || e.classList.contains('eb-rs') || e.classList.contains('edit-overlay')) return;
+                  const o = e.closest('.edit-block');
+                  if (o && e !== o) return;          // expected: block descendants ignored
+                  const rr = e.getBoundingClientRect();
+                  if (!rr.height || !rr.width) return;
+                  if (rr.top < rSynMn) rSynMn = rr.top;
+                  if (rr.bottom > rSynMx) rSynMx = rr.bottom;
+                });
+                const rSynExpNeed = rSynMx - rSynMn;
+                const rSynSaved = rSynSlide.dataset.lcPageFit;
+                delete rSynSlide.dataset.lcPageFit;
+                const rSynNeedNoMark = contentNeed(rSynSlide);
+                const rSynBlk0 = rSynSlide.querySelector('.edit-block');
+                const rSynChild = document.createElement('div');
+                rSynChild.style.cssText = 'position:absolute;left:0;top:-700px;width:400px;height:40px;';
+                if (rSynBlk0) rSynBlk0.appendChild(rSynChild);
+                const rSynNeedWithChild = contentNeed(rSynSlide);
+                if (rSynChild.parentNode) rSynChild.remove();
+                if (rSynSaved) rSynSlide.dataset.lcPageFit = rSynSaved;
+                rSynSlide.style.zoom = rSynZ0; rSynSlide.style.transform = rSynT0; rSynSlide.style.transformOrigin = rSynO0;
+                const rSynNeedOk = Math.abs(rSynNeedNoMark - rSynExpNeed) <= 1.5 && rSynNeedWithChild === rSynNeedNoMark;
+                updateStage();
+                const rSynZoomAfter = rSynSlide.style.zoom || '';
+                rFlowFitOk = rSynMarkOk && rSynCentersOk && rSynNeedOk && (rSynZoomAfter === '' || rSynZoomAfter === '1');
+                rFlowFitDetail = JSON.stringify({ zoom: rSynZoom, sc: +rSynSc.toFixed(4), centers: rSynCentersOk, marked: rSynSlide.dataset.lcPageFit === '1',
+                  need: rSynNeedNoMark, expNeed: +rSynExpNeed.toFixed(1), withChild: rSynNeedWithChild, after: rSynZoomAfter }).slice(0, 240);
+              }
+            } catch (e) { rFlowFitDetail = String(e).slice(0, 160); }
           }
           t('clip: a:xfrm@rot paste — payload rot lands on block models; inline translate+rotate(30deg) + transform-origin 50% 50%; computed matrix; non-rot blocks keep old transform', rDomOk);
           t('clip: a:xfrm@rot Office HTML — rotated blocks use layout-size box at AABB centre + transform:rotate(deg); unrotated keep old box (no rotate)', rOfficeOk);
@@ -8912,6 +8990,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: a:xfrm@rot undo/redo — undo restores size then position, redo replays, rot kept in model + inline transform', rUndoOk && rRedoOk, `undo=${rUndoOk} redo=${rRedoOk}`);
           t('clip: a:xfrm@rot numeric geometry — setBlockGeom / arrow-nudge / align keep rotate(deg) in model and inline transform', rGeomKeepOk);
           t('clip: a:xfrm@rot resize — pointer capture unavailable/lost: move/up outside the handle still resize via window listeners, filtered by pointerId, detached after end', rCapFallbackOk, rCapFallbackDetail);
+          t('clip: a:xfrm@rot flow-theme imported page — normalized whole page keeps fit=1 (zoom empty) and centres unscaled; contentNeed ignores clipped/rotated block children', rFlowFitOk, rFlowFitDetail);
           let rGuard = 0;
           while (liveSlides().length > npR && rGuard++ < 12) undo();
           t('clip: undo rolls back the pasted rotation fixture page and its rot history entries', liveSlides().length === npR, `pages=${liveSlides().length}`);

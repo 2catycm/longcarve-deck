@@ -200,6 +200,12 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `pastePptxSlideAsNewSlide` / `pastePptxSlidesAsNewSlides` 为调试/验收入口。
 - 新页统一带 `.lc-imported-slide`；thu-ppt 固定舞台保持 16:9 1280×720 舞台坐标系（页背景写
   `.stage-canvas`），流式主题整页图片/形状铺满整页（清 padding，不触发 fit-zoom）；
+  归一化整页导入（`pasteShapeListAsNewSlide` 的 shapes+`srcW/srcH` 分支、`pasteImageAsSlide` 整页图片）
+  在 slide 节点写 `data-lc-page-fit="1"`（随 `store.created`/undo/复制/重载保留），`contentNeed` 见标记直接
+  返回 0 → flow 主题下 fit=1（`slide.style.zoom` 为空）、块中心按 slide 本地盒归一化不缩放；旋转 AABB /
+  裁剪图 / 效果溢出页边按页边界裁切（等同 PowerPoint），绝不触发全页 fit-zoom。`contentNeed` 另规定只统计
+  自由块 `.edit-block` 外层盒（跳过块内会被 `overflow:hidden` 裁剪或旋转的子元素），普通原生页内容 fit
+  与 fixed-stage 行为不变。`flowHtml`（无绝对几何的外部流式 HTML）不写该标记，保留旧内容 fit。
   自由块 `.eb-body` 撑满块盒（`width/height:100%`），填充块与 `object-fit:contain` 图片依赖它。
 - 对象级复制 HTML 必须转义 `font-family` 中的双引号（`cssFontFamily`，改单引号），否则
   `style="…"` 会被截断；整页 Office HTML 与对象级 HTML 都有 selftest/探针断言。
