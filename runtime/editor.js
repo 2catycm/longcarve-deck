@@ -4583,7 +4583,11 @@ function lcSafeInlineBackground(v) {
   if (!v || /url\s*\(|["'\\]|[{}<>]|expression\s*\(|javascript:/i.test(v)) return false;
   if (/^#[0-9a-f]{3,8}$/i.test(v)) return true;
   if (/^(?:rgb|rgba)\([0-9.,%\s/+\-]+\)$/i.test(v)) return true;
-  return /^(?:linear|radial)-gradient\([^;]*\)$/i.test(v);
+  if (/^(?:linear|radial)-gradient\([^;]*\)$/i.test(v)) return true;
+  // Computed style with a solid background-color under a gradient layer (portable slide
+  // snapshots): `<color> <gradient>`; both halves are re-validated by the rules above.
+  const m = /^(#[0-9a-f]{3,8}|(?:rgb|rgba)\([0-9.,%\s/+\-]+\))\s+((?:linear|radial)-gradient\([^;]*\))$/i.exec(v);
+  return !!(m && /^(?:linear|radial)-gradient\([^;]*\)$/i.test(m[2]));
 }
 // Only alpha borders (0 < alpha < 1) are carried into Office free-block CSS; opaque/no-alpha
 // border declarations keep the exact legacy behavior (stripped from Office free-block markup).
@@ -5764,6 +5768,573 @@ function serializeSlideForClipboard(slide, sidOut) {
   return clone.outerHTML;
 }
 
+// ===== Cross-theme slide clipboard: computed-style portable snapshot =====
+// A copied slide payload carries `theme` plus `portable` = {srcW:960, srcH:540, originX:0,
+// originY:0, bg, shapes, notes}. The shapes use the same schema as pasteShapeListAsNewSlide
+// (PPTX / external-slide normalization) and are derived from computed styles, so the target
+// theme does not need the source theme's CSS. Same-theme / legacy payloads never read this.
+const LC_PORTABLE_W = 960, LC_PORTABLE_H = 540;
+function lcPortableNum(n, digits) {
+  const v = Number(n);
+  if (!isFinite(v)) return '0';
+  let s = v.toFixed(digits == null ? 2 : digits);
+  s = s.replace(/\.?0+$/, '');
+  return s === '' || s === '-0' ? '0' : s;
+}
+function lcPortablePxToEm(px, fs) {
+  const n = parseFloat(px);
+  if (!isFinite(n) || Math.abs(n) < 0.001) return '0';
+  if (!fs || !isFinite(fs)) return lcPortableNum(n, 2) + 'px';
+  return lcPortableNum(n / fs, 3) + 'em';
+}
+function lcPortableTransparentColor(c) {
+  const s = String(c || '').trim();
+  if (!s || s === 'transparent') return true;
+  return /^rgba\(/i.test(s) && /,\s*0(?:\.0+)?\s*\)$/.test(s);
+}
+function lcPortableBgFromStyle(cs) {
+  let col = '', img = '';
+  try { col = cs.backgroundColor || ''; } catch (_) {}
+  try { img = cs.backgroundImage || ''; } catch (_) {}
+  const colOk = !lcPortableTransparentColor(col) && lcSafeInlineBackground(col) ? col : '';
+  const imgOk = img && img !== 'none' && /(?:linear|radial)-gradient\(/i.test(img) && lcSafeInlineBackground(img) ? img : '';
+  if (imgOk && colOk) return colOk + ' ' + imgOk;
+  return imgOk || colOk || '';
+}
+// Computed geometry (clip-path / border-radius) → safe CSS geom object ({prst:'css', css}).
+function lcPortableGeomCssSafe(css) {
+  const s = String(css || '').trim();
+  if (!s || /url\s*\(|["'\\]|[{}<>]|expression\s*\(|javascript:/i.test(s)) return '';
+  const out = [];
+  for (const raw of s.split(';')) {
+    const d = raw.trim();
+    if (!d) continue;
+    const i = d.indexOf(':');
+    if (i < 0) return '';
+    const k = d.slice(0, i).trim().toLowerCase();
+    let v = d.slice(i + 1).trim();
+    if (k === 'border-radius') {
+      if (!/^[0-9.%\s/]+$/.test(v)) return '';
+      out.push('border-radius:' + v);
+    } else if (k === 'clip-path') {
+      if (!/^(?:polygon|inset|circle|ellipse)\([0-9a-z%.,\s\-+]+\)$/i.test(v)) return '';
+      out.push('clip-path:' + v);
+    } else return '';
+  }
+  return out.length ? out.join(';') + ';' : '';
+}
+function lcPortableBorderRadiusCss(cs, w, h) {
+  const keys = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'];
+  const conv = (raw, basis) => {
+    const t = String(raw || '0').trim().split(/\s+/)[0] || '0';
+    if (t === '0' || t === '0px') return '0%';
+    if (/%$/.test(t)) return t;
+    if (/^-?[\d.]+px$/.test(t)) {
+      const n = parseFloat(t);
+      if (isFinite(n) && n > 0 && basis > 0) return lcPortableNum(Math.min(50, (n / basis) * 100), 3) + '%';
+    }
+    return '0%';
+  };
+  const pairs = keys.map((k) => [conv(cs[k], w), conv(cs[k], h)]);
+  if (pairs.every((p) => p[0] === '0%' && p[1] === '0%')) return '';
+  const xs = new Set(pairs.map((p) => p[0])), ys = new Set(pairs.map((p) => p[1]));
+  if (xs.size === 1 && ys.size === 1) {
+    const x = pairs[0][0], y = pairs[0][1];
+    if (x === '50%' && y === '50%') return 'border-radius:50%;';
+    return `border-radius:${x} / ${y};`;
+  }
+  return `border-radius:${pairs.map((p) => p[0]).join(' ')} / ${pairs.map((p) => p[1]).join(' ')};`;
+}
+function lcPortableRadiusEm(cs, fs) {
+  const keys = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'];
+  const conv = (raw) => {
+    const t = String(raw || '0').trim().split(/\s+/)[0] || '0';
+    if (t === '0' || t === '0px') return '0';
+    if (/%$/.test(t)) return t;
+    if (/^-?[\d.]+px$/.test(t)) return lcPortablePxToEm(parseFloat(t), fs);
+    return '0';
+  };
+  const pairs = keys.map((k) => {
+    const parts = String(cs[k] || '0').trim().split(/\s+/);
+    return [conv(parts[0]), conv(parts[1] || parts[0])];
+  });
+  if (pairs.every((p) => p[0] === '0' && p[1] === '0')) return '';
+  const xs = new Set(pairs.map((p) => p[0])), ys = new Set(pairs.map((p) => p[1]));
+  if (xs.size === 1 && ys.size === 1) {
+    if (pairs[0][0] === pairs[0][1]) return `border-radius:${pairs[0][0]};`;
+    return `border-radius:${pairs[0][0]} / ${pairs[0][1]};`;
+  }
+  return `border-radius:${pairs.map((p) => p[0]).join(' ')} / ${pairs.map((p) => p[1]).join(' ')};`;
+}
+function lcPortableGeomFromEl(el, cs, w, h) {
+  let css = '';
+  try {
+    const cp = cs.clipPath || '';
+    if (cp && cp !== 'none' && /^(?:polygon|inset|circle|ellipse)\(/i.test(cp)) css += 'clip-path:' + cp + ';';
+  } catch (_) {}
+  css += lcPortableBorderRadiusCss(cs, w, h);
+  const safe = lcPortableGeomCssSafe(css);
+  return safe ? { prst: 'css', css: safe } : null;
+}
+function lcPortableCtxFor(el, cs, parentFs) {
+  const fs = parseFloat(cs && cs.fontSize) || parentFs || 16;
+  const lhRaw = parseFloat(cs && cs.lineHeight);
+  const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fs : 1.28;
+  return {
+    parentFs: fs,
+    parentColor: (cs && cs.color) || '',
+    parentFontWeight: String((cs && cs.fontWeight) || '400'),
+    parentFontStyle: (cs && cs.fontStyle) || 'normal',
+    parentFontFamily: cssFontFamily((cs && cs.fontFamily) || ''),
+    parentLineHeight: lh,
+    parentWhiteSpace: (cs && cs.whiteSpace) || 'normal',
+    parentTextDecoration: (cs && cs.textDecorationLine) || 'none',
+  };
+}
+function lcPortableRelStyle(el, cs, ctx, outTag) {
+  const fs = parseFloat(cs.fontSize) || ctx.parentFs || 16;
+  const ff = cssFontFamily(cs.fontFamily || '');
+  const fw = String(cs.fontWeight || '400');
+  const fst = cs.fontStyle || 'normal';
+  const col = cs.color || '';
+  const lhRaw = parseFloat(cs.lineHeight);
+  const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fs : 1.28;
+  const ws = cs.whiteSpace || 'normal';
+  const td = cs.textDecorationLine || 'none';
+  const decls = [];
+  const ratio = fs / (ctx.parentFs || fs);
+  if (Math.abs(ratio - 1) > 0.015) decls.push('font-size:' + lcPortableNum(ratio, 3) + 'em');
+  if (ff && ff !== ctx.parentFontFamily) decls.push('font-family:' + ff);
+  if (fw !== ctx.parentFontWeight) decls.push('font-weight:' + fw);
+  if (fst !== ctx.parentFontStyle) decls.push('font-style:' + fst);
+  if (col && col !== ctx.parentColor) decls.push('color:' + col);
+  if (Math.abs(lh - (ctx.parentLineHeight || 1.28)) > 0.04) decls.push('line-height:' + lcPortableNum(lh, 3));
+  if (ws !== ctx.parentWhiteSpace && ws !== 'normal') decls.push('white-space:' + ws);
+  if (td !== 'none' && td !== ctx.parentTextDecoration) decls.push('text-decoration:' + td);
+  const bg = lcPortableBgFromStyle(cs);
+  if (bg) decls.push('background:' + bg);
+  const va = cs.verticalAlign || '';
+  if (va && va !== 'baseline' && va !== 'normal') {
+    if (/^-?[\d.]+px$/.test(va)) decls.push('vertical-align:' + lcPortablePxToEm(parseFloat(va), fs));
+    else if (/^(?:top|middle|bottom|text-top|text-bottom|sub|super)$/.test(va)) decls.push('vertical-align:' + va);
+  }
+  const ls = parseFloat(cs.letterSpacing);
+  if (isFinite(ls) && ls !== 0) decls.push('letter-spacing:' + lcPortableNum(ls / fs, 3) + 'em');
+  const isBox = !!bg || /^(?:DIV|P|UL|OL|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|TD|TH)$/.test(el.tagName);
+  if (isBox) {
+    const pad = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['padding' + k]) || 0);
+    if (pad.some((v) => v > 0)) decls.push('padding:' + pad.map((v) => lcPortablePxToEm(v, fs)).join(' '));
+    const mar = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['margin' + k]) || 0);
+    if (mar.some((v) => Math.abs(v) > 0.01)) decls.push('margin:' + mar.map((v) => lcPortablePxToEm(v, fs)).join(' '));
+    const rad = lcPortableRadiusEm(cs, fs);
+    if (rad) decls.push(rad);
+    ['Top', 'Right', 'Bottom', 'Left'].forEach((S, i) => {
+      const w = parseFloat(cs['border' + S + 'Width']) || 0;
+      const st = cs['border' + S + 'Style'] || 'none';
+      const bc = cs['border' + S + 'Color'] || '';
+      if (w > 0 && st && st !== 'none' && st !== 'hidden' && bc) decls.push('border-' + ['top', 'right', 'bottom', 'left'][i] + ':' + lcPortablePxToEm(w, fs) + ' ' + st + ' ' + bc);
+    });
+  }
+  const disp = cs.display || '';
+  if (outTag === 'span' && (disp === 'inline-block' || disp === 'inline-flex' || disp === 'inline-grid')) decls.push('display:' + disp);
+  if (outTag === 'div' && (disp === 'flex' || disp === 'grid')) {
+    decls.push('display:' + disp);
+    const g = cs.gap || '';
+    if (g && g !== 'normal') {
+      const gs = String(g).trim().split(/\s+/).map((t) => /^-?[\d.]+px$/.test(t) ? lcPortablePxToEm(parseFloat(t), fs) : t);
+      decls.push('gap:' + gs.join(' '));
+    }
+    if (cs.justifyContent && cs.justifyContent !== 'normal') decls.push('justify-content:' + cs.justifyContent);
+    if (cs.alignItems && cs.alignItems !== 'normal') decls.push('align-items:' + cs.alignItems);
+  }
+  if (el.tagName === 'UL' || el.tagName === 'OL' || el.tagName === 'LI') {
+    if (cs.listStyleType) decls.push('list-style-type:' + cs.listStyleType);
+  }
+  return decls;
+}
+function lcPortableAttr(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function lcPortableRawSvgSrc(svgEl) {
+  try {
+    const clone = svgEl.cloneNode(true);
+    clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
+    clone.querySelectorAll('[data-editor-chrome]').forEach((n) => n.remove());
+    const xml = new XMLSerializer().serializeToString(clone);
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+  } catch (_) { return ''; }
+}
+function lcPortableSerializeElement(el, ctx) {
+  if (!el || el.nodeType !== 1) return '';
+  const tag = el.tagName;
+  if (tag === 'BR') return '<br>';
+  if (/^(SCRIPT|STYLE|LINK|META|HR|NOSCRIPT)$/.test(tag)) return '';
+  if (el.closest && el.closest('.eb-handle, .eb-btn, .eb-rs')) return '';
+  if (el.hasAttribute && el.hasAttribute('data-editor-chrome')) return '';
+  let cs;
+  try { cs = getComputedStyle(el); } catch (_) { return ''; }
+  if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return '';
+  if (tag === 'IMG') {
+    const src = el.currentSrc || el.src || el.getAttribute('src') || '';
+    if (!src) return '';
+    return `<img src="${lcPortableAttr(src)}" style="max-width:100%;height:auto;vertical-align:middle;" alt="">`;
+  }
+  if (tag === 'CANVAS') {
+    let src = '';
+    try { src = el.toDataURL('image/png'); } catch (_) {}
+    return src ? `<img src="${lcPortableAttr(src)}" style="max-width:100%;height:auto;vertical-align:middle;" alt="">` : '';
+  }
+  if (tag === 'SVG') {
+    try {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
+      clone.querySelectorAll('[data-editor-chrome]').forEach((n) => n.remove());
+      return clone.outerHTML;
+    } catch (_) { return ''; }
+  }
+  if (el.closest && el.closest('.katex, .katex-display, mjx-container')) {
+    try {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll('[contenteditable]').forEach((n) => n.removeAttribute('contenteditable'));
+      clone.querySelectorAll('[data-editor-chrome]').forEach((n) => n.remove());
+      return clone.outerHTML;
+    } catch (_) { return ''; }
+  }
+  let outTag = 'span';
+  if (/^(?:UL|OL|LI|TABLE|THEAD|TBODY|TFOOT|TR|TH|TD|SUB|SUP)$/.test(tag)) outTag = tag.toLowerCase();
+  else if (/^(?:DIV|P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|SECTION|ARTICLE|HEADER|FOOTER|FIGURE|DL|DT|DD)$/.test(tag)) outTag = 'div';
+  const decls = lcPortableRelStyle(el, cs, ctx, outTag);
+  if (tag === 'PRE') decls.push('white-space:pre-wrap');
+  const childCtx = lcPortableCtxFor(el, cs, ctx.parentFs);
+  const inner = lcPortableSerializeChildren(el, childCtx);
+  if (!inner && tag !== 'TD' && tag !== 'TH') return '';
+  let attrs = '';
+  if (tag === 'TD' || tag === 'TH') {
+    const csn = parseInt(el.getAttribute('colspan') || '', 10);
+    const rsn = parseInt(el.getAttribute('rowspan') || '', 10);
+    if (csn > 1) attrs += ` colspan="${csn}"`;
+    if (rsn > 1) attrs += ` rowspan="${rsn}"`;
+  }
+  const st = decls.join(';');
+  return `<${outTag}${attrs}${st ? ` style="${lcPortableAttr(st + ';')}"` : ''}>${inner}</${outTag}>`;
+}
+function lcPortableSerializeChildren(parent, ctx) {
+  let out = '';
+  const nodes = Array.from(parent.childNodes || []);
+  nodes.forEach((node) => {
+    if (node.nodeType === 3) {
+      const text = node.textContent || '';
+      if (!text) return;
+      out += escapeHtml(text).replace(/\u00a0/g, '&nbsp;');
+    } else if (node.nodeType === 1) {
+      out += lcPortableSerializeElement(node, ctx);
+    }
+  });
+  return out;
+}
+function lcPortableTableHtml(tbl, rootFs) {
+  let tcs, tableFs;
+  try { tcs = getComputedStyle(tbl); } catch (_) { return ''; }
+  tableFs = parseFloat(tcs.fontSize) || rootFs || 20;
+  const lhRaw = parseFloat(tcs.lineHeight);
+  const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / tableFs : 1.3;
+  const rowEls = Array.from(tbl.rows || tbl.querySelectorAll('tr'));
+  let colgroup = '';
+  try {
+    const first = rowEls[0];
+    const cells0 = first ? Array.from(first.children).filter((c) => /^(TD|TH)$/i.test(c.tagName)) : [];
+    const tw = tbl.offsetWidth || tbl.getBoundingClientRect().width;
+    if (cells0.length && tw > 10 && cells0.every((c) => !+c.getAttribute('colspan') && !+c.getAttribute('rowspan'))) {
+      const widths = cells0.map((c) => {
+        const r = c.getBoundingClientRect();
+        return Math.max(1, (r.width / tw) * 100);
+      });
+      const sum = widths.reduce((a, b) => a + b, 0);
+      if (sum > 0) colgroup = '<colgroup>' + widths.map((v) => `<col style="width:${lcPortableNum((v / sum) * 100, 3)}%">`).join('') + '</colgroup>';
+    }
+  } catch (_) {}
+  const rows = [];
+  rowEls.forEach((tr) => {
+    const cells = [];
+    Array.from(tr.children).forEach((cell) => {
+      if (!/^(TD|TH)$/i.test(cell.tagName)) return;
+      const ccs = getComputedStyle(cell);
+      const cfs = parseFloat(ccs.fontSize) || tableFs;
+      const decls = [];
+      const ratio = cfs / tableFs;
+      if (Math.abs(ratio - 1) > 0.015) decls.push('font-size:' + lcPortableNum(ratio, 3) + 'em');
+      if (ccs.fontWeight) decls.push('font-weight:' + ccs.fontWeight);
+      if (ccs.fontStyle && ccs.fontStyle !== 'normal') decls.push('font-style:' + ccs.fontStyle);
+      if (ccs.color) decls.push('color:' + ccs.color);
+      const bg = lcPortableBgFromStyle(ccs);
+      if (bg) decls.push('background:' + bg);
+      if (ccs.textAlign) decls.push('text-align:' + ccs.textAlign);
+      if (ccs.verticalAlign) decls.push('vertical-align:' + ccs.verticalAlign);
+      const pad = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(ccs['padding' + k]) || 0);
+      if (pad.some((v) => v > 0)) decls.push('padding:' + pad.map((v) => lcPortablePxToEm(v, cfs)).join(' '));
+      ['Top', 'Right', 'Bottom', 'Left'].forEach((S, i) => {
+        const w = parseFloat(ccs['border' + S + 'Width']) || 0;
+        const st = ccs['border' + S + 'Style'] || 'none';
+        const bc = ccs['border' + S + 'Color'] || '';
+        if (w > 0 && st && st !== 'none' && st !== 'hidden' && bc) decls.push('border-' + ['top', 'right', 'bottom', 'left'][i] + ':' + lcPortablePxToEm(w, cfs) + ' ' + st + ' ' + bc);
+      });
+      const inner = lcPortableSerializeChildren(cell, lcPortableCtxFor(cell, ccs, cfs)) || '<br>';
+      let attrs = '';
+      const csn = parseInt(cell.getAttribute('colspan') || '', 10);
+      const rsn = parseInt(cell.getAttribute('rowspan') || '', 10);
+      if (csn > 1) attrs += ` colspan="${csn}"`;
+      if (rsn > 1) attrs += ` rowspan="${rsn}"`;
+      const tag = cell.tagName === 'TH' ? 'th' : 'td';
+      const st2 = decls.join(';');
+      cells.push(`<${tag}${attrs}${st2 ? ` style="${lcPortableAttr(st2 + ';')}"` : ''}>${inner}</${tag}>`);
+    });
+    if (cells.length) rows.push('<tr>' + cells.join('') + '</tr>');
+  });
+  if (!rows.length) return '';
+  return `<table style="border-collapse:collapse;width:100%;table-layout:fixed;font-size:1em;line-height:${lcPortableNum(lh, 3)};">${colgroup}${rows.join('')}</table>`;
+}
+function lcPortableAtomHtml(el, cs, fsPx) {
+  const ctx = lcPortableCtxFor(el, cs, fsPx);
+  if (el.tagName === 'UL' || el.tagName === 'OL' || el.tagName === 'PRE') return lcPortableSerializeElement(el, ctx);
+  return lcPortableSerializeChildren(el, ctx);
+}
+function lcPortableHidden(el) {
+  if (!el || !el.closest) return true;
+  if (el.closest('.edit-overlay, aside.notes, [data-editor-chrome], .promoted-hidden, .notes-handle, script, style, .eb-handle, .eb-btn, .eb-rs, .notes-chip')) return true;
+  try {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return true;
+  } catch (_) { return true; }
+  return false;
+}
+function lcPortableIsAtom(el, cs) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = el.tagName;
+  if (/^(?:SCRIPT|STYLE|LINK|META|BR|HR|NOSCRIPT)$/.test(tag)) return false;
+  if (/^(?:IMG|TABLE|SVG|CANVAS|UL|OL|PRE)$/.test(tag)) return true;
+  if (el.classList && (el.classList.contains('thu-fill') || el.classList.contains('thu-t') || el.classList.contains('thu-chartbox'))) return true;
+  if (/^(?:P|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION)$/.test(tag)) return true;
+  const txt = (el.innerText || el.textContent || '').trim();
+  const blockChild = Array.from(el.children || []).some((c) => {
+    const t = c.tagName;
+    if (!/^(?:DIV|P|UL|OL|LI|H1|H2|H3|H4|H5|H6|TABLE|TR|TD|TH|SECTION|ARTICLE|HEADER|FOOTER|FIGURE|FIGCAPTION|BLOCKQUOTE|PRE|IMG|SVG|CANVAS)$/.test(t)) return false;
+    try { const ccs = getComputedStyle(c); return ccs.display !== 'none' && ccs.visibility !== 'hidden'; } catch (_) { return false; }
+  });
+  if (!txt) {
+    // Leaf color blocks / clipped fills (e.g. .thu-fill, imported shape layers) carry background
+    // or clip/radius even without text; keep them as fill atoms unless they wrap block children.
+    if (blockChild) return false;
+    const hasVisual = !!lcPortableBgFromStyle(cs)
+      || (cs.clipPath && cs.clipPath !== 'none')
+      || !!(parseFloat(cs.borderTopLeftRadius) > 0 || parseFloat(cs.borderTopRightRadius) > 0 || parseFloat(cs.borderBottomLeftRadius) > 0 || parseFloat(cs.borderBottomRightRadius) > 0);
+    return hasVisual;
+  }
+  return !blockChild;
+}
+function buildPortableSlideSnapshot(slide) {
+  if (!slide) return null;
+  let cr = slideCanvasScreenRect(slide);
+  if (!cr || cr.w < 20 || cr.h < 20) cr = screenRectOf(slide);
+  if (!cr || cr.w < 20 || cr.h < 20) return null;
+  const canvasEl = slide.querySelector('.stage-canvas') || slide.querySelector('.thu-stage') || slide;
+  let bg = '';
+  try { bg = lcPortableBgFromStyle(getComputedStyle(canvasEl)); } catch (_) {}
+  if (!bg) { try { bg = lcPortableBgFromStyle(getComputedStyle(slide)); } catch (_) {} }
+  const kx = LC_PORTABLE_W / cr.w, ky = LC_PORTABLE_H / cr.h;
+  const normScreenRect = (r) => ({
+    x: +( (r.x - cr.x) * kx ).toFixed(2),
+    y: +( (r.y - cr.y) * ky ).toFixed(2),
+    w: +( r.w * kx ).toFixed(2),
+    h: +( r.h * ky ).toFixed(2),
+  });
+  const shapes = [];
+  const atomEls = [];
+  slide.querySelectorAll('*').forEach((el) => {
+    if (el === slide || el === canvasEl) return;
+    if (el.classList && (el.classList.contains('edit-overlay') || el.classList.contains('stage-frame') || el.classList.contains('stage-canvas') || el.classList.contains('thu-stage'))) return;
+    if (lcPortableHidden(el)) return;
+    if (atomEls.some((a) => a.el.contains(el))) return;
+    let cs;
+    try { cs = getComputedStyle(el); } catch (_) { return; }
+    if (!lcPortableIsAtom(el, cs)) return;
+    const r = screenRectOf(el);
+    if (r.w < 1 || r.h < 1) return;
+    if (r.x + r.w < cr.x - 2 || r.x > cr.x + cr.w + 2 || r.y + r.h < cr.y - 2 || r.y > cr.y + cr.h + 2) return;
+    atomEls.push({ el, r, cs });
+  });
+  atomEls.forEach(({ el, r, cs }) => {
+    const tag = el.tagName;
+    const nr = normScreenRect(r);
+    if (!(nr.w >= 1) || !(nr.h >= 1)) return;
+    if (tag === 'IMG') {
+      const src = el.currentSrc || el.src || el.getAttribute('src') || '';
+      if (!src) return;
+      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      const sh = { kind: 'img', ...nr, src, fixedH: true };
+      if (geom) sh.geom = geom;
+      shapes.push(sh);
+      return;
+    }
+    if (tag === 'SVG' || tag === 'CANVAS') {
+      const src = tag === 'SVG' ? lcPortableRawSvgSrc(el) : (() => { try { return el.toDataURL('image/png'); } catch (_) { return ''; } })();
+      if (!src) return;
+      shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+      return;
+    }
+    if (tag === 'TABLE') {
+      const fsPx = parseFloat(cs.fontSize) || 20;
+      const lhRaw = parseFloat(cs.lineHeight);
+      const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fsPx : 1.3;
+      const sh = {
+        kind: 'table', ...nr, html: lcPortableTableHtml(el, fsPx),
+        text: (el.innerText || el.textContent || '').trim(),
+        fsPt: +(fsPx * kx).toFixed(2), fontFamily: cssFontFamily(cs.fontFamily || ''),
+        lineHeight: +lcPortableNum(lh, 3), fixedH: true,
+      };
+      shapes.push(sh);
+      return;
+    }
+    const txt = (el.innerText || el.textContent || '').trim();
+    const bgCss = lcPortableBgFromStyle(cs);
+    // A container that only carries an SVG/canvas/image (e.g. .thu-chartbox) becomes an image block.
+    if (!txt && !bgCss) {
+      const svg = el.querySelector('svg');
+      const cv = el.querySelector('canvas');
+      const im = el.querySelector('img');
+      let src = '';
+      if (svg) src = lcPortableRawSvgSrc(svg);
+      else if (cv) { try { src = cv.toDataURL('image/png'); } catch (_) {} }
+      else if (im) src = im.currentSrc || im.src || im.getAttribute('src') || '';
+      if (src) shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+      return;
+    }
+    if (!txt && bgCss) {
+      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      const sh = { kind: 'fill', ...nr, bg: bgCss, fixedH: true };
+      if (geom) sh.geom = geom;
+      shapes.push(sh);
+      return;
+    }
+    if (!txt) {
+      if (el.querySelector('svg,canvas,img')) {
+        const svg = el.querySelector('svg'), cv = el.querySelector('canvas'), im = el.querySelector('img');
+        let src = '';
+        if (svg) src = lcPortableRawSvgSrc(svg);
+        else if (cv) { try { src = cv.toDataURL('image/png'); } catch (_) {} }
+        else if (im) src = im.currentSrc || im.src || im.getAttribute('src') || '';
+        if (src) shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+      }
+      return;
+    }
+    const fsPx = parseFloat(cs.fontSize) || 20;
+    const lhRaw = parseFloat(cs.lineHeight);
+    const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fsPx : 1.28;
+    const wt = parseInt(cs.fontWeight, 10);
+    const align = /^(left|center|right|justify)$/.test(cs.textAlign || '') ? cs.textAlign : (cs.textAlign === 'start' ? 'left' : (cs.textAlign === 'end' ? 'right' : 'left'));
+    const html = lcPortableAtomHtml(el, cs, fsPx);
+    if (!html && !txt) return;
+    const sh = {
+      kind: 'text', ...nr, html: html || escapeHtml(txt), text: txt,
+      fsPt: +(fsPx * kx).toFixed(2), color: cs.color || '',
+      bold: isFinite(wt) && wt >= 600, italic: cs.fontStyle === 'italic', align,
+      fontFamily: cssFontFamily(cs.fontFamily || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
+    };
+    const ws = cs.whiteSpace || '';
+    if (/^(?:pre|pre-wrap|pre-line|nowrap)$/.test(ws)) sh.whiteSpace = ws;
+    if (bgCss) {
+      sh.bg = bgCss;
+      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      if (geom) sh.bgGeom = geom;
+    } else {
+      // A non-rect visual clip without bg is not meaningful; keep no bg.
+    }
+    shapes.push(sh);
+  });
+  // Free blocks from .edit-overlay (image / html / markdown), including bgGeom, imgFill, rot/flip, fixed h.
+  const st = slideStoreBySid(sidOf(slide));
+  const localW = slide.offsetWidth || (cr.w / (slideLocalScale(slide) || 1)) || cr.w;
+  const localH = slide.offsetHeight || (cr.h / (slideLocalScale(slide) || 1)) || cr.h;
+  const blocks = (st && st.blocks) || [];
+  blocks.forEach((m) => {
+    if (!m) return;
+    const el = slide.querySelector(`.edit-block[data-bid="${CSS.escape(m.id)}"]`);
+    const body = el ? el.querySelector(':scope > .eb-body') : null;
+    const bw = +m.w || (el ? el.offsetWidth : 0);
+    const bh = +m.h || (el ? el.offsetHeight : 0);
+    if (!(bw >= 1) || !(bh >= 1)) return;
+    const nr = {
+      x: +(((m.x || 0) / localW) * LC_PORTABLE_W).toFixed(2),
+      y: +(((m.y || 0) / localH) * LC_PORTABLE_H).toFixed(2),
+      w: +((bw / localW) * LC_PORTABLE_W).toFixed(2),
+      h: +((bh / localH) * LC_PORTABLE_H).toFixed(2),
+    };
+    const rot = lcBlockRot(m.rot);
+    const tf = {};
+    if (rot) tf.rot = rot;
+    if (lcBlockFlipH(m)) tf.flipH = true;
+    if (lcBlockFlipV(m)) tf.flipV = true;
+    const bImg = body ? body.querySelector('img') : null;
+    const bTxt = body ? (body.innerText || body.textContent || '').trim() : '';
+    if (m.type === 'image' || (bImg && !bTxt && !m.bgGeom && !m.imgFill)) {
+      let src = m.type === 'image' ? (m.src || '') : (bImg ? (bImg.currentSrc || bImg.src || bImg.getAttribute('src') || '') : '');
+      if (!/^(data:|https?:|blob:)/i.test(src)) return;
+      shapes.push({ kind: 'img', ...nr, src, fixedH: true, ...tf });
+      return;
+    }
+    // A normalized fill atom (e.g. cross-theme pasteShapeList `kind:'fill'`) is stored as an
+    // html block whose body holds a text-less background div. Keep it as a fill shape on
+    // re-copy instead of dropping it to an empty text block (the serializer skips empty divs).
+    if (!bTxt && !m.imgFill && !m.bgGeom && !m.bg && body) {
+      let bFillEl = body.firstElementChild;
+      if (bFillEl && bFillEl.querySelector('img,svg,canvas,table')) bFillEl = null;
+      if (bFillEl) {
+        let fcs = null;
+        try { fcs = getComputedStyle(bFillEl); } catch (_) {}
+        const fbg = fcs ? lcPortableBgFromStyle(fcs) : '';
+        if (fbg) {
+          const fgeom = lcPortableGeomFromEl(bFillEl, fcs, bw, bh);
+          const sh = { kind: 'fill', ...nr, ...tf, bg: fbg, fixedH: true };
+          if (fgeom) sh.geom = fgeom;
+          shapes.push(sh);
+          return;
+        }
+      }
+    }
+    const bcs = body ? getComputedStyle(body) : null;
+    const fsPx = bcs ? (parseFloat(bcs.fontSize) || 20) : 20;
+    const lhRaw = bcs ? parseFloat(bcs.lineHeight) : NaN;
+    const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fsPx : 1.3;
+    const align = (m.align && /^(left|center|right|justify)$/.test(m.align)) ? m.align :
+      (bcs && /^(left|center|right|justify)$/.test(bcs.textAlign || '') ? bcs.textAlign : 'left');
+    let html = '';
+    if (body) html = lcPortableSerializeChildren(body, lcPortableCtxFor(body, bcs, fsPx));
+    if (!html) {
+      const raw = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || '');
+      html = raw ? cleanInlineCssHtml(raw, false, true) : '';
+    }
+    const wt = bcs ? parseInt(bcs.fontWeight, 10) : 400;
+    const sh = {
+      kind: 'text', ...nr, ...tf, html: html || (bTxt ? escapeHtml(bTxt) : ''), text: bTxt,
+      fsPt: +(fsPx * kx).toFixed(2), color: bcs ? (bcs.color || '') : (m.color || ''),
+      bold: isFinite(wt) && wt >= 600, italic: !!(bcs && bcs.fontStyle === 'italic'), align,
+      fontFamily: cssFontFamily((bcs && bcs.fontFamily) || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
+    };
+    if (bcs && /^(?:pre|pre-wrap|pre-line|nowrap)$/.test(bcs.whiteSpace || '')) sh.whiteSpace = bcs.whiteSpace;
+    if (m.imgFill && typeof m.imgFill === 'object') {
+      try { sh.imgFill = JSON.parse(JSON.stringify(m.imgFill)); } catch (_) {}
+    } else if (m.bg && m.bgGeom && typeof m.bgGeom === 'object') {
+      try { sh.bg = m.bg; sh.bgGeom = JSON.parse(JSON.stringify(m.bgGeom)); } catch (_) {}
+    } else if (m.bg) {
+      sh.bg = m.bg;
+    }
+    if (!sh.html && !sh.text && !sh.imgFill && !sh.bg) return;
+    shapes.push(sh);
+  });
+  let notes = '';
+  try { const nel = noteEl(slide); if (nel) notes = noteHtml(nel); } catch (_) {}
+  return { srcW: LC_PORTABLE_W, srcH: LC_PORTABLE_H, originX: 0, originY: 0, bg, shapes, notes };
+}
+
 function buildCopiedSlidePayload(slideIdx) {
   const live = liveSlides();
   const idx = slideIdx == null ? editIdx : slideIdx;
@@ -5789,13 +6360,16 @@ function buildCopiedSlidePayload(slideIdx) {
       }
     } catch (_) {}
   });
+  let portable = null;
+  try { portable = buildPortableSlideSnapshot(slide); } catch (_) { portable = null; }
   return {
     __lcDeckClipboard: 2, kind: 'slide', v: 1,
+    theme: document.documentElement.dataset.theme || '',
     title,
     layout: st.layout || '',
     knobs: st.knobs ? JSON.parse(JSON.stringify(st.knobs)) : null,
     notes: st.notes ? JSON.parse(JSON.stringify(st.notes)) : null,
-    html, blocks,
+    html, blocks, portable,
     plain: plainParts.filter(Boolean).join('\n\n').slice(0, 20000),
   };
 }
@@ -6265,8 +6839,51 @@ function registerImportedSlide(node, sid, storePatch, atIdx) {
   return at;
 }
 
+function lcTargetDeckSupportsLayout(layout) {
+  if (!layout || layout === 'default' || LAYOUT_NAMES.indexOf(layout) < 0) return false;
+  if (isFixedStageDeck()) return false;
+  // Only carry a source slide's layout name when the target deck actually uses semantic
+  // layouts (avoids polluting a plain/fixed-stage target with another deck's layout names).
+  return liveSlides().some((s) => LAYOUT_NAMES.some((n) => n !== 'default' && s.classList && s.classList.contains('layout-' + n)));
+}
+function lcTargetDeckSupportsKnobs() {
+  return liveSlides().some((s) => !!(s.dataset && (s.dataset.knobs || '').trim()));
+}
+function pastePortableSlideAsNewSlide(payload) {
+  const p = payload && payload.portable;
+  if (!p || !Array.isArray(p.shapes)) return null;
+  const opts = {
+    title: payload.title || '粘贴的幻灯片',
+    srcW: +p.srcW || LC_PORTABLE_W, srcH: +p.srcH || LC_PORTABLE_H,
+    originX: +p.originX || 0, originY: +p.originY || 0,
+    bg: p.bg || '',
+    kind: 'lc-slide',
+    reason: 'portable-cross-theme',
+    portable: true,
+    fromTheme: typeof payload.theme === 'string' ? payload.theme : '',
+  };
+  if (payload.notes && typeof payload.notes === 'object') {
+    try { opts.notes = JSON.parse(JSON.stringify(payload.notes)); } catch (_) {}
+  } else if (typeof p.notes === 'string' && p.notes.trim()) {
+    opts.notes = { text: p.notes };
+  }
+  if (payload.layout && lcTargetDeckSupportsLayout(payload.layout)) opts.layout = payload.layout;
+  if (payload.knobs && lcTargetDeckSupportsKnobs()) {
+    try { opts.knobs = JSON.parse(JSON.stringify(payload.knobs)); } catch (_) {}
+  }
+  return pasteShapeListAsNewSlide(p.shapes, opts);
+}
+
 function pasteSlidePayloadAsNewSlide(payload) {
   if (!payload || typeof payload.html !== 'string') return null;
+  // Cross-theme / cross-deck: source theme differs from the target theme → rebuild an editable
+  // page in the target theme from the computed-style portable snapshot (no source-theme DOM/CSS).
+  // Legacy payloads (no `theme` field) and same-theme payloads keep the exact old HTML path.
+  const hasTheme = Object.prototype.hasOwnProperty.call(payload, 'theme') && typeof payload.theme === 'string';
+  const curTheme = document.documentElement.dataset.theme || '';
+  if (hasTheme && payload.theme !== curTheme && payload.portable && Array.isArray(payload.portable.shapes)) {
+    return pastePortableSlideAsNewSlide(payload);
+  }
   const node = nodeFromHTML(payload.html);
   if (!node) return null;
   const sid = 'n' + (++uid).toString(36);
@@ -7366,6 +7983,7 @@ function lcTileSvgContent(p, src, useOp, op, geomCss) {
 }
 function lcGeomCss(geom, w, h) {
   if (!geom || typeof geom !== 'object') return '';
+  if (geom.prst === 'css') return lcPortableGeomCssSafe(geom.css || '');
   if (geom.prst === 'ellipse') return 'border-radius:50%;';
   if (geom.prst === 'roundRect') {
     const adj = Math.max(0, Math.min(0.5, +geom.adj || 0));
@@ -7466,12 +8084,19 @@ function lcBlockTextBgHtml(model) {
   if (fillHtml) return fillHtml;
   return lcBlockBgGeomHtml(model);
 }
-async function pasteShapeListAsNewSlide(shapes, opts) {
+function pasteShapeListAsNewSlide(shapes, opts) {
   opts = opts || {};
   const title = opts.title || '粘贴的幻灯片';
   const node = createPastedSlideSkeleton(title);
   const sid = 'n' + (++uid).toString(36);
   const patch = { title };
+  if (opts.notes && typeof opts.notes === 'object') {
+    try { patch.notes = JSON.parse(JSON.stringify(opts.notes)); } catch (_) {}
+  }
+  if (opts.layout) patch.layout = opts.layout;
+  if (opts.knobs && typeof opts.knobs === 'object') {
+    try { patch.knobs = JSON.parse(JSON.stringify(opts.knobs)); } catch (_) {}
+  }
   const hasBg = !!(opts.bg && /color|gradient|rgb|#/.test(opts.bg));
   if (hasBg && !isFixedStageDeck()) { node.style.background = opts.bg; }
   const prevSup = suppressHistory; suppressHistory = true;
@@ -7519,7 +8144,19 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
             : `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
           fixedH = true;
         } else if (kind === 'table') {
-          content = `<div style="font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3">${p.html || ''}</div>`;
+          // Portable table snapshots carry fontFamily/lineHeight and need the same normalized
+          // fs scaling as text; legacy PPTX table shapes (no fontFamily) keep the exact old markup.
+          let tStyle;
+          if (p.fontFamily || p.lineHeight) {
+            const tFs = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
+            const tLh = p.lineHeight ? String(p.lineHeight) : '1.3';
+            const tFam = p.fontFamily ? `font-family:${cssFontFamily(p.fontFamily)};` : '';
+            tStyle = `font-size:${tFs}px;line-height:${tLh};${tFam}`;
+          } else {
+            tStyle = `font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3`;
+          }
+          content = `<div style="${tStyle}">${p.html || ''}</div>`;
+          if (p.fixedH) fixedH = true;
         } else {
           const fsLocal = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
           const rawFill = (p.imgFill && typeof p.imgFill === 'object' && /^(data:|https?:|blob:)/i.test(p.imgFill.src || '')) ? JSON.parse(JSON.stringify(p.imgFill)) : null;
@@ -7530,8 +8167,11 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
           }
           const hasBgGeom = !!rawBgGeom;
           const bgCss = (!imgFill && !hasBgGeom && p.bg) ? 'background:' + p.bg + ';' : '';
-          content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
-          if (imgFill || hasBgGeom) fixedH = true;
+          const lhCss = p.lineHeight ? 'line-height:' + p.lineHeight + ';' : 'line-height:1.28;';
+          const tFamCss = p.fontFamily ? 'font-family:' + cssFontFamily(p.fontFamily) + ';' : '';
+          const wsCss = p.whiteSpace ? 'white-space:' + p.whiteSpace + ';' : '';
+          content = `<div style="font-size:${fsLocal}px;${lhCss}${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${tFamCss}${wsCss}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
+          if (imgFill || hasBgGeom || p.fixedH) fixedH = true;
         }
         const wScreen = Math.max(24, nw * sr.w);
         const cx = sr.x + (nx + nw / 2) * sr.w;
@@ -7564,6 +8204,9 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
       });
     }
     updateStage();
+    // Keep the persisted page markup in sync with the post-registration geometry fixes
+    // (flow padding=0 / fixed-stage background / data-lc-page-fit) so reload reproduces it.
+    try { if (slide && store.created[sid]) store.created[sid] = cleanSlideOuterHTML(slide, sid); } catch (_) {}
   } finally { suppressHistory = prevSup; }
   const blocks = (slideStoreBySid(sid).blocks || []).length;
   if (opts.batch) return { sid, blocks };
@@ -7573,7 +8216,8 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
   updateStage();
   if (window.__lcDeckStudio?.sync) window.__lcDeckStudio.sync();
   if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(`已粘贴为新页（第 ${newIdx + 1} 页）· ${blocks} 个可编辑对象`, { label: '撤销', run: undo });
-  lastClipPaste = { kind: opts.kind || 'ext-slide', at: Date.now(), sid, blocks, reason: opts.reason || '' };
+  lastClipPaste = { kind: opts.kind || 'ext-slide', at: Date.now(), sid, blocks, reason: opts.reason || '',
+    ...(opts.portable ? { portable: true, fromTheme: opts.fromTheme || '' } : {}) };
   return sid;
 }
 
@@ -10621,6 +11265,304 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: text bgGeom paste — undo history removes the pasted fixture page and restores baseline page count', liveSlides().length === tbgN0, `pages=${liveSlides().length} guards=${tbgGuard}`);
           showSlide(0);
         } catch (e) { t('clip: text bgGeom fixture selftest block', false, String(e)); }
+
+        // — Cross-theme / cross-deck whole-slide clipboard: computed-style portable snapshot —
+        //   Source payload records `theme` + `portable`; target theme mismatch rebuilds an editable
+        //   page via pasteShapeListAsNewSlide (flow padding=0/fit=1/zoom empty; fixed stage-frame),
+        //   preserving title/notes/free blocks/bgGeom/imgFill/rot/flip/fixed h. Legacy (no theme)
+        //   and same-theme payloads keep the old exact HTML path.
+        try {
+          const ctCurTheme = document.documentElement.dataset.theme || '';
+          const ctOtherTheme = ctCurTheme === 'thu-ppt' ? 'atlas' : 'thu-ppt';
+          const ctPrevSlideClip = clipboardSlidePayload;
+          const ctPrevClipModel = clipboardModel;
+          const ctPrevLastCopy = lastClipCopy;
+          const ctTick = (ms) => new Promise((r) => setTimeout(r, ms || 60));
+          const ctCv = document.createElement('canvas'); ctCv.width = 8; ctCv.height = 4;
+          const ctCx = ctCv.getContext('2d');
+          ctCx.fillStyle = '#DC1E1E'; ctCx.fillRect(0, 0, 4, 2);
+          ctCx.fillStyle = '#1EAA3C'; ctCx.fillRect(4, 0, 4, 2);
+          ctCx.fillStyle = '#1E46DC'; ctCx.fillRect(0, 2, 4, 2);
+          ctCx.fillStyle = '#F0C81E'; ctCx.fillRect(4, 2, 4, 2);
+          const ctPng = ctCv.toDataURL('image/png');
+          const ctSrcSid = '__ct_src_slide';
+          const ctSrcHtml = `<section class="slide" data-sid="${ctSrcSid}" data-title="跨主题源页" style="padding:0;background:linear-gradient(120deg, rgba(10, 40, 90, 0.9), rgba(220, 90, 30, 0.7));">`
+            + `<div class="ct-fill" style="position:absolute;left:40px;top:30px;width:180px;height:100px;background:rgba(102, 8, 116, 0.75);border-radius:24px;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);"></div>`
+            + `<div class="ct-title" style="position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;font-weight:700;color:rgb(18, 18, 18);">跨主题标题</div>`
+            + `<ul class="ct-list" style="position:absolute;left:36px;top:220px;width:420px;margin:0;padding-left:28px;font-size:20px;color:rgb(30, 30, 30);"><li>列表一</li><li style="background:rgba(240, 200, 30, 0.5);">列表二</li></ul>`
+            + `<table class="ct-table" style="position:absolute;left:36px;top:310px;width:340px;border-collapse:collapse;font-size:14px;color:#111;"><tr><th style="border:1px solid #333;background:#eef;padding:4px;">列A</th><th style="border:1px solid #333;padding:4px;">列B</th></tr><tr><td style="border:1px solid #333;padding:4px;">值1</td><td style="border:1px solid #333;padding:4px;">值2</td></tr></table>`
+            + `<img class="ct-img" src="${ctPng}" style="position:absolute;left:420px;top:60px;width:80px;height:50px;object-fit:contain;">`
+            + `<div class="ct-card" style="position:absolute;left:420px;top:240px;width:360px;height:74px;background:linear-gradient(90deg, rgba(10, 120, 120, 0.8), rgba(20, 200, 100, 0.25));border-radius:18px;font-size:22px;color:#fff;padding:8px;">渐变圆角段落</div>`
+            + `<aside class="notes"><div class="notes-body"><p>跨主题备注</p></div></aside>`
+            + `</section>`;
+          const ctSrcNode = nodeFromHTML(ctSrcHtml);
+          const ctAnchor = slideAnchor();
+          document.body.insertBefore(ctSrcNode, ctAnchor);
+          const ctStSrc = slideStoreBySid(ctSrcSid);
+          ctStSrc.title = '跨主题源页';
+          ctStSrc.layout = 'two-cols';
+          ctStSrc.knobs = { accent: '#123456' };
+          const ctMk = (m) => { ctStSrc.blocks.push(m); renderBlock(ctSrcNode, ctSrcSid, m); return m; };
+          const ctBGeom = ctMk({ id: nextId(), type: 'html', content: '<p>几何底自由块</p>', x: 40, y: 420, w: 220, h: 70, bg: 'rgba(10, 30, 120, 0.65)', bgGeom: { prst: 'ellipse' }, bgGeomW: 220, bgGeomH: 70, rot: 15 });
+          const ctBImg = ctMk({ id: nextId(), type: 'image', src: ctPng, x: 300, y: 420, w: 120, h: 70, flipH: true });
+          const ctBFill = ctMk({ id: nextId(), type: 'html', content: '<p>图片底自由块</p>', x: 460, y: 420, w: 220, h: 70, imgFill: { src: ctPng, geom: { prst: 'roundRect', adj: 25000 } }, imgFillW: 220, imgFillH: 70 });
+          showSlide(liveSlides().indexOf(ctSrcNode));
+          await ctTick(80);
+          const ctPayload = buildCopiedSlidePayload(liveSlides().indexOf(ctSrcNode));
+          const ctPs = (ctPayload && ctPayload.portable) || {};
+          const ctShapes = Array.isArray(ctPs.shapes) ? ctPs.shapes : [];
+          const ctTxt = ctShapes.filter((s) => s.kind === 'text');
+          const ctFills = ctShapes.filter((s) => s.kind === 'fill');
+          const ctTables = ctShapes.filter((s) => s.kind === 'table');
+          const ctImgs = ctShapes.filter((s) => s.kind === 'img');
+          const ctTitleS = ctTxt.find((s) => (s.text || '').includes('跨主题标题')) || {};
+          const ctListS = ctTxt.find((s) => (s.text || '').includes('列表一')) || {};
+          const ctCardS = ctTxt.find((s) => (s.text || '').includes('渐变圆角段落')) || {};
+          const ctFillS = ctFills.find((s) => /102,\s*8,\s*116/.test(s.bg || '')) || {};
+          const ctImgS = ctImgs.find((s) => /^data:image\/png;base64,/.test(s.src || '')) || {};
+          const ctTableS = ctTables.find((s) => (s.html || '').includes('列A')) || {};
+          const ctGeomS = ctTxt.find((s) => (s.text || '').includes('几何底自由块')) || {};
+          const ctImgBlkS = ctImgs.find((s) => s.flipH === true) || {};
+          const ctFillBlkS = ctTxt.find((s) => (s.text || '').includes('图片底自由块')) || {};
+          const ctSnapshotNativeOk = !!ctPayload && ctPayload.theme === ctCurTheme
+            && ctPs.srcW === 960 && ctPs.srcH === 540 && /gradient\(/.test(ctPs.bg || '')
+            && !!ctTitleS.html && !!ctListS.html && /<ul/i.test(ctListS.html) && /<li/i.test(ctListS.html)
+            && !!ctTableS.html && /<table/i.test(ctTableS.html) && /列A/.test(ctTableS.html) && /值2/.test(ctTableS.html)
+            && !!ctImgS.src && !!ctFillS.bg && !!ctFillS.geom && ctFillS.geom.prst === 'css' && /(?:clip-path|border-radius)/.test(ctFillS.geom.css || '')
+            && /gradient\(/.test(ctCardS.bg || '') && !!ctCardS.bgGeom && ctCardS.bgGeom.prst === 'css' && /border-radius/.test(ctCardS.bgGeom.css || '')
+            && /跨主题备注/.test(ctPs.notes || '') && ctShapes.length >= 6 && ctShapes.every((s) => s.fixedH === true)
+            && !/NaN/.test(JSON.stringify(ctPs)) && !/eb-handle|data-editor-chrome/.test(JSON.stringify(ctPs));
+          t('clip: cross-theme snapshot — payload records source theme + 960×540 computed portable shapes (title/list/table/img/fill/gradient/bg/notes/fixed h, no NaN/editor chrome)',
+            ctSnapshotNativeOk, JSON.stringify({ n: ctShapes.length, kinds: ctShapes.reduce((m, s) => { m[s.kind] = (m[s.kind] || 0) + 1; return m; }, {}), bg: !!ctPs.bg, notes: /跨主题备注/.test(ctPs.notes || '') }).slice(0, 260));
+          const ctSnapshotFreeOk = !!ctGeomS.bgGeom && ctGeomS.bgGeom.prst === 'ellipse' && ctGeomS.rot === 15
+            && /rgba\(10,\s*30,\s*120/.test(ctGeomS.bg || '')
+            && !!ctImgBlkS.src && ctImgBlkS.flipH === true && ctImgBlkS.fixedH === true
+            && !!ctFillBlkS.imgFill && ctFillBlkS.imgFill.geom && ctFillBlkS.imgFill.geom.prst === 'roundRect' && ctFillBlkS.fixedH === true;
+          t('clip: cross-theme snapshot — overlay free blocks keep image/bgGeom/imgFill/rot/flip/fixed h and are separate from native shapes',
+            ctSnapshotFreeOk, JSON.stringify({ geom: ctGeomS.bgGeom && ctGeomS.bgGeom.prst, rot: ctGeomS.rot, bg: ctGeomS.bg, img: !!ctImgBlkS.src, flip: ctImgBlkS.flipH, imgFix: ctImgBlkS.fixedH, fill: ctFillBlkS.imgFill && ctFillBlkS.imgFill.geom && ctFillBlkS.imgFill.geom.prst, fillFix: ctFillBlkS.fixedH, all: ctShapes.map((s) => [s.kind, (s.text || '').slice(0, 6), s.rot || 0, !!s.flipH]) }).slice(0, 360));
+
+          const ctStrings = slidePayloadStrings(ctPayload, ctSrcNode) || {};
+          const ctMkPayload = parseLcSlideMarker(ctStrings.html || '');
+          const ctOffice = ctStrings.office || '';
+          const ctPlain = ctStrings.plain || '';
+          const ctCopyStringsOk = !!ctMkPayload && ctMkPayload.theme === ctCurTheme && !!ctMkPayload.portable
+            && Array.isArray(ctMkPayload.portable.shapes) && ctMkPayload.portable.shapes.length === ctShapes.length
+            && /lcdeck-slide:/.test(ctStrings.html || '') && /data-lc-slide-clip/.test(ctStrings.html || '')
+            && ctOffice.length > 0 && !/NaN/.test(ctOffice) && !/&quot;|&#34;|&amp;quot/.test(ctOffice)
+            && /跨主题标题/.test(ctOffice) && /列表一/.test(ctOffice) && /列A/.test(ctOffice)
+            && /跨主题标题/.test(ctPlain) && !/bgGeom|portable|fsPt|srcW|fromTheme/.test(ctPlain);
+          t('clip: cross-theme payload strings — marker + Office HTML keep computed shapes/theme, plain text carries no geometry metadata, no NaN/broken quotes',
+            ctCopyStringsOk, JSON.stringify({ marker: !!ctMkPayload, officeLen: ctOffice.length, plainLen: ctPlain.length, portable: ctMkPayload && ctMkPayload.portable && ctMkPayload.portable.shapes && ctMkPayload.portable.shapes.length }).slice(0, 240));
+
+          let ctSyncCopyOk = false, ctSyncCopyDbg = {};
+          try {
+            clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+            const dt = new DataTransfer();
+            const ev = new Event('copy', { bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'clipboardData', { value: dt });
+            document.dispatchEvent(ev);
+            const dtHtml = dt.getData('text/html') || '';
+            const dtMime = dt.getData(LC_CLIP_MIME_SLIDE) || '';
+            let mp = null; try { mp = JSON.parse(dtMime); } catch (_) {}
+            const mkp = parseLcSlideMarker(dtHtml);
+            ctSyncCopyOk = !!mkp && mkp.theme === ctCurTheme && !!mkp.portable && Array.isArray(mkp.portable.shapes)
+              && mkp.portable.shapes.length === ctShapes.length
+              && !!mp && mp.theme === ctCurTheme && !!mp.portable && Array.isArray(mp.portable.shapes)
+              && mp.portable.shapes.length === ctShapes.length && /lcdeck-slide:/.test(dtHtml);
+            ctSyncCopyDbg = { marker: !!mkp, mime: !!mp, n: mkp && mkp.portable && mkp.portable.shapes && mkp.portable.shapes.length, htmlLen: dtHtml.length };
+          } catch (e) { ctSyncCopyDbg = { err: String(e && e.message || e) }; }
+          t('clip: cross-theme sync copy event — text/html marker, text/plain and custom MIME all carry theme + portable snapshot',
+            ctSyncCopyOk, JSON.stringify(ctSyncCopyDbg).slice(0, 220));
+
+          let ctAsyncCopyOk = true, ctAsyncCopyDbg = {};
+          try {
+            if (typeof ClipboardItem !== 'undefined' && navigator.clipboard) {
+              const ctOrigClip = navigator.clipboard;
+              const ctCap = {};
+              try {
+                Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+                  write: async (items) => {
+                    const it = items && items[0];
+                    if (!it) throw new Error('no clipboard item');
+                    try { ctCap.html = await (await it.getType('text/html')).text(); } catch (_) {}
+                    try { ctCap.mime = await (await it.getType(LC_CLIP_MIME_SLIDE)).text(); } catch (_) {}
+                  },
+                } });
+                const ctOkCopy = await copySlideToClipboard(liveSlides().indexOf(ctSrcNode));
+                const ctMkp = parseLcSlideMarker(ctCap.html || '');
+                let ctMp = null; try { ctMp = JSON.parse(ctCap.mime || 'null'); } catch (_) {}
+                const ctVia = lastClipCopy && lastClipCopy.via;
+                ctAsyncCopyOk = ctOkCopy === true && !!ctMkp && ctMkp.theme === ctCurTheme
+                  && !!ctMkp.portable && Array.isArray(ctMkp.portable.shapes)
+                  && ctMkp.portable.shapes.length === ctShapes.length
+                  && (ctVia !== 'async+mime' || (!!ctMp && ctMp.theme === ctCurTheme && !!ctMp.portable && Array.isArray(ctMp.portable.shapes)));
+                ctAsyncCopyDbg = { ok: ctOkCopy, via: ctVia, marker: !!ctMkp, mime: !!ctMp, n: ctMkp && ctMkp.portable && ctMkp.portable.shapes && ctMkp.portable.shapes.length };
+              } finally {
+                try { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: ctOrigClip }); } catch (_) {}
+              }
+            } else { ctAsyncCopyDbg = { skipped: 'no ClipboardItem/navigator.clipboard' }; }
+          } catch (e) { ctAsyncCopyOk = false; ctAsyncCopyDbg = { err: String(e && e.message || e) }; }
+          t('clip: cross-theme async copySlideToClipboard — ClipboardItem text/html + custom MIME (when supported) carry theme + portable snapshot; Office HTML intact',
+            ctAsyncCopyOk, JSON.stringify(ctAsyncCopyDbg).slice(0, 220));
+          clipboardSlidePayload = ctPrevSlideClip;
+          clipboardModel = ctPrevClipModel;
+          lastClipCopy = ctPrevLastCopy;
+
+          // Remove the synthetic source page before measuring/pasting target pages.
+          ctSrcNode.remove(); delete store.slides[ctSrcSid];
+          showSlide(0); await ctTick(80);
+          const ctBaseN = liveSlides().length;
+          const ctTargetFixed = isFixedStageDeck();
+          const ctCrossPayload = JSON.parse(JSON.stringify(ctPayload));
+          ctCrossPayload.theme = ctOtherTheme;
+          const ctNewSid = pasteSlidePayloadAsNewSlide(ctCrossPayload);
+          await ctTick(100);
+          const ctNewSlide = liveSlides().find((s) => sidOf(s) === ctNewSid) || null;
+          const ctStNew = ctNewSid ? slideStoreBySid(ctNewSid) : {};
+          const ctBlocks = ctStNew.blocks || [];
+          const ctNewIdx = liveSlides().findIndex((s) => sidOf(s) === ctNewSid);
+          const ctHasFrame = !!(ctNewSlide && ctNewSlide.querySelector('.stage-frame'));
+          const ctHasCanvas = !!(ctNewSlide && ctNewSlide.querySelector('.stage-canvas'));
+          const ctLayoutSupported = lcTargetDeckSupportsLayout('two-cols');
+          const ctKnobsSupported = lcTargetDeckSupportsKnobs();
+          const ctSkeletonOk = !!ctNewSid && liveSlides().length === ctBaseN + 1 && !!ctNewSlide
+            && ctNewSlide.classList.contains('lc-imported-slide') && ctNewSlide.dataset.lcPageFit === '1'
+            && ctNewSlide.style.zoom === ''
+            && (ctTargetFixed
+              ? (ctHasFrame && ctHasCanvas && !ctNewSlide.style.padding)
+              : (!ctHasFrame && !ctHasCanvas && !ctNewSlide.classList.contains('thu-slide') && ctNewSlide.style.padding === '0px'))
+            && !/NaN/.test(ctNewSlide.innerHTML || '');
+          t('clip: cross-theme paste — target theme mismatch rebuilds a normalized editable page (flow: no thu-slide/stage-frame, padding=0/fit=1/zoom empty; fixed: stage-frame/stage-canvas), no NaN',
+            ctSkeletonOk, JSON.stringify({ fixed: ctTargetFixed, cls: ctNewSlide && ctNewSlide.className, frame: ctHasFrame, canvas: ctHasCanvas, pad: ctNewSlide && ctNewSlide.style.padding, fit: ctNewSlide && ctNewSlide.dataset.lcPageFit, zoom: ctNewSlide && ctNewSlide.style.zoom }).slice(0, 260));
+
+          const ctNBgGeom = ctBlocks.find((b) => (b.content || '').includes('几何底自由块')) || {};
+          const ctNImg = ctBlocks.find((b) => (b.content || '').includes('<img') && b.flipH === true) || {};
+          const ctNImgFill = ctBlocks.find((b) => b.imgFill && b.imgFill.geom && b.imgFill.geom.prst === 'roundRect' && (b.content || '').includes('图片底自由块')) || {};
+          const ctNFill = ctBlocks.find((b) => (b.content || '').includes('102, 8, 116') && /polygon|clip-path/.test(b.content || '')) || {};
+          const ctNCard = ctBlocks.find((b) => b.bgGeom && b.bg && /gradient\(/.test(b.bg) && (b.content || '').includes('渐变圆角段落')) || {};
+          const ctNTable = ctBlocks.find((b) => (b.content || '').includes('<table') && (b.content || '').includes('列A')) || {};
+          const ctNTitle = ctBlocks.find((b) => (b.content || '').includes('跨主题标题')) || {};
+          const ctNotesOk = !!(ctStNew.notes && String(ctStNew.notes.text || '').includes('跨主题备注'));
+          const ctTitleOk = !!ctNewSlide && ctNewSlide.dataset.title === ctPayload.title && ctStNew.title === ctPayload.title;
+          const ctCardEl = ctNewSlide && ctNCard.id ? ctNewSlide.querySelector(`.edit-block[data-bid="${ctNCard.id}"]`) : null;
+          const ctCardBg = ctCardEl && ctCardEl.querySelector(':scope > .eb-bgshape');
+          const ctCardBody = ctCardEl && ctCardEl.querySelector(':scope > .eb-body');
+          const ctCardBgOk = !!(ctCardBg && ctCardBg.firstElementChild && ctCardBody
+            && /radius|polygon/.test(ctCardBg.innerHTML || '')
+            && getComputedStyle(ctCardBg.firstElementChild).borderTopLeftRadius !== '0px'
+            && (getComputedStyle(ctCardBody).clipPath === 'none' || !getComputedStyle(ctCardBody).clipPath));
+          const ctContentOk = !!ctNewSlide && ctBlocks.length === ctShapes.length && ctBlocks.length >= 8
+            && !!ctNBgGeom.id && ctNBgGeom.bgGeom && ctNBgGeom.bgGeom.prst === 'ellipse' && ctNBgGeom.rot === 15
+            && /rgba\(10,\s*30,\s*120/.test(ctNBgGeom.bg || '') && ctNBgGeom.h > 0
+            && !!ctNImg.id && ctNImg.flipH === true && ctNImg.h > 0
+            && !!ctNImgFill.id && ctNImgFill.imgFill && ctNImgFill.imgFill.geom && ctNImgFill.imgFill.geom.prst === 'roundRect' && ctNImgFill.h > 0 && ctNCard.h > 0
+            && !!ctNTable.id && !!ctNTitle.id && !!ctNFill.id && !!ctNCard.id && ctCardBgOk
+            && ctTitleOk && ctNotesOk
+            && ctNewSlide.querySelectorAll('.edit-block').length === ctBlocks.length
+            && !/bgGeom|portable|srcW|fromTheme|fsPt/.test(ctNewSlide.innerText || '')
+            && !/NaN/.test(JSON.stringify(ctBlocks));
+          t('clip: cross-theme paste — preserves title/notes, text/list/table/img/fill/gradient clipping layers, free-block bgGeom/imgFill/rot/flip/fixed h; metadata never leaks into innerText; all blocks editable',
+            ctContentOk, JSON.stringify({ n: ctBlocks.length, exp: ctShapes.length, title: ctTitleOk, notes: ctNotesOk, bg: !!ctNBgGeom.id, img: !!ctNImg.id, imgFill: !!ctNImgFill.id, fill: !!ctNFill.id, card: !!ctNCard.id, cardBg: ctCardBgOk, editable: ctNewSlide && ctNewSlide.querySelectorAll('.edit-block').length }).slice(0, 300));
+
+          const ctMetaOk = ctNewSlide && ((ctLayoutSupported && ctNewSlide.classList.contains('layout-two-cols') && ctStNew.layout === 'two-cols')
+              || (!ctLayoutSupported && !ctNewSlide.classList.contains('layout-two-cols') && !ctStNew.layout))
+            && ((ctKnobsSupported && ctStNew.knobs && ctStNew.knobs.accent === '#123456') || (!ctKnobsSupported && !ctStNew.knobs));
+          t('clip: cross-theme paste — source layout/knobs applied only when the target deck supports them (fixed-stage target not polluted)',
+            ctMetaOk, JSON.stringify({ layoutSupported: ctLayoutSupported, knobsSupported: ctKnobsSupported, layout: ctStNew.layout, cls: ctNewSlide && ctNewSlide.className, knobs: ctStNew.knobs }).slice(0, 240));
+
+          const ctLp = lastClipPaste || {};
+          const ctDiagOk = ctLp.kind === 'lc-slide' && ctLp.portable === true && ctLp.fromTheme === ctOtherTheme && ctLp.sid === ctNewSid && ctLp.blocks === ctBlocks.length;
+          t('clip: cross-theme paste — lastClipPaste keeps kind=lc-slide plus portable/fromTheme diagnostics; toast keeps editable + undo',
+            ctDiagOk, JSON.stringify({ kind: ctLp.kind, portable: ctLp.portable, from: ctLp.fromTheme, blocks: ctLp.blocks }).slice(0, 200));
+
+          undo(); await ctTick(80);
+          const ctUndoN = liveSlides().length;
+          redo(); await ctTick(120);
+          const ctRedoN = liveSlides().length;
+          const ctRedoSlide = liveSlides().find((s) => sidOf(s) === ctNewSid) || null;
+          const ctUndoRedoOk = ctUndoN === ctBaseN && ctRedoN === ctBaseN + 1 && !!ctRedoSlide
+            && ((slideStoreBySid(ctNewSid).blocks || []).length === ctBlocks.length);
+          t('clip: cross-theme paste — one undo restores page count/state; one redo restores the normalized page and its blocks',
+            ctUndoRedoOk, JSON.stringify({ base: ctBaseN, undo: ctUndoN, redo: ctRedoN, blocks: ctRedoSlide ? (slideStoreBySid(ctNewSid).blocks || []).length : -1 }).slice(0, 200));
+
+          // Portable page re-copy: snapshot the normalized target page and paste across themes again.
+          let ctRecopyOk = false, ctRecopyDbg = {};
+          try {
+            const ctRecIdx = liveSlides().findIndex((s) => sidOf(s) === ctNewSid);
+            const ctP2 = ctRecIdx >= 0 ? buildCopiedSlidePayload(ctRecIdx) : null;
+            const ctP2e = ctP2 ? JSON.parse(JSON.stringify(ctP2)) : null;
+            if (ctP2e) ctP2e.theme = '__ct_portable_again__';
+            const ctSid2 = ctP2e ? pasteSlidePayloadAsNewSlide(ctP2e) : null;
+            await ctTick(100);
+            const ctSl2 = liveSlides().find((s) => sidOf(s) === ctSid2) || null;
+            const ctB2 = ctSid2 ? (slideStoreBySid(ctSid2).blocks || []) : [];
+            const ctP2Shapes = ctP2 && ctP2.portable && ctP2.portable.shapes || [];
+            const ctGeom2 = ctB2.find((b) => b.bgGeom && b.bgGeom.prst === 'ellipse') || {};
+            const ctImgFill2 = ctB2.find((b) => b.imgFill && b.imgFill.geom && b.imgFill.geom.prst === 'roundRect') || {};
+            const ctFlip2 = ctB2.find((b) => b.flipH === true) || {};
+            const ctFill2 = ctB2.find((b) => (b.content || '').includes('102, 8, 116') && /polygon|clip-path/.test(b.content || '')) || {};
+            const ctNotes2 = ctSid2 && slideStoreBySid(ctSid2).notes && String(slideStoreBySid(ctSid2).notes.text || '').includes('跨主题备注');
+            ctRecopyOk = !!ctSid2 && liveSlides().length === ctBaseN + 2 && !!ctSl2
+              && ctB2.length === ctBlocks.length && ctP2Shapes.length === ctBlocks.length
+              && ctP2Shapes.some((s) => s.kind === 'fill' && /102, 8, 116/.test(s.bg || ''))
+              && !!ctGeom2.id && ctGeom2.rot === 15 && !!ctImgFill2.id && !!ctFlip2.id && !!ctFill2.id && ctNotes2
+              && ctSl2.dataset.lcPageFit === '1' && !/NaN/.test(ctSl2.innerHTML || '');
+            ctRecopyDbg = { sid: !!ctSid2, pages: liveSlides().length - ctBaseN, blocks: ctB2.length, expBlocks: ctBlocks.length, shapes: ctP2Shapes.length, fill: !!ctFill2.id, geom: !!ctGeom2.id, rot: ctGeom2.rot, imgFill: !!ctImgFill2.id, flip: !!ctFlip2.id, notes: ctNotes2, fit: ctSl2 && ctSl2.dataset.lcPageFit, nan: ctSl2 && /NaN/.test(ctSl2.innerHTML || '') };
+            undo(); await ctTick(80);
+            undo(); await ctTick(80);
+            ctRecopyOk = ctRecopyOk && liveSlides().length === ctBaseN;
+          } catch (e) { ctRecopyDbg = { err: String(e && e.message || e) }; }
+          t('clip: cross-theme portable page re-copy — normalized page snapshots its free blocks, pastes again across themes with bgGeom/imgFill/flip/notes intact; two undos restore baseline',
+            ctRecopyOk, JSON.stringify(ctRecopyDbg).slice(0, 260));
+
+          // Legacy payload (no theme field) and same-theme payload must keep the exact old HTML path,
+          // ignoring portable even if a portable block would otherwise render.
+          const ctOldPayload = (themeVal, marker) => {
+            const p = {
+              __lcDeckClipboard: 2, kind: 'slide', v: 1, title: marker + '页', layout: '', knobs: null, notes: null,
+              html: `<section class="slide lc-${marker}-slide" data-title="${marker}页"><p class="${marker}-marker" style="position:absolute;left:24px;top:24px">${marker}_OK</p></section>`,
+              blocks: [], plain: marker + '_OK',
+              portable: { srcW: 960, srcH: 540, shapes: [{ kind: 'text', x: 0, y: 0, w: 10, h: 10, fixedH: true, text: 'SHOULD_NOT_RENDER_' + marker, html: 'SHOULD_NOT_RENDER_' + marker }] },
+            };
+            if (themeVal !== undefined) p.theme = themeVal;
+            return p;
+          };
+          let ctLegacyOk = false, ctSameOk = false, ctOldDbg = {};
+          try {
+            const ctLpOld = ctOldPayload(undefined, 'legacy');
+            const ctSidOld = pasteSlidePayloadAsNewSlide(ctLpOld);
+            await ctTick(60);
+            const ctSlOld = liveSlides().find((s) => sidOf(s) === ctSidOld) || null;
+            const ctOldAfterN = liveSlides().length;
+            const ctOldText = ctSlOld ? (ctSlOld.innerText || '') : '';
+            ctLegacyOk = !!ctSidOld && ctOldAfterN === ctBaseN + 1 && !!ctSlOld
+              && !!ctSlOld.querySelector('.legacy-marker')
+              && /legacy_OK/i.test(ctOldText) && !/SHOULD_NOT_RENDER/.test(ctOldText)
+              && (slideStoreBySid(ctSidOld).blocks || []).length === 0;
+            undo(); await ctTick(60);
+            const ctLpOldAfter = lastClipPaste || {};
+            ctLegacyOk = ctLegacyOk && liveSlides().length === ctBaseN && ctLpOldAfter.kind === 'lc-slide' && ctLpOldAfter.portable !== true;
+            ctOldDbg = { legacy: ctLegacyOk, pagesAfter: ctOldAfterN, base: ctBaseN, oldSid: !!ctSidOld, oldMark: !!(ctSlOld && ctSlOld.querySelector('.legacy-marker')), oldText: ctOldText.slice(0, 60), oldBlocks: ctSidOld ? (slideStoreBySid(ctSidOld).blocks || []).length : -1, lpOld: (lastClipPaste && { k: lastClipPaste.kind, p: lastClipPaste.portable }) || null };
+            const ctLpSame = ctOldPayload(ctCurTheme, 'same');
+            const ctSidSame = pasteSlidePayloadAsNewSlide(ctLpSame);
+            await ctTick(60);
+            const ctSlSame = liveSlides().find((s) => sidOf(s) === ctSidSame) || null;
+            ctSameOk = !!ctSidSame && liveSlides().length === ctBaseN + 1 && !!ctSlSame
+              && !!ctSlSame.querySelector('.same-marker')
+              && /same_OK/i.test(ctSlSame.innerText || '') && !/SHOULD_NOT_RENDER/.test(ctSlSame.innerText || '')
+              && (slideStoreBySid(ctSidSame).blocks || []).length === 0
+              && lastClipPaste && lastClipPaste.kind === 'lc-slide' && lastClipPaste.portable !== true;
+            undo(); await ctTick(60);
+            ctSameOk = ctSameOk && liveSlides().length === ctBaseN;
+            ctOldDbg = Object.assign(ctOldDbg || {}, { legacy: ctLegacyOk, same: ctSameOk, pages: liveSlides().length, sameSid: !!ctSidSame, sameMark: !!(ctSlSame && ctSlSame.querySelector('.same-marker')), sameText: ctSlSame ? (ctSlSame.innerText || '').slice(0, 50) : '', sameBlocks: ctSidSame ? (slideStoreBySid(ctSidSame).blocks || []).length : -1, lpSame: (lastClipPaste && { k: lastClipPaste.kind, p: lastClipPaste.portable }) || null });
+          } catch (e) { ctOldDbg = { legacy: ctLegacyOk, same: ctSameOk, err: String(e && e.message || e) }; }
+          t('clip: legacy payload without theme keeps old exact HTML path (no portable rendering) and one undo restores baseline',
+            ctLegacyOk, JSON.stringify(ctOldDbg).slice(0, 260));
+          t('clip: same-theme payload keeps old exact HTML path (portable ignored) and one undo restores baseline',
+            ctSameOk, JSON.stringify(ctOldDbg).slice(0, 300));
+          clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+          showSlide(0);
+        } catch (e) { t('clip: cross-theme slide selftest block', false, String(e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —

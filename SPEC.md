@@ -185,6 +185,30 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
 - **复制整页出去**：无选中按 `Cmd/Ctrl+C` 写 `text/html`（960pt×540pt 绝对定位 Office 快照，
   `<!--lcdeck-slide:<base64>-->` 标记）+ `text/plain`（+ 可选 `image/png`）。自定义 MIME
   `application/x-lcdeck-slide+json` 是 best-effort，失败必须回退标准口味，不得让整条写出失败。
+- **跨主题 / 跨 deck 整页归一化（`theme` + `portable`）**：`buildCopiedSlidePayload` payload 新增
+  `theme: document.documentElement.dataset.theme || ''` 与 `portable`（try/catch 失败为 null）：
+  `buildPortableSlideSnapshot(slide)` 以 `slideCanvasScreenRect` 归一化到 `960×540`，页面背景取
+  `.stage-canvas`/slide computed background，原生原子（标题/段落/列表/表格/图片/色块填充，含无文字但
+  有背景/clip/radius 的叶节点，如 `.thu-fill`）与 `.edit-overlay` 自由块（按 store model：img、bgGeom、
+  imgFill、rot/flipH/flipV、固定 h）均生成源主题无关 shapes（`fixedH:true`；计算样式经
+  `lcPortableSerializeElement` 内联并相对 `em`/比例化；剥离 class/编辑器 chrome；SVG/KaTeX 保留 raw；
+  样式 clip/radius 存 `bgGeom:{prst:'css',css}`，`lcGeomCss` 支持该分支）；notes 从 `noteEl`/`noteHtml`
+  抓取。`lcSafeInlineBackground` 允许 `<color> <gradient>` 组合串。`pasteSlidePayloadAsNewSlide` 仅当
+  payload 显式带字符串 `theme`、`payload.theme !== 当前 dataset.theme` 且 `portable.shapes` 为数组时走
+  `pastePortableSlideAsNewSlide` → `pasteShapeListAsNewSlide(shapes,{title,srcW:960,srcH:540,bg,originX:0,
+  originY:0,kind:'lc-slide',reason:'portable-cross-theme',portable:true,fromTheme})`（`pasteShapeListAsNewSlide`
+  同步返回；支持可选 `fontFamily/lineHeight/whiteSpace`、`fixedH`、notes/layout/knobs；落位后写回
+  `store.created` 保持 `padding=0`/背景/`data-lc-page-fit`）。目标 flow：`padding=0`、`data-lc-page-fit="1"`、
+  `zoom=''`、16:9 铺满不 fit-zoom；fixed-stage：`createPastedSlideSkeleton` 的 `.stage-frame/.stage-canvas`，
+  块在 canvas 内。标题/notes 保留；`layout`/`knobs` 仅在目标 deck 确有对应 layout 支持
+  （`lcTargetDeckSupportsLayout`：非 fixed-stage、`LAYOUT_NAMES` 且 live slides 有该 layout class）或
+  `lcTargetDeckSupportsKnobs`（存在 `data-knobs`）时套用；toast 仍「可编辑」且带撤销；
+  `lastClipPaste.kind='lc-slide'` 可含 `portable:true,fromTheme`；一次 undo/redo 复原页/块。便携页再复制走
+  同一快照（无文字 fill html block 仍保留为 `kind:'fill'`）。同步 `copy` 事件、异步 `copySlideToClipboard`、
+  `text/html` marker、自定义 MIME、Office HTML 均保持；无 `theme` 的 legacy payload 或同主题 payload 走
+  旧 HTML 精确路径且忽略 `portable`，旧输出/旧 toast/旧 `lastClipPaste` 不变。夹具
+  `tests/fixtures/clip_cross_theme_fixture.json`（`python3 tests/make_cross_theme_clip_fixture.py` 生成）；
+  探针 `tools/cross_theme_clip_probe.json`。
 - **粘回自家整页**：识别 marker → 直接贴成新页（重排块 id、保留 title/layout/knobs/notes/自由块、
   文字可编辑），一次撤销。导出/交付物不依赖剪贴板。
 - **粘外部整页**（PowerPoint/WPS 幻灯片 HTML，或 WPS 实机的 960×540 整页 PNG）：
@@ -449,7 +473,12 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   「请先处理当前粘贴选择器（Enter / Esc）」）。
 - 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
   外部整页嗅探、贴新页 + 一次撤销、页面内 stored-ZIP PPTX 解析/分类/贴页/整批撤销/坏文件报错、
-  对象级复制 HTML 的 font-family 断言、RTF 解析/优先/兜底/undo/空输入、Finder/文件 URL `.pptx` 双通道识别与降级（`text/uri-list` 多行/`#` 注释/非 file/其它扩展名、`public.file-url`、`text/x-moz-url` 首行、percent-decode 中文/空格/非法 `%`、query/hash、`dt.items` 空 MIME + `dt.files` + 真实 File 优先、URI-only sync/async 无页块 + `lastClipPaste` + toast + 无通用空 toast、html 优先、普通 https plain、busy/typing 保护）、`eligiblePromote` 静态装饰）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
+  对象级复制 HTML 的 font-family 断言、RTF 解析/优先/兜底/undo/空输入、Finder/文件 URL `.pptx` 双通道识别与降级（`text/uri-list` 多行/`#` 注释/非 file/其它扩展名、`public.file-url`、`text/x-moz-url` 首行、percent-decode 中文/空格/非法 `%`、query/hash、`dt.items` 空 MIME + `dt.files` + 真实 File 优先、URI-only sync/async 无页块 + `lastClipPaste` + toast + 无通用空 toast、html 优先、普通 https plain、busy/typing 保护）、`eligiblePromote` 静态装饰）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；`tools/cross_theme_clip_probe.json`
+  （跨主题/同主题/legacy 整页剪贴板：payload `theme` + `portable` 快照、流式目标 `padding=0`/
+  `data-lc-page-fit="1"`/`zoom=''`、固定舞台 `.stage-frame/.stage-canvas` 内落位、标题/notes/自由块
+  bgGeom/imgFill/flip/旋转/填充保留、目标 layout/knobs 门控、便携页再复制、`lastClipPaste`
+  diagnostic、单步 undo/redo；夹具 `tests/fixtures/clip_cross_theme_fixture.json`，由
+  `tests/make_cross_theme_clip_fixture.py` 生成）；
   `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
   贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
   焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；

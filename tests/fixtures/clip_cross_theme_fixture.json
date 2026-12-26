@@ -1,0 +1,115 @@
+{
+  "schema": "lc-cross-theme-clip/1",
+  "description": "Source-theme-independent whole-slide fixture for cross-theme clipboard normalization",
+  "sourceTheme": "thu-ppt",
+  "flowTargetTheme": "atlas",
+  "title": "跨主题源页",
+  "notes": "跨主题备注",
+  "srcW": 960,
+  "srcH": 540,
+  "pageBgContains": "gradient(",
+  "sourceSlideHtml": "<section class=\"slide thu-slide\" data-title=\"跨主题源页\" style=\"padding:0;background:linear-gradient(120deg, rgba(10, 40, 90, 0.9), rgba(220, 90, 30, 0.7));\"><div class=\"ct-fill\" style=\"position:absolute;left:40px;top:30px;width:180px;height:100px;background:rgba(102, 8, 116, 0.75);border-radius:24px;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);\"></div><div class=\"ct-title\" style=\"position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;font-weight:700;color:rgb(18, 18, 18);\">跨主题标题</div><ul class=\"ct-list\" style=\"position:absolute;left:36px;top:220px;width:420px;margin:0;padding-left:28px;font-size:20px;color:rgb(30, 30, 30);\"><li>列表一</li><li style=\"background:rgba(240, 200, 30, 0.5);\">列表二</li></ul><table class=\"ct-table\" style=\"position:absolute;left:36px;top:310px;width:340px;border-collapse:collapse;font-size:14px;color:#111;\"><tr><th style=\"border:1px solid #333;background:#eef;padding:4px;\">列A</th><th style=\"border:1px solid #333;padding:4px;\">列B</th></tr><tr><td style=\"border:1px solid #333;padding:4px;\">值1</td><td style=\"border:1px solid #333;padding:4px;\">值2</td></tr></table><img class=\"ct-img\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAIUlEQVR42mO4IycHR3KrbOCIAaeEnNsdOPpwQg6OcEoAAEjdKZEalUqOAAAAAElFTkSuQmCC\" style=\"position:absolute;left:420px;top:60px;width:80px;height:50px;object-fit:contain;\"><div class=\"ct-card\" style=\"position:absolute;left:420px;top:240px;width:360px;height:74px;background:linear-gradient(90deg, rgba(10, 120, 120, 0.8), rgba(20, 200, 100, 0.25));border-radius:18px;font-size:22px;color:#fff;padding:8px;\">渐变圆角段落</div><aside class=\"notes\"><div class=\"notes-body\"><p>跨主题备注</p></div></aside></section>",
+  "freeBlocks": [
+    {
+      "key": "geom",
+      "type": "html",
+      "content": "<p>几何底自由块</p>",
+      "x": 40,
+      "y": 420,
+      "w": 220,
+      "h": 70,
+      "bg": "rgba(10, 30, 120, 0.65)",
+      "bgGeom": {
+        "prst": "ellipse"
+      },
+      "bgGeomW": 220,
+      "bgGeomH": 70,
+      "rot": 15
+    },
+    {
+      "key": "img",
+      "type": "image",
+      "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAIUlEQVR42mO4IycHR3KrbOCIAaeEnNsdOPpwQg6OcEoAAEjdKZEalUqOAAAAAElFTkSuQmCC",
+      "x": 300,
+      "y": 420,
+      "w": 120,
+      "h": 70,
+      "flipH": true
+    },
+    {
+      "key": "imgFill",
+      "type": "html",
+      "content": "<p>图片底自由块</p>",
+      "x": 460,
+      "y": 420,
+      "w": 220,
+      "h": 70,
+      "imgFill": {
+        "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAIUlEQVR42mO4IycHR3KrbOCIAaeEnNsdOPpwQg6OcEoAAEjdKZEalUqOAAAAAElFTkSuQmCC",
+        "geom": {
+          "prst": "roundRect",
+          "adj": 25000
+        }
+      },
+      "imgFillW": 220,
+      "imgFillH": 70
+    }
+  ],
+  "expect": {
+    "minPortableShapes": 8,
+    "kinds": [
+      "fill",
+      "text",
+      "table",
+      "img"
+    ],
+    "portableShapeContracts": {
+      "allFixedH": true,
+      "titleHtml": true,
+      "listUsesUlLi": true,
+      "tableUsesTable": true,
+      "imageDataUrl": true,
+      "fillHasCssGeom": true,
+      "gradientCardHasCssRadius": true,
+      "freeGeomHasBgGeomAndRot": true,
+      "freeImgHasFlipH": true,
+      "freeImgFillHasRoundRectImgFill": true
+    },
+    "flowTarget": {
+      "notFixedStage": true,
+      "classesContain": "lc-imported-slide",
+      "noThuSlideOrStageFrame": true,
+      "stylePadding": "0px",
+      "dataLcPageFit": "1",
+      "styleZoom": ""
+    },
+    "fixedTarget": {
+      "hasStageFrame": true,
+      "hasStageCanvas": true,
+      "blocksInsideCanvas": true
+    },
+    "meta": {
+      "titleFromPayload": "跨主题源页",
+      "notesKeep": "跨主题备注",
+      "layoutOnlyIfTargetSupports": true,
+      "knobsOnlyIfTargetSupports": true
+    },
+    "lastClipPaste": {
+      "kind": "lc-slide",
+      "portable": true,
+      "fromTheme": "thu-ppt",
+      "undoRestoresPageCount": true
+    },
+    "legacyWithoutTheme": {
+      "oldHtmlPath": true,
+      "portableIgnored": true
+    },
+    "sameTheme": {
+      "oldHtmlPath": true,
+      "portableIgnored": true
+    },
+    "portableRecopy": {
+      "worksAcrossThemes": true
+    }
+  }
+}
