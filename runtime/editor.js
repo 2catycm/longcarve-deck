@@ -739,6 +739,43 @@ function overlayFor(slide) {
 let uid = Date.now();
 const nextId = () => 'b' + (++uid).toString(36);
 
+// Normalise a rotation angle (degrees, clockwise) into [0, 360) rounded to 2 decimals;
+// non-finite / zero / 360 → 0 (= no rotation, so the payload/markup stays exactly as before).
+function lcNormRotDeg(v) {
+  const n = Number(v);
+  if (!isFinite(n) || n === 0) return 0;
+  let d = n % 360; if (d < 0) d += 360;
+  d = Math.round(d * 100) / 100;
+  return d >= 360 ? 0 : d;
+}
+function lcBlockRot(rot) { return lcNormRotDeg(rot == null ? 0 : rot); }
+// Free-block transform: translate first (outermost, pure slide-local px) then optional rotate
+// about the centre (default transform-origin 50% 50%). No rot → byte-identical old string.
+function lcBlockTransform(model) {
+  const base = `translate(${(model && model.x) || 0}px, ${(model && model.y) || 0}px)`;
+  const r = lcBlockRot(model && model.rot);
+  return r ? base + ` rotate(${r}deg)` : base;
+}
+function lcBlockTransformSuffix(model) {
+  const r = lcBlockRot(model && model.rot);
+  return r ? `rotate(${r}deg)` : '';
+}
+// Single write point for every `.edit-block` transform (render / drag / resize / align / nudge /
+// placement / numeric geometry) so rot is never dropped.
+function lcApplyBlockTransform(el, model) {
+  if (!el) return;
+  el.style.transform = lcBlockTransform(model);
+  if (lcBlockRot(model && model.rot)) el.style.transformOrigin = '50% 50%';
+  else el.style.removeProperty('transform-origin');
+}
+// Counter-rotate the `.eb-handle` label so its text/buttons stay horizontal on a rotated block.
+function lcSyncBlockHandle(el, model) {
+  const hdEl = el && el.querySelector(':scope > .eb-handle');
+  if (!hdEl) return;
+  const hRot = lcBlockRot(model && model.rot);
+  if (hRot) hdEl.style.transform = `rotate(${-hRot}deg)`; else hdEl.style.removeProperty('transform');
+}
+
 function renderBlock(slide, sid, model) {
   const ov = overlayFor(slide);
   let el = ov.querySelector(`[data-bid="${model.id}"]`);
@@ -750,7 +787,7 @@ function renderBlock(slide, sid, model) {
     attachDrag(el, slide, sid, model);
   }
   el.dataset.type = model.type;
-  el.style.transform = `translate(${model.x || 0}px, ${model.y || 0}px)`;
+  lcApplyBlockTransform(el, model);
   if (model.w) el.style.width = model.w + 'px';
   if (model.h) el.style.height = model.h + 'px';
   if (model.z) el.style.zIndex = String(model.z);
@@ -770,6 +807,7 @@ function renderBlock(slide, sid, model) {
   if (model.promoted != null && body === textEditEl) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
   else { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
   if (editing) decorateBlock(el, slide, sid, model);
+  lcSyncBlockHandle(el, model);        // label counter-rotation for rotated blocks
   el.classList.toggle('interactive', editing);
   return el;
 }
@@ -840,7 +878,10 @@ function attachDrag(el, slide, sid, model) {
     }
     down = true; moving = false; pointerId = e.pointerId;
     sx = e.clientX; sy = e.clientY;
-    scale = Math.max(0.05, bEl.getBoundingClientRect().width / Math.max(1, bEl.offsetWidth || 1));
+    // Slide-local scale from the overlay (not the block's bounding rect): a rotated block's
+    // AABB width would otherwise misreport the scale and make the drag lose the cursor.
+    const slScale = slideLocalScale(slide);
+    scale = Math.max(0.05, (slScale > 0 && isFinite(slScale)) ? slScale : 1);
     startX = model.x || 0; startY = model.y || 0;
     // Co-move all other selected objects (both free blocks and native authored boxes) by top-level containment.
     group = [];
@@ -864,10 +905,13 @@ function attachDrag(el, slide, sid, model) {
     e.preventDefault();
     const dx = dxRaw / scale, dy = dyRaw / scale;
     const w = model.w || bEl.offsetWidth, h = bEl.offsetHeight;
-    const snap = computeSnap(slide, sid, { x: startX + dx, y: startY + dy, w, h }, model.id);
+    // Magnetism (AABB edge/centre snap) is disabled for rotated blocks: their axis-aligned
+    // bounding box is not the visual box, so snapping would grab the wrong edge / mislead.
+    const snap = lcBlockRot(model.rot) ? { dx: 0, dy: 0, guides: [] }
+      : computeSnap(slide, sid, { x: startX + dx, y: startY + dy, w, h }, model.id);
     const mx = startX + dx + snap.dx - (startX + dx), my = startY + dy + snap.dy - (startY + dy);
     model.x = Math.round(startX + dx + mx); model.y = Math.round(startY + dy + my);
-    bEl.style.transform = `translate(${model.x}px, ${model.y}px)`;
+    lcApplyBlockTransform(bEl, model);
     group.forEach((gb) => applyMoveBaseScreen(gb, (dx + mx) * scale, (dy + my) * scale));
     paintSelLayer();
     drawGuides(slide, snap.guides);
@@ -932,11 +976,13 @@ function attachResize(handle, dir, el, slide, sid, model) {
     const rect = el.getBoundingClientRect();
     baseW = el.offsetWidth || rect.width;
     baseH = el.offsetHeight || rect.height;
-    scale = (el.offsetWidth > 0) ? (rect.width / el.offsetWidth) : stageScaleNow(slide);
+    // Slide-local scale from the overlay (a rotated block's AABB width / offsetWidth is wrong).
+    const slR = slideLocalScale(slide);
+    scale = (slR > 0 && isFinite(slR)) ? slR : ((el.offsetWidth > 0) ? (rect.width / el.offsetWidth) : stageScaleNow(slide));
     if (!scale || !isFinite(scale)) scale = 1;
     aspect = baseH > 0 ? baseW / baseH : 1;
     lockAspect = (model.type === 'image') && corner && !e.shiftKey;
-    handle.setPointerCapture(e.pointerId);
+    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
     el.classList.add('dragging');
     e.preventDefault(); e.stopPropagation();
   });
@@ -944,33 +990,56 @@ function attachResize(handle, dir, el, slide, sid, model) {
     if (!active) return;
     const dx = (e.clientX - sx) / scale;      // screen -> slide-local px
     const dy = (e.clientY - sy) / scale;
-    let w = baseW, h = baseH, x = baseX, y = baseY;
-    if (east)  w = Math.max(MIN_W, baseW + dx);
-    if (west)  { const d = Math.min(dx, baseW - MIN_W); w = baseW - d; x = baseX + d; }
-    if (south) h = Math.max(MIN_H, baseH + dy);
-    if (north) { const d = Math.min(dy, baseH - MIN_H); h = baseH - d; y = baseY + d; }
-    if (lockAspect) {                          // image: keep ratio, drive h from w
-      h = w / aspect;
-      if (h < MIN_H) { h = MIN_H; w = h * aspect; }
-      if (north) y = baseY + (baseH - h);
-      if (west)  x = baseX + (baseW - w);
-    }
-    model.w = Math.round(w); model.h = Math.round(h);
-    model.x = Math.round(x); model.y = Math.round(y);
-    // Snap the MOVING edges only (a resize must not translate the anchored side),
-    // so w/h absorb the correction instead of x/y. Alt disables magnetism.
-    if (!e.altKey) {
-      const sn = computeSnap(slide, sid, { x: model.x, y: model.y, w: model.w, h: model.h },
-                             model.id, { east, west, north, south });
-      if (east)  model.w = Math.max(MIN_W, model.w + sn.dx);
-      if (west)  { model.x += sn.dx; model.w = Math.max(MIN_W, model.w - sn.dx); }
-      if (south) model.h = Math.max(MIN_H, model.h + sn.dy);
-      if (north) { model.y += sn.dy; model.h = Math.max(MIN_H, model.h - sn.dy); }
-      drawGuides(slide, sn.guides);
+    const rot = lcBlockRot(model.rot);
+    if (rot) {
+      // Rotated block: project the pointer delta onto the block's local axes (u = rotated x,
+      // v = rotated y), resize along those axes, then move the centre so the opposite
+      // edge/corner anchor keeps its screen position. AABB magnetism is off for rotated blocks.
+      const th = rot * Math.PI / 180, co = Math.cos(th), si = Math.sin(th);
+      const du = co * dx + si * dy, dv = -si * dx + co * dy;
+      let rw = baseW, rh = baseH;
+      if (east) rw = baseW + du; else if (west) rw = baseW - du;
+      if (south) rh = baseH + dv; else if (north) rh = baseH - dv;
+      rw = Math.max(MIN_W, rw); rh = Math.max(MIN_H, rh);
+      if (lockAspect) { rh = rw / aspect; if (rh < MIN_H) { rh = MIN_H; rw = rh * aspect; } }
+      rw = Math.round(rw); rh = Math.round(rh);
+      const hx = east ? 1 : west ? -1 : 0, hy = south ? 1 : north ? -1 : 0;
+      const a0x = -hx * baseW / 2, a0y = -hy * baseH / 2;        // anchor in local coords (old box)
+      const c0x = baseX + baseW / 2, c0y = baseY + baseH / 2;
+      const awx = c0x + co * a0x - si * a0y, awy = c0y + si * a0x + co * a0y;   // anchor, slide-local
+      const a1x = -hx * rw / 2, a1y = -hy * rh / 2;             // anchor in local coords (new box)
+      const ncx = awx - (co * a1x - si * a1y), ncy = awy - (si * a1x + co * a1y);
+      model.w = rw; model.h = rh;
+      model.x = Math.round(ncx - rw / 2); model.y = Math.round(ncy - rh / 2);
+    } else {
+      let w = baseW, h = baseH, x = baseX, y = baseY;
+      if (east)  w = Math.max(MIN_W, baseW + dx);
+      if (west)  { const d = Math.min(dx, baseW - MIN_W); w = baseW - d; x = baseX + d; }
+      if (south) h = Math.max(MIN_H, baseH + dy);
+      if (north) { const d = Math.min(dy, baseH - MIN_H); h = baseH - d; y = baseY + d; }
+      if (lockAspect) {                          // image: keep ratio, drive h from w
+        h = w / aspect;
+        if (h < MIN_H) { h = MIN_H; w = h * aspect; }
+        if (north) y = baseY + (baseH - h);
+        if (west)  x = baseX + (baseW - w);
+      }
+      model.w = Math.round(w); model.h = Math.round(h);
+      model.x = Math.round(x); model.y = Math.round(y);
+      // Snap the MOVING edges only (a resize must not translate the anchored side),
+      // so w/h absorb the correction instead of x/y. Alt disables magnetism.
+      if (!e.altKey) {
+        const sn = computeSnap(slide, sid, { x: model.x, y: model.y, w: model.w, h: model.h },
+                               model.id, { east, west, north, south });
+        if (east)  model.w = Math.max(MIN_W, model.w + sn.dx);
+        if (west)  { model.x += sn.dx; model.w = Math.max(MIN_W, model.w - sn.dx); }
+        if (south) model.h = Math.max(MIN_H, model.h + sn.dy);
+        if (north) { model.y += sn.dy; model.h = Math.max(MIN_H, model.h - sn.dy); }
+        drawGuides(slide, sn.guides);
+      }
     }
     el.style.width = model.w + 'px';
     el.style.height = model.h + 'px';
-    el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+    lcApplyBlockTransform(el, model);
     showBadge(el, `${model.w} × ${model.h} · ${model.x}, ${model.y}`);
   });
   const end = (e) => {
@@ -2717,7 +2786,7 @@ function setEditing(on) {
     s.blocks.forEach((model) => {
       const el = overlayFor(slide).querySelector(`[data-bid="${model.id}"]`);
       if (el) {
-        if (on) decorateBlock(el, slide, sidOf(slide), model);
+        if (on) { decorateBlock(el, slide, sidOf(slide), model); lcSyncBlockHandle(el, model); }
         el.classList.toggle('interactive', on);
         const body = el.querySelector('.eb-body');
         if (body && body !== textEditEl) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
@@ -2925,7 +2994,7 @@ function arrangeModels() {
   return items.length ? { slide, sid, items } : null;
 }
 function paintArranged(ctx) {
-  ctx.items.forEach(({ el, m }) => { el.style.transform = `translate(${m.x || 0}px, ${m.y || 0}px)`; });
+  ctx.items.forEach(({ el, m }) => { lcApplyBlockTransform(el, m); });
   saveNow();
   updateStage();
 }
@@ -3305,7 +3374,7 @@ function captureMoveBase(el) {
   if (el.classList.contains('edit-block')) {
     const m = modelOfBlock(el);
     if (!m) return null;
-    return { kind: 'block', el, m, x0: m.x || 0, y0: m.y || 0, w0: m.w || el.offsetWidth, h0: m.h || el.offsetHeight, jac: measureTranslateJac(el, ''), r0: screenRectOf(el) };
+    return { kind: 'block', el, m, x0: m.x || 0, y0: m.y || 0, w0: m.w || el.offsetWidth, h0: m.h || el.offsetHeight, jac: measureTranslateJac(el, lcBlockTransformSuffix(m)), r0: screenRectOf(el) };
   }
   const slide = el.closest('section.slide');
   if (!slide || !el.dataset.eid || /^(TD|TH)$/.test(el.tagName)) return null;
@@ -3319,7 +3388,7 @@ function applyMoveBaseScreen(b, sx, sy) {
   if (b.kind === 'block') {
     if (b.m.locked) return;
     b.m.x = Math.round(b.x0 + l.x); b.m.y = Math.round(b.y0 + l.y);
-    b.el.style.transform = `translate(${b.m.x}px, ${b.m.y}px)`;
+    lcApplyBlockTransform(b.el, b.m);
   } else {
     b.g.dx = Math.round(b.dx0 + l.x); b.g.dy = Math.round(b.dy0 + l.y);
     applyAuthoredGeoLive(b.el, b.g);
@@ -4717,17 +4786,22 @@ function placeModelAtScreen(slide, sid, model, screenWTarget, txScreen, tyScreen
   const el = renderBlock(slide, sid, model);
   if (!el) return null;
   if (screenWTarget && model.w) {
-    const r0 = screenRectOf(el);
-    if (r0.w > 4) {
-      model.w = Math.max(40, Math.round(model.w * (screenWTarget / r0.w)));
+    // Width calibration must use the un-rotated layout width: a rotated block's bounding
+    // rect is its AABB (w·cos+h·sin), which would scale the width by the wrong factor.
+    let curW = screenRectOf(el).w;
+    if (lcBlockRot(model.rot)) { const scl = slideLocalScale(slide) || 1; curW = (el.offsetWidth || model.w) * scl; }
+    if (curW > 4) {
+      model.w = Math.max(40, Math.round(model.w * (screenWTarget / curW)));
       el.style.width = model.w + 'px';
     }
   }
-  const jac = measureTranslateJac(el);
+  const jac = measureTranslateJac(el, lcBlockTransformSuffix(model));
   const r = screenRectOf(el);
+  // Centre placement uses the AABB centre (= the box centre under rotation); byTopLeft uses
+  // the AABB top-left corner. Translation is outermost so the local delta is exact.
   const l = byTopLeft ? localDeltaFromJac(jac, txScreen - r.x, tyScreen - r.y) : localDeltaFromJac(jac, txScreen - (r.x + r.w / 2), tyScreen - (r.y + r.h / 2));
   model.x = Math.round(l.x); model.y = Math.round(l.y);
-  el.style.transform = `translate(${model.x}px, ${model.y}px)`;
+  lcApplyBlockTransform(el, model);
   return el;
 }
 function groupTargetScreenCenter(slide) {
@@ -5551,10 +5625,25 @@ function buildOfficeSlideHtml(slide) {
       if (m.type === 'image') { inner = m.src ? `<img src="${escapeHtml(m.src)}" style="width:100%;height:100%;object-fit:fill;">` : ''; fullH = true; }
       else { const b = document.createElement('div'); b.innerHTML = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || ''); inner = cleanInlineCssHtml(b.innerHTML); }
       const bcs = getComputedStyle(el.querySelector('.eb-body') || el);
-      const k = (r.w && el.offsetWidth) ? r.w / el.offsetWidth : 1;
+      const bRot = lcBlockRot(m.rot);
+      // Rotated free block → absolute box at the un-rotated layout size, positioned from the
+      // AABB centre, carrying transform:rotate(<deg>deg) + transform-origin:50% 50% (font scale
+      // from slideLocalScale, never the AABB ratio). Unrotated blocks keep the exact old markup.
+      let boxStyle, k, hCss;
+      if (bRot) {
+        const slS = slideLocalScale(slide) || 1;
+        const wLay = (el.offsetWidth || 0) * slS, hLay = (el.offsetHeight || 0) * slS;
+        const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        boxStyle = `position:absolute;left:${Math.max(0, (cx - wLay / 2 - cr.x) * ptPerPx).toFixed(1)}pt;top:${Math.max(0, (cy - hLay / 2 - cr.y) * ptPerPx).toFixed(1)}pt;width:${Math.max(1, wLay * ptPerPx).toFixed(1)}pt;height:${Math.max(1, hLay * ptPerPx).toFixed(1)}pt;transform:rotate(${bRot}deg);transform-origin:50% 50%;`;
+        k = slS; hCss = '';
+      } else {
+        boxStyle = boxCss(r);
+        k = (r.w && el.offsetWidth) ? r.w / el.offsetWidth : 1;
+        hCss = (m.h || fullH) ? `height:${(r.h * ptPerPx).toFixed(1)}pt;` : '';
+      }
       const fsPt = Math.max(6, (parseFloat(bcs.fontSize) || 20) * k * ptPerPx);
-      const extra = `font-family:${cssFontFamily(bcs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:1.3;color:${bcs.color};font-weight:${bcs.fontWeight};text-align:${m.align || 'left'};` + (m.h || fullH ? `height:${(r.h * ptPerPx).toFixed(1)}pt;` : '');
-      boxes.push(`<div style="${boxCss(r)}${extra}">${inner}</div>`);
+      const extra = `font-family:${cssFontFamily(bcs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:1.3;color:${bcs.color};font-weight:${bcs.fontWeight};text-align:${m.align || 'left'};` + hCss;
+      boxes.push(`<div style="${boxStyle}${extra}">${inner}</div>`);
     });
     let bg = '#ffffff';
     try { const bcs = getComputedStyle(canvasEl); if (bcs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)/.test(bcs.backgroundColor)) bg = bcs.backgroundColor; } catch (_) {}
@@ -6241,11 +6330,16 @@ function lcPptxXfrmParse(xf) {
   const chExt = Array.from(xf.children || []).find((c) => c.localName === 'chExt');
   const num = (el, a) => (el ? parseFloat(el.getAttribute(a) || '0') || 0 : 0);
   const flag = (el, a) => !!el && /^(1|true)$/i.test(el.getAttribute(a) || '');
+  // a:xfrm@rot is clockwise in 1/60000 deg → normalise to [0,360) rounded to 2 decimals;
+  // invalid / missing / 0 / multiples of 360 → 0 (no rotation).
+  const rotRaw = parseFloat(xf.getAttribute('rot') || '0');
+  const rot = lcNormRotDeg(isFinite(rotRaw) ? rotRaw / 60000 : 0);
   return {
     x: num(off, 'x'), y: num(off, 'y'), w: num(ext, 'cx'), h: num(ext, 'cy'),
     chX: num(chOff, 'x'), chY: num(chOff, 'y'), chW: num(chExt, 'cx'), chH: num(chExt, 'cy'),
     hasChild: !!(chOff && chExt),
     flipH: flag(xf, 'flipH'), flipV: flag(xf, 'flipV'),
+    rot,
   };
 }
 function lcPptxXfrmOf(containerEl) {
@@ -6465,6 +6559,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
           font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
+          ...(xf.rot ? { rot: xf.rot } : {}),
         });
       } else {
         // p:sp picture fill (a:blipFill stretch or tile-only) when the shape has no text; an unsupported
@@ -6477,13 +6572,13 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
             kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: spBf.src,
             ...(spBf.crop ? { crop: spBf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
             ...(spBf.opacity < 0.999 ? { opacity: spBf.opacity } : {}), ...(geom ? { geom } : {}),
-            ...(spBf.tile ? { tile: spBf.tile } : {}),
+            ...(spBf.tile ? { tile: spBf.tile } : {}), ...(xf.rot ? { rot: xf.rot } : {}),
           });
         } else if (fillCol) {
-          out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}) });
+          out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}), ...(xf.rot ? { rot: xf.rot } : {}) });
         } else {
           const gb = gradBgOf();
-          if (gb) out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: gb, ...(geom ? { geom } : {}) });
+          if (gb) out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: gb, ...(geom ? { geom } : {}), ...(xf.rot ? { rot: xf.rot } : {}) });
         }
       }
       // empty shape (no text, no visible fill) → no block
@@ -6504,7 +6599,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
         kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: bf.src,
         ...(bf.crop ? { crop: bf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
         ...(bf.opacity < 0.999 ? { opacity: bf.opacity } : {}), ...(geom ? { geom } : {}),
-        ...(bf.tile ? { tile: bf.tile } : {}),
+        ...(bf.tile ? { tile: bf.tile } : {}), ...(xf.rot ? { rot: xf.rot } : {}),
       });
       continue;
     }
@@ -6517,7 +6612,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       if (!info.html) { out.skipped++; continue; }
       const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
       const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
-      out.shapes.push({ kind: 'table', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), html: info.html, text: info.text, fsPt: info.fsPt });
+      out.shapes.push({ kind: 'table', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), html: info.html, text: info.text, fsPt: info.fsPt, ...(xf.rot ? { rot: xf.rot } : {}) });
       continue;
     }
   }
@@ -6810,7 +6905,8 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const wScreen = Math.max(24, nw * sr.w);
         const cx = sr.x + (nx + nw / 2) * sr.w;
         const cy = sr.y + (ny + nh / 2) * sr.h;
-        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)) };
+        const pRot = lcBlockRot(p.rot);
+        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)), ...(pRot ? { rot: pRot } : {}) };
         // Set the final box height up front for fills / asynchronously-decoded images so
         // the placement maths measures the real footprint (not a not-yet-loaded img).
         if (fixedH) model.h = Math.max(12, Math.round((nh * sr.h) / sc));
@@ -6961,7 +7057,7 @@ async function pasteImageAsSlide(imgBlobOrUrl, title) {
       if (rb && sr2.w > 20 && (Math.abs(rb.w - sr2.w) > 3 || Math.abs(rb.h - sr2.h) > 3 || Math.abs(rb.x - sr2.x) > 3 || Math.abs(rb.y - sr2.y) > 3)) {
         model.w = Math.max(40, Math.round(sr2.w / sc2));
         model.h = Math.max(40, Math.round(sr2.h / sc2));
-        if (elb) { elb.style.width = model.w + 'px'; elb.style.height = model.h + 'px'; elb.style.transform = 'translate(0px, 0px)'; }
+        if (elb) { elb.style.width = model.w + 'px'; elb.style.height = model.h + 'px'; lcApplyBlockTransform(elb, model); }
         model.x = 0; model.y = 0;
         updateStage();
       }
@@ -7381,7 +7477,7 @@ function setBlockGeom(info, patch) {
   if (patch.y != null) m.y = Math.round(patch.y);
   if (patch.w != null) m.w = Math.max(MIN_W, Math.round(patch.w));
   if (patch.h != null) m.h = Math.max(MIN_H, Math.round(patch.h));
-  info.el.style.transform = `translate(${m.x || 0}px, ${m.y || 0}px)`;
+  lcApplyBlockTransform(info.el, m);
   if (m.w) info.el.style.width = m.w + 'px';
   if (m.h) info.el.style.height = m.h + 'px';
   saveNow();
@@ -8548,6 +8644,200 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted tile fixture page', liveSlides().length === npT, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: tile fixture selftest block', false, String(e)); }
+
+        // — PPTX a:xfrm@rot (shape rotation): parse (positive / negative / >360 / zero / invalid /
+        //   fractional rounding), payload passthrough, DOM inline+computed transform, rotated
+        //   drag/resize (local-axis projection + fixed anchor), handle counter-rotation, undo/redo, Office HTML —
+        try {
+          const cvR = document.createElement('canvas'); cvR.width = 160; cvR.height = 90;
+          const cxR = cvR.getContext('2d');
+          cxR.fillStyle = '#DC1E1E'; cxR.fillRect(0, 0, 80, 45); cxR.fillStyle = '#1EAA3C'; cxR.fillRect(80, 0, 80, 45);
+          cxR.fillStyle = '#1E46DC'; cxR.fillRect(0, 45, 80, 45); cxR.fillStyle = '#F0C81E'; cxR.fillRect(80, 45, 80, 45);
+          const pngR = Uint8Array.from(atob(cvR.toDataURL('image/png').split(',')[1]), (c) => c.charCodeAt(0));
+          const rXf = (x, y, w, h, rot) => `<a:xfrm${rot == null ? '' : ` rot="${rot}"`}><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const rGeom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>';
+          const rBlip = '<a:blip r:embed="rId2"/>';
+          const rStr = '<a:stretch><a:fillRect/></a:stretch>';
+          const rPic = (id, name, x, y, w, h, rot) => `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${name}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${rBlip}${rStr}</p:blipFill><p:spPr>${rXf(x, y, w, h, rot)}${rGeom}</p:spPr></p:pic>`;
+          const rSp = (id, name, x, y, w, h, rot, fill, txt) => `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr${txt ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr><p:spPr>${rXf(x, y, w, h, rot)}${rGeom}${fill || ''}</p:spPr>${txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr><a:t>${txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          const rCell = (t) => `<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:rPr><a:t>${t}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`;
+          const rTbl = `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="11" name="TableRot60"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm rot="3600000"><a:off x="${240 * 12700}" y="${320 * 12700}"/><a:ext cx="${200 * 12700}" cy="${120 * 12700}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="${100 * 12700}"/><a:gridCol w="${100 * 12700}"/></a:tblGrid><a:tr h="${60 * 12700}">${rCell('表A1')}${rCell('表B1')}</a:tr><a:tr h="${60 * 12700}">${rCell('表A2')}${rCell('表B2')}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+          const rGrp = `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="13" name="GrpRot"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="1800000"><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/><a:chOff x="0" y="0"/><a:chExt cx="12192000" cy="6858000"/></a:xfrm></p:grpSpPr>${rPic(14, 'GrpChildPic', 680, 320, 200, 120, null)}</p:grpSp>`;
+          const rSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + rPic(2, 'PicRot30', 20, 20, 200, 120, 1800000)
+            + rPic(3, 'PicRotNeg90', 240, 20, 200, 120, -5400000)
+            + rPic(4, 'PicRot450', 460, 20, 200, 120, 27000000)
+            + rPic(5, 'PicRotZero', 680, 20, 200, 120, 0)
+            + rPic(6, 'PicRotBad', 20, 170, 200, 120, 'abc')
+            + rSp(7, 'SpTextRot45', 240, 170, 200, 120, 2700000, '', '旋转文本')
+            + rSp(8, 'SpFillRot90', 460, 170, 200, 120, 5400000, '<a:solidFill><a:srgbClr val="3366CC"/></a:solidFill>', '')
+            + rSp(9, 'SpImgRot120', 680, 170, 200, 120, 7230000, '<a:blipFill>' + rBlip + rStr + '</a:blipFill>', '')
+            + rSp(10, 'SpTileRot60', 20, 320, 200, 120, 3600000, '<a:blipFill>' + rBlip + '<a:tile/></a:blipFill>', '')
+            + rTbl
+            + rSp(12, 'TextControl', 460, 320, 200, 120, null, '', '旋转对照')
+            + rGrp
+            + '</p:spTree></p:cSld></p:sld>';
+          const rPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const rPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const rSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const rPptx = zipStore([
+            ['ppt/presentation.xml', rPres], ['ppt/_rels/presentation.xml.rels', rPresRels],
+            ['ppt/slides/slide1.xml', rSlide], ['ppt/slides/_rels/slide1.xml.rels', rSlideRels],
+            ['ppt/media/quad.png', pngR],
+          ]);
+          const rParsed = await parsePptxBytes(rPptx);
+          const rS0 = rParsed.slides[0] || {};
+          const rSl = rS0.shapes || [];
+          const rI = rSl.filter((x) => x.kind === 'img'), rF = rSl.filter((x) => x.kind === 'fill'), rTx = rSl.filter((x) => x.kind === 'text'), rTb = rSl.filter((x) => x.kind === 'table');
+          const rRotOf = (x) => (x && 'rot' in x ? x.rot : null);
+          const rT1 = rTx.find((x) => /旋转文本/.test(x.text || '')) || {};
+          const rT2 = rTx.find((x) => /旋转对照/.test(x.text || '')) || {};
+          t('clip: a:xfrm@rot parses — positive 30°, negative -90°→270°, >360° 450°→90°, zero/invalid → no rot field',
+            rS0.skipped === 0 && rSl.length === 12 && rI.length === 8 && rF.length === 1 && rTx.length === 2 && rTb.length === 1
+              && rRotOf(rI[0]) === 30 && rRotOf(rI[1]) === 270 && rRotOf(rI[2]) === 90 && rRotOf(rI[3]) === null && rRotOf(rI[4]) === null
+              && !('rot' in rI[3]) && !('rot' in rI[4]),
+            JSON.stringify(rSl.map((x) => ({ k: x.kind, r: rRotOf(x) }))).slice(0, 300));
+          t('clip: a:xfrm@rot — text/fill/img/tile/table payloads carry rot; fractional 120.5° rounds to 2 decimals; group rot not propagated',
+            rRotOf(rT1) === 45 && !!rT1.html && rRotOf(rT2) === null
+              && rRotOf(rF[0]) === 90
+              && rRotOf(rI[5]) === 120.5 && rRotOf(rI[6]) === 60 && !!rI[6].tile && rI[6].tile.w === 120 && rI[6].tile.h === 67.5
+              && rRotOf(rTb[0]) === 60 && rRotOf(rI[7]) === null && !('rot' in rI[7]),
+            JSON.stringify({ t1: rRotOf(rT1), f: rRotOf(rF[0]), i5: rRotOf(rI[5]), i6: rRotOf(rI[6]), tb: rRotOf(rTb[0]), g: rRotOf(rI[7]) }).slice(0, 240));
+          const npR = liveSlides().length;
+          const sidR = await pastePptxSlideAsNewSlide(rParsed, 0);
+          const rBlocks = sidR ? (slideStoreBySid(sidR).blocks || []) : [];
+          const rElSlide = liveSlides().find((s) => sidOf(s) === sidR);
+          let rDomOk = false, rOfficeOk = false, rResizeOk = false, rAnchorOk = false, rDragOk = false, rUndoOk = false, rRedoOk = false, rGeomKeepOk = false;
+          if (rElSlide && rBlocks.length === 12) {
+            const rEl0 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[0].id}"]`);
+            const rEl1 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[1].id}"]`);
+            const rEl3 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[3].id}"]`);
+            const rHd0 = rEl0 && rEl0.querySelector(':scope > .eb-handle');
+            const rHd3 = rEl3 && rEl3.querySelector(':scope > .eb-handle');
+            // paste normalises 960pt-wide source coords onto the slide's local box; the non-rotated
+            // control (same 200x120pt box) gives the local pt→px factor, so the rotated 30° block
+            // must carry the same layout w/h and the same proportional 20pt inset.
+            const rK = rBlocks[3].w / 200;
+            const rExpIn20 = Math.round(20 * rK);
+            rDomOk = !!rEl0 && !!rEl1 && !!rEl3
+              && rBlocks[0].x === rExpIn20 && rBlocks[0].y === rExpIn20
+              && rBlocks[0].w === rBlocks[3].w && rBlocks[0].h === rBlocks[3].h && rBlocks[0].rot === 30
+              && rBlocks[3].h === Math.round(120 * rK)
+              && rBlocks[1].rot === 270 && rBlocks[2].rot === 90 && !('rot' in rBlocks[3]) && !('rot' in rBlocks[4])
+              && rBlocks[5].rot === 45 && rBlocks[6].rot === 90 && rBlocks[7].rot === 120.5 && rBlocks[8].rot === 60 && rBlocks[9].rot === 60
+              && !('rot' in rBlocks[10]) && !('rot' in rBlocks[11])
+              && rEl0.style.transform === `translate(${rBlocks[0].x}px, ${rBlocks[0].y}px) rotate(30deg)`
+              && rEl0.style.transformOrigin === '50% 50%'
+              && /^matrix\(0\.866025, 0\.5, -0\.5, 0\.866025, /.test(getComputedStyle(rEl0).transform)
+              && (rEl1.style.transform || '').includes('rotate(270deg)')
+              && rEl3.style.transform === `translate(${rBlocks[3].x}px, ${rBlocks[3].y}px)`
+              && rEl3.style.transformOrigin === ''
+              && /^matrix\(1, 0, 0, 1, /.test(getComputedStyle(rEl3).transform)
+              && rEl0.querySelectorAll(':scope > .eb-rs').length === 8
+              && !!rHd0 && rHd0.style.transform === 'rotate(-30deg)'
+              && !!rHd3 && rHd3.style.transform === '',
+              JSON.stringify({ rots: rBlocks.map((b) => (b.rot == null ? null : b.rot)), t0: rEl0 && rEl0.style.transform, cs0: rEl0 && getComputedStyle(rEl0).transform, h0: rHd0 && rHd0.style.transform }).slice(0, 300);
+            const rOffice = buildOfficeSlideHtml(rElSlide) || '';
+            const rCR = slideCanvasScreenRect(rElSlide);
+            const rPtPerPx = 960 / Math.max(1, rCR.w);
+            const rOv = rElSlide.querySelector('.edit-overlay');
+            const rSc = (rOv && rOv.offsetWidth) ? (rOv.getBoundingClientRect().width / rOv.offsetWidth) : 1;
+            const rWPt = ((rEl0.offsetWidth || 0) * rSc * rPtPerPx).toFixed(1), rHPt = ((rEl0.offsetHeight || 0) * rSc * rPtPerPx).toFixed(1);
+            rOfficeOk = (rOffice.match(/transform:rotate\(/g) || []).length === 8
+              && !/rotate\(0deg\)/.test(rOffice)
+              && rOffice.includes(`width:${rWPt}pt;height:${rHPt}pt;transform:rotate(30deg);transform-origin:50% 50%;`)
+              && rOffice.includes('transform:rotate(270deg);')
+              && rOffice.includes('transform:rotate(120.5deg);')
+              && rOffice.includes('transform:rotate(60deg);');
+            // --- rotated resize: pointer projected onto local axes, NW anchor stays put ---
+            const rSe = rEl0.querySelector(':scope > .eb-rs-se');
+            const rX0 = rBlocks[0].x, rY0 = rBlocks[0].y, rW0 = rBlocks[0].w, rH0 = rBlocks[0].h;
+            const rTh = 30 * Math.PI / 180, rCo = Math.cos(rTh), rSi = Math.sin(rTh);
+            const rAnchor = (x, y, w, h) => ({ x: x + w / 2 + rCo * (-w / 2) - rSi * (-h / 2), y: y + h / 2 + rSi * (-w / 2) + rCo * (-h / 2) });
+            const rA0 = rAnchor(rX0, rY0, rW0, rH0);
+            const rPe = (type, x, y, pid) => new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, pointerId: pid });
+            let rRx = rX0, rRy = rY0, rRw = rW0, rRh = rH0, rEw = rW0, rEh = rH0;
+            if (rSe) {
+              const rSeR = rSe.getBoundingClientRect();
+              const rsx = rSeR.left + rSeR.width / 2, rsy = rSeR.top + rSeR.height / 2;
+              rSe.dispatchEvent(rPe('pointerdown', rsx, rsy, 41));
+              rSe.dispatchEvent(rPe('pointermove', rsx + 70, rsy + 60, 41));
+              const rLx = 70 / rSc, rLy = 60 / rSc;
+              const rDu = rCo * rLx + rSi * rLy, rDv = -rSi * rLx + rCo * rLy;
+              rEw = Math.round(rW0 + rDu); rEh = Math.round(rH0 + rDv);
+              rRw = rBlocks[0].w; rRh = rBlocks[0].h; rRx = rBlocks[0].x; rRy = rBlocks[0].y;
+              const rA1 = rAnchor(rRx, rRy, rRw, rRh);
+              rAnchorOk = Math.hypot(rA1.x - rA0.x, rA1.y - rA0.y) <= 1.5;
+              rResizeOk = Math.abs(rRw - rEw) <= 1 && Math.abs(rRh - rEh) <= 1 && rRw !== rW0 && rRh !== rH0 && rBlocks[0].rot === 30
+                && rEl0.style.transform === `translate(${rRx}px, ${rRy}px) rotate(30deg)`
+                && rEl0.style.width === rRw + 'px' && rEl0.style.height === rRh + 'px'
+                && ((rEl0.querySelector(':scope > .eb-handle') || {}).style || {}).transform === 'rotate(-30deg)';
+              rSe.dispatchEvent(rPe('pointerup', rsx + 70, rsy + 60, 41));
+              saveNow();
+            }
+            // --- rotated drag: slideLocalScale delta (not AABB), no snap, rot kept ---
+            const rGx0 = rBlocks[0].x, rGy0 = rBlocks[0].y;
+            const rElR = rEl0.getBoundingClientRect();
+            const rCx = rElR.left + rElR.width / 2, rCy = rElR.top + rElR.height / 2;
+            rEl0.dispatchEvent(rPe('pointerdown', rCx, rCy, 42));
+            window.dispatchEvent(rPe('pointermove', rCx + 64, rCy + 32, 42));
+            const rEx = Math.round(rGx0 + 64 / rSc), rEy = Math.round(rGy0 + 32 / rSc);
+            rDragOk = rBlocks[0].x === rEx && rBlocks[0].y === rEy && rBlocks[0].rot === 30
+              && rEl0.style.transform === `translate(${rEx}px, ${rEy}px) rotate(30deg)`;
+            window.dispatchEvent(rPe('pointerup', rCx + 64, rCy + 32, 42));
+            saveNow();
+            // --- undo/redo keep rot: undo → post-resize, undo → initial, redo ×2 → drag-final ---
+            const rModel0 = () => ((slideStoreBySid(sidR).blocks || []).find((b) => b.id === rBlocks[0].id) || {});
+            // undo/redo can rebuild the slide node, so always re-resolve the live element (a stale
+            // detached node has no selectedInfo and would break selectBlock-rooted geometry ops).
+            const rSlideNow = () => liveSlides().find((s) => sidOf(s) === sidR) || rElSlide;
+            const rEl0Now = () => rSlideNow().querySelector(`.edit-block[data-bid="${rBlocks[0].id}"]`);
+            undo();
+            const rU1 = rModel0();
+            rUndoOk = rU1.w === rRw && rU1.h === rRh && rU1.x === rRx && rU1.y === rRy && rU1.rot === 30
+              && (rEl0Now() || {}).style.transform === `translate(${rU1.x}px, ${rU1.y}px) rotate(30deg)`;
+            undo();
+            const rU2 = rModel0();
+            rUndoOk = rUndoOk && rU2.x === rX0 && rU2.y === rY0 && rU2.w === rW0 && rU2.h === rH0 && rU2.rot === 30;
+            redo(); redo();
+            const rD2 = rModel0();
+            rRedoOk = rD2.x === rEx && rD2.y === rEy && rD2.w === rRw && rD2.h === rRh && rD2.rot === 30
+              && (rEl0Now() || {}).style.transform === `translate(${rD2.x}px, ${rD2.y}px) rotate(30deg)`;
+            // numeric geometry / nudge / align all write through lcApplyBlockTransform → rot kept.
+            // (Snapshot primitives: the store model object is mutated in place by each op.)
+            selectBlock(rEl0Now());
+            const rGb0 = rModel0();
+            const rGbx = rGb0.x, rGby = rGb0.y;
+            setBlockGeom(selectedInfo(), { x: rGbx + 11 });
+            const rGa = rModel0(), rGel = rEl0Now();
+            const rGax = rGa.x, rGay = rGa.y;
+            const rGeomOk1 = rGax === rGbx + 11 && rGay === rGby && rGa.rot === 30
+              && rGel.style.transform === `translate(${rGax}px, ${rGay}px) rotate(30deg)`;
+            nudgeAnySelection(5, 0);
+            const rGn = rModel0(), rGnel = rEl0Now();
+            const rGnx = rGn.x, rGny = rGn.y;
+            const rGeomOk2 = rGn.rot === 30 && rGny === rGay && Math.abs(rGnx - (rGax + 5 / rSc)) <= 1
+              && rGnel.style.transform === `translate(${rGnx}px, ${rGny}px) rotate(30deg)`;
+            const rAab = rGnel.getBoundingClientRect();
+            const rScr = slideCanvasScreenRect(rSlideNow());
+            alignAnySelection('left');
+            const rGl = rModel0(), rGlel = rEl0Now();
+            const rExpAlignX = rGnx + (rScr.x - rAab.left) / rSc;
+            const rGeomOk3 = rGl.rot === 30 && Math.abs(rGl.x - rExpAlignX) <= 1
+              && rGlel.style.transform === `translate(${rGl.x}px, ${rGl.y}px) rotate(30deg)`;
+            rGeomKeepOk = rGeomOk1 && rGeomOk2 && rGeomOk3;
+          }
+          t('clip: a:xfrm@rot paste — payload rot lands on block models; inline translate+rotate(30deg) + transform-origin 50% 50%; computed matrix; non-rot blocks keep old transform', rDomOk);
+          t('clip: a:xfrm@rot Office HTML — rotated blocks use layout-size box at AABB centre + transform:rotate(deg); unrotated keep old box (no rotate)', rOfficeOk);
+          t('clip: a:xfrm@rot resize — pointer delta projected on local axes (30°): w/h grow along local u/v and NW anchor stays within 1.5px', rResizeOk && rAnchorOk, `resize=${rResizeOk} anchor=${rAnchorOk}`);
+          t('clip: a:xfrm@rot drag — slideLocalScale delta, no snap, transform keeps rotate(30deg)', rDragOk);
+          t('clip: a:xfrm@rot undo/redo — undo restores size then position, redo replays, rot kept in model + inline transform', rUndoOk && rRedoOk, `undo=${rUndoOk} redo=${rRedoOk}`);
+          t('clip: a:xfrm@rot numeric geometry — setBlockGeom / arrow-nudge / align keep rotate(deg) in model and inline transform', rGeomKeepOk);
+          let rGuard = 0;
+          while (liveSlides().length > npR && rGuard++ < 12) undo();
+          t('clip: undo rolls back the pasted rotation fixture page and its rot history entries', liveSlides().length === npR, `pages=${liveSlides().length}`);
+          showSlide(0);
+        } catch (e) { t('clip: rot fixture selftest block', false, String(e)); }
 
 
         // object-level copy HTML must keep style attributes intact when the computed font stack has quotes

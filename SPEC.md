@@ -247,9 +247,26 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   90deg 近似）；≥2 色标 → `linear-gradient(<deg>deg, <c> <p>%, …)`，1 色标回退 `#RRGGBB`，0 色标为空。
   应用：`p:bg/p:bgPr/a:gradFill` 整页背景（fixed-stage 写 `.stage-canvas`，流式主题写页节点）；`p:sp` 无文字无
   solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且仅 gradFill 时写入 text 的 `bg`；
-  solidFill 优先级与旧 markup 不变。未做：`a:xfrm@rot`、图片填充+文字叠加（tile+文字仍走 text）、`a:tile`
+  solidFill 优先级与旧 markup 不变。未做：图片填充+文字叠加（tile+文字仍走 text）、`a:tile`
   平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、gradFill
   alpha/径向精确渲染、未列预设（按矩形）。
+  **`a:xfrm@rot` 形状旋转**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针）→ `lcNormRotDeg`（`%360` 到
+  `[0,360)`，round2，非法/缺省/0/整圈 → 0）；`p:sp`（text / img 含 tile / fill）、`p:pic`、
+  `p:graphicFrame`(table) payload 仅 `rot>0` 时带 `rot:<deg>`（未旋转不带该键、旧 markup 不变）；
+  `grpSp` 自身旋转不处理（不传播、不重算子形状位置）。`pasteShapeListAsNewSlide` 把 `rot` 写入 free
+  block model（可选 `rot`，度，顺时针） → 所有 `.edit-block` transform 写点（`renderBlock` / `attachDrag` /
+  `attachResize` / `paintArranged` / `applyMoveBaseScreen` / `placeModelAtScreen` / `setBlockGeom` / 贴图）
+  统一走 `lcApplyBlockTransform`：`translate(xpx, ypx) rotate(<rot>deg)`（无 rot 时与旧字符串逐字节一致），
+  旋转块写 inline `transform-origin:50% 50%`（无 rot 不放该属性）；`lcSyncBlockHandle` 让 `.eb-handle`
+  label 反旋转 `rotate(-<rot>deg)`。`placeModelAtScreen` 宽度校准用未旋转布局宽（`offsetWidth*slideLocalScale`），
+  中心定位=AABB 中心、`byTopLeft`=AABB 左上角；`measureTranslateJac` 带 `rotate(<rot>deg)` 后缀。
+  拖拽 scale = `slideLocalScale(slide)`；`lcBlockRot(model.rot)` 非 0 时跳过 `computeSnap`/辅助线。
+  缩放（旋转块）：`du=cos·dx+sin·dy`、`dv=-sin·dx+cos·dy` 按 `east/west/north/south` 改写 w/h 并
+  `min` clamp（lockAspect 同旧），取锚点局部 `(-hx*w0/2, -hy*h0/2)` 世界坐标不变，反算新中心
+  `C=A-R·A_local'`；θ=0 与旧公式等价。`buildOfficeSlideHtml` free block 带 `rot`：按未旋转布局尺寸
+  （`offsetWidth*slideLocalScale`）+ AABB 中心输出绝对盒，带 `transform:rotate(<deg>deg);
+  transform-origin:50% 50%;`，字号系数用 `slideLocalScale`；未旋转块输出旧格式不变。未做：`grpSp` 组旋转、
+  旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
@@ -289,6 +306,11 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   p:pic tile、无文字 p:sp tile、p:sp 有文字仍 text、tile+stretch 走 stretch、tile+srcRect crop+alphaModFix+roundRect、
   非等比 sx/sy、tile 胜过 solidFill、非法属性默认值、pattern id 唯一、DOM 计算样式（display/opacity/transform/clipPath）、
   画布内、单步 undo）；
+  `tools/pptx_rot_probe.json`（`tests/fixtures/clip_rot_fixture.pptx`，由 `tests/make_pptx_rot_fixture.py` 生成：
+  rot 正/负/超 360°/0/非法/小数 120.5°、text/fill/img/tile/table payload 透传、grpSp 旋转不继承、model rot 与几何、
+  inline/computed transform 与 transform-origin、无 rot 块旧 transform、`.eb-handle` 反旋转、8 个 `.eb-rs`、
+  Office HTML 的 `transform:rotate` 盒与布局宽、旋转拖拽 slideLocalScale 位移、旋转缩放局部轴投影 + 锚点不动、
+  setBlockGeom 保 rot、undo/redo、画布内、撤销贴页）；
   `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
   透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
