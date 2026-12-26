@@ -186,6 +186,24 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `<!--lcdeck-slide:<base64>-->` 标记）+ `text/plain`（+ 可选 `image/png`）。自定义 MIME
   `application/x-lcdeck-slide+json` 是 best-effort，失败必须回退标准口味，不得让整条写出失败。
 - **跨主题 / 跨 deck 整页归一化（`theme` + `portable`）**：`buildCopiedSlidePayload` payload 新增
+
+- **对象级剪贴板视觉保真（原生 authored 文本 / 表格）**：`lcClipOverlayScale(slide, el)` 以
+  `localBoxOf(slide, el).w / el.offsetWidth`（guards 回退 1）把元素局部 CSS px 转为 1600×900 overlay px；
+  `collectSelectionClipboardPayload` 对非 TABLE 原生对象：outer `style` 的 `font-size` 为
+  `cs.fontSize × k × 0.75` pt（k=1 保持旧整数 pt；否则 1 位小数，如 35pt/30pt/22.5pt），`line-height` 为
+  computed `lineHeight/fontSize` clamp 0.8–3（normal/异常回退 1.3），保留 `text-align`、有效
+  `white-space`（nowrap/pre-wrap/pre/pre-line/break-spaces）、`letter-spacing×k`；`cleanInlineCss`/
+  `cleanInlineCssHtml` 增加可选 `fontScale`（默认 1），内联显式 px/pt 字号乘 k，旧 Office/PPTX/RTF 调用
+  输出不变。TABLE 使用独立 `nativeTableToClipboardHtml`（不改变 `nativeTableToCleanHtml` code path）：读
+  live table/cell computed style；table `border-collapse:collapse;table-layout:fixed;width:100%`，overlay
+  font-size pt、实际 line-height 比例、font-family/color；col widths 由 live col computed width×k（回退首行
+  cell localBox）写 overlay px，tr height 由 `localBoxOf(slide,tr).h`（回退 offsetHeight×k）；每 cell 保留
+  独立 font-size pt、line-height 比例、color、font-family、font-weight（th/≥600→700）、background-color（含
+  opaque rgb）、text-align、vertical-align、四向 padding×k、四边 computed border（width×k/style/color，禁止
+  统一 #c2c8d0）与 colspan/rowspan，cell inner HTML 经 `cleanInlineCssHtml(..., true, false, ck)` 缩放。落位仍走
+  `doPasteObjects`（模型 w/x/y 已为 overlay 坐标），单步 undo/toast/`lastClipPaste.kind` 不变；旧 payload 无
+  新字段仍可粘贴。selftest example/midterm 均新增 12 条断言（241 PASS）；探针
+  `tools/object_fidelity_clip_probe.json`（example+midterm 均可跑）。
   `theme: document.documentElement.dataset.theme || ''` 与 `portable`（try/catch 失败为 null）：
   `buildPortableSlideSnapshot(slide)` 以 `slideCanvasScreenRect` 归一化到 `960×540`，页面背景取
   `.stage-canvas`/slide computed background，原生原子（标题/段落/列表/表格/图片/色块填充，含无文字但

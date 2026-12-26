@@ -4599,8 +4599,14 @@ function lcSafeAlphaBorder(v) {
   const a = parseFloat(m[1]);
   return isFinite(a) && a > 0 && a < 1;
 }
-function cleanInlineCss(styleText, keepFontSize, allowBackground) {
+function cleanInlineCss(styleText, keepFontSize, allowBackground, fontScale) {
   if (!styleText) return '';
+  const fsc = (typeof fontScale === 'number' && isFinite(fontScale) && fontScale > 0 && Math.abs(fontScale - 1) > 1e-6) ? fontScale : 1;
+  const scalePx = (px) => {
+    if (fsc === 1) return null;
+    const sv = Math.round(px * fsc * 100) / 100;
+    return String(sv).replace(/\.0+$/, '') + 'px';
+  };
   const out = [];
   String(styleText).split(';').forEach((decl) => {
     const idx = decl.indexOf(':');
@@ -4610,8 +4616,15 @@ function cleanInlineCss(styleText, keepFontSize, allowBackground) {
     if (!v || /expression\(|url\(\s*['"]?javascript/i.test(v)) return;
     if (k === 'font-family') v = v.replace(/["\\]/g, "'").replace(/\s+/g, ' ').trim();
     if (k === 'font-size' && keepFontSize) {
-      if (/pt$/i.test(v)) { const px = Math.round(parseFloat(v) * 4 / 3 * 10) / 10; if (px >= 8 && px <= 96) v = px + 'px'; else return; }
-      else if (/px$/i.test(v)) { const px = parseFloat(v); if (px < 8 || px > 96) return; }
+      if (/pt$/i.test(v)) {
+        const px = Math.round(parseFloat(v) * 4 / 3 * 10) / 10;
+        if (px >= 8 && px <= 96) v = scalePx(px) || (px + 'px'); else return;
+      }
+      else if (/px$/i.test(v)) {
+        const px = parseFloat(v);
+        if (px < 8 || px > 96) return;
+        v = scalePx(px) || v;
+      }
       else if (/^(xx-small|x-small|small|medium|large|x-large|smaller|larger)$/i.test(v)) { /* keep */ }
       else return;
       out.push(k + ':' + v);
@@ -4779,11 +4792,11 @@ function nativeTableToCleanHtml(tbl) {
   });
   return `<table style="border-collapse:collapse;font-size:${fsPt}pt;line-height:1.3;">${clone.innerHTML}</table>`;
 }
-function cleanInlineCssHtml(innerHtml, keepFontSize, allowBackground) {
+function cleanInlineCssHtml(innerHtml, keepFontSize, allowBackground, fontScale) {
   try {
     const d = new DOMParser().parseFromString(`<div>${innerHtml}</div>`, 'text/html');
     d.querySelectorAll('*').forEach((el) => {
-      const st = cleanInlineCss(el.getAttribute('style') || '', !!keepFontSize, !!allowBackground);
+      const st = cleanInlineCss(el.getAttribute('style') || '', !!keepFontSize, !!allowBackground, fontScale);
       if (st) el.setAttribute('style', st); else el.removeAttribute('style');
       Array.from(el.attributes).forEach((a) => { if (a.name.startsWith('data-') || a.name === 'id' || a.name === 'class') el.removeAttribute(a.name); });
     });
@@ -4807,6 +4820,121 @@ function computeTextPlainAndHtml(model) {
   }
   return { plain, html: `<div style="${st}">${tmp.innerHTML}</div>`, isImg: false };
 }
+// Object clipboard overlay-scale helpers: authored DOM inside a fixed .stage-canvas (1280-space)
+// lives at a different CSS scale from the 1600x900 .edit-overlay (stage-canvas 1.25x). All
+// clipboard CSS geometry/fonts must be emitted in overlay-local px so a pasted free block
+// renders at the same screen size in both fixed-stage and flow decks.
+function lcClipNum(v, dp) {
+  const n = Number(v);
+  if (!isFinite(n)) return '0';
+  const p = Math.pow(10, dp == null ? 2 : dp);
+  return String(Math.round(n * p) / p);
+}
+function lcClipOverlayScale(slide, el) {
+  try {
+    if (!slide || !el) return 1;
+    const ow = el.offsetWidth || 0;
+    if (!ow) return 1;
+    const box = localBoxOf(slide, el);
+    if (!box || !isFinite(box.w) || box.w <= 0) return 1;
+    const k = box.w / ow;
+    return (isFinite(k) && k > 0.05 && k < 20) ? k : 1;
+  } catch (_) { return 1; }
+}
+function lcClipLineHeightRatio(cs) {
+  try {
+    const fs = parseFloat(cs.fontSize);
+    const raw = cs.lineHeight;
+    if (!isFinite(fs) || fs <= 0 || !raw || raw === 'normal') return 1.3;
+    const px = parseFloat(raw);
+    if (!isFinite(px) || px <= 0) return 1.3;
+    const r = px / fs;
+    if (!isFinite(r) || r <= 0) return 1.3;
+    return Math.round(Math.max(0.8, Math.min(3, r)) * 100) / 100;
+  } catch (_) { return 1.3; }
+}
+// Clipboard-only native table serializer (opt-in sibling of nativeTableToCleanHtml): reads the
+// live table/cell computed styles, scales geometry/fonts into overlay-local px, and keeps cell
+// backgrounds/alignment/padding/borders/font weights. Office/PPTX callers keep the legacy
+// nativeTableToCleanHtml output byte-for-byte.
+function nativeTableToClipboardHtml(tbl, slide) {
+  const liveRows = Array.from(tbl.querySelectorAll('tr'));
+  if (!liveRows.length) return nativeTableToCleanHtml(tbl);
+  const kTable = lcClipOverlayScale(slide, tbl);
+  const csT = getComputedStyle(tbl);
+  const tableFsPx = parseFloat(csT.fontSize) || 24;
+  const tableFsPt = lcClipNum(Math.max(6, Math.min(96, tableFsPx * kTable * 0.75)), 1);
+  const tableLh = lcClipLineHeightRatio(csT);
+  const colWidths = [];
+  Array.from(tbl.querySelectorAll('col')).forEach((col) => {
+    let w = 0;
+    try { w = parseFloat(getComputedStyle(col).width); } catch (_) {}
+    if (!(w > 0)) {
+      const m = /(?:^|;)\s*width\s*:\s*([\d.]+)px/i.exec(col.getAttribute('style') || '');
+      if (m) w = parseFloat(m[1]);
+    }
+    if (w > 0) colWidths.push(w * kTable);
+  });
+  if (!colWidths.length && liveRows[0]) {
+    Array.from(liveRows[0].children).filter((c) => /^(TD|TH)$/.test(c.tagName)).forEach((cell) => {
+      const span = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
+      let w = 0;
+      try { w = localBoxOf(slide, cell).w; } catch (_) {}
+      if (!(w > 0)) w = (cell.offsetWidth || 0) * kTable;
+      if (w > 0) for (let i = 0; i < span; i++) colWidths.push(w / span);
+    });
+  }
+  const colgroup = colWidths.length
+    ? `<colgroup>${colWidths.map((w) => `<col style="width:${lcClipNum(w, 2)}px">`).join('')}</colgroup>` : '';
+  const rowsHtml = [];
+  liveRows.forEach((liveTr) => {
+    const trK = lcClipOverlayScale(slide, liveTr) || kTable;
+    let trH = 0;
+    try { trH = localBoxOf(slide, liveTr).h; } catch (_) {}
+    if (!(trH > 0)) trH = (liveTr.offsetHeight || 0) * trK;
+    const cells = [];
+    Array.from(liveTr.children).forEach((liveTd) => {
+      if (!/^(TD|TH)$/.test(liveTd.tagName)) return;
+      const ccs = getComputedStyle(liveTd);
+      const ck = lcClipOverlayScale(slide, liveTd) || trK || kTable;
+      const cellFsPx = parseFloat(ccs.fontSize) || tableFsPx;
+      const cellFsPt = lcClipNum(Math.max(6, Math.min(96, cellFsPx * ck * 0.75)), 1);
+      const cellLh = lcClipLineHeightRatio(ccs);
+      let st = `font-size:${cellFsPt}pt;line-height:${lcClipNum(cellLh, 4)};color:${ccs.color};font-family:${cssFontFamily(ccs.fontFamily)};`;
+      const fw = parseInt(ccs.fontWeight, 10) || 400;
+      if (liveTd.tagName === 'TH' || fw >= 600) st += 'font-weight:700;';
+      else if (ccs.fontWeight && ccs.fontWeight !== '400' && ccs.fontWeight !== 'normal') st += `font-weight:${ccs.fontWeight};`;
+      const bg = ccs.backgroundColor || '';
+      if (bg && !/^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)$|^transparent$/i.test(bg)) st += `background-color:${bg};`;
+      const align = /^(left|right|center|justify)$/.test(ccs.textAlign || '') ? ccs.textAlign : (ccs.textAlign === 'start' ? 'left' : ccs.textAlign === 'end' ? 'right' : 'left');
+      st += `text-align:${align};`;
+      if (/^(top|middle|bottom|baseline)$/.test(ccs.verticalAlign || '')) st += `vertical-align:${ccs.verticalAlign};`;
+      const pad = [ccs.paddingTop, ccs.paddingRight, ccs.paddingBottom, ccs.paddingLeft].map((v) => {
+        const n = parseFloat(v); return lcClipNum((isFinite(n) && n > 0 ? n : 0) * ck, 2);
+      });
+      st += `padding:${pad[0]}px ${pad[1]}px ${pad[2]}px ${pad[3]}px;`;
+      const borderCss = (side) => {
+        const bw = parseFloat(ccs[`border${side}Width`]) || 0;
+        const bs = ccs[`border${side}Style`] || 'none';
+        if (!(bw > 0) || bs === 'none' || bs === 'hidden') return 'none';
+        const bc = ccs[`border${side}Color`] || ccs.color || 'currentColor';
+        return `${lcClipNum(bw * ck, 2)}px ${bs} ${bc}`;
+      };
+      st += `border-top:${borderCss('Top')};border-right:${borderCss('Right')};border-bottom:${borderCss('Bottom')};border-left:${borderCss('Left')};`;
+      const span = parseInt(liveTd.getAttribute('colspan') || '1', 10) || 1;
+      const rspan = parseInt(liveTd.getAttribute('rowspan') || '1', 10) || 1;
+      const attrs = `${span > 1 ? ` colspan="${span}"` : ''}${rspan > 1 ? ` rowspan="${rspan}"` : ''}`;
+      const tag = liveTd.tagName === 'TH' ? 'th' : 'td';
+      const inner = cleanInlineCssHtml(liveTd.innerHTML || '', true, false, ck);
+      cells.push(`<${tag}${attrs} style="${st}">${inner}</${tag}>`);
+    });
+    if (cells.length) rowsHtml.push(`<tr style="height:${lcClipNum(trH, 2)}px">${cells.join('')}</tr>`);
+  });
+  if (!rowsHtml.length) return nativeTableToCleanHtml(tbl);
+  const tableW = colWidths.length && colWidths.every((w) => isFinite(w) && w > 0)
+    ? `width:100%;` : `width:${lcClipNum(localBoxOf(slide, tbl).w || (tbl.offsetWidth * kTable), 2)}px;`;
+  return `<table style="border-collapse:collapse;table-layout:fixed;${tableW}font-size:${tableFsPt}pt;line-height:${lcClipNum(tableLh, 4)};font-family:${cssFontFamily(csT.fontFamily)};color:${csT.color};">${colgroup}<tbody>${rowsHtml.join('')}</tbody></table>`;
+}
 function collectSelectionClipboardPayload() {
   const slide = liveSlides()[editIdx];
   if (!slide) return null;
@@ -4829,15 +4957,28 @@ function collectSelectionClipboardPayload() {
         isImg = true; src = el.currentSrc || el.src || '';
         html = `<p><img src="${src}"></p>`;
       } else if (el.tagName === 'TABLE') {
-        html = nativeTableToCleanHtml(el);
+        html = nativeTableToClipboardHtml(el, slide);
         plain = Array.from(el.querySelectorAll('tr')).map((tr) => Array.from(tr.querySelectorAll('td,th')).map((c) => (c.innerText || c.textContent || '').trim()).join('\t')).join('\n');
       } else {
         const cs = getComputedStyle(el);
-        const fsPt = Math.max(9, Math.round((parseFloat(cs.fontSize) || 20) * 0.75));
+        const kToOverlay = lcClipOverlayScale(slide, el);
+        const fsLocal = parseFloat(cs.fontSize) || 20;
+        const keepLegacyInt = Math.abs(kToOverlay - 1) < 0.005;
+        const fsPt = keepLegacyInt
+          ? Math.max(9, Math.round(fsLocal * 0.75))
+          : Math.max(9, Math.round(fsLocal * kToOverlay * 0.75 * 10) / 10);
+        const lhRatio = lcClipLineHeightRatio(cs);
+        const align = /^(left|right|center|justify)$/.test(cs.textAlign || '') ? cs.textAlign : (cs.textAlign === 'start' ? 'left' : cs.textAlign === 'end' ? 'right' : 'left');
+        const ws = /^(nowrap|pre-wrap|pre|pre-line|break-spaces)$/.test(cs.whiteSpace || '') ? `white-space:${cs.whiteSpace};` : '';
+        let ls = '';
+        try {
+          const lsv = parseFloat(cs.letterSpacing);
+          if (isFinite(lsv) && Math.abs(lsv) > 0.01) ls = `letter-spacing:${lcClipNum(lsv * kToOverlay, 2)}px;`;
+        } catch (_) {}
         // cs.fontFamily on macOS Chrome is `"PingFang SC", "Microsoft YaHei", ...` — raw double
         // quotes would truncate the enclosing style="…" attribute; normalize them to single quotes.
-        style = `font-size:${fsPt}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:1.3;`;
-        html = `<div style="${style}">${cleanInlineCssHtml(el.innerHTML)}</div>`;
+        style = `font-size:${lcClipNum(fsPt, 4)}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:${lcClipNum(lhRatio, 4)};text-align:${align};${ws}${ls}`;
+        html = `<div style="${style}">${cleanInlineCssHtml(el.innerHTML, true, false, kToOverlay)}</div>`;
         plain = (el.innerText || el.textContent || '').trim();
       }
       outItems.push({ kind: 'authored', isImg, src, html, plain, style, x: Math.round(box.x), y: Math.round(box.y), w: Math.max(80, Math.round(box.w)) });
@@ -12775,6 +12916,287 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         }
         t('clip: object-level copy html keeps style intact with quoted computed font-family',
           !objCopyHtml || (!bad7 && objStyleOk), bad7 ? objCopyHtml.slice(0, 80) : `len=${(objCopyHtml || '').length}`);
+
+        // --- object-level clipboard fidelity: overlay-scaled native text + live-style table ---
+        try {
+          const ofSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const ofPrevIdx = editIdx;
+          const ofMetric = (el) => {
+            if (!el) return { screenFs: 0, lhRatio: 0, rectW: 0, rectH: 0, lines: 0, text: '' };
+            const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+            const sc = (r.width > 0.5 && el.offsetWidth > 0.5) ? r.width / el.offsetWidth : 1;
+            const fs = parseFloat(cs.fontSize) || 0;
+            const lhr = parseFloat(cs.lineHeight);
+            let lines = 1;
+            try {
+              const rg = document.createRange(); rg.selectNodeContents(el);
+              const rects = Array.from(rg.getClientRects()).filter((x) => x.width > 0.5 && x.height > 0.5).sort((a, b) => a.top - b.top);
+              let cb = -Infinity; lines = 0;
+              rects.forEach((x) => { if (x.top >= cb - 1) { lines++; cb = x.bottom; } else cb = Math.max(cb, x.bottom); });
+              if (!lines) lines = 1;
+            } catch (_) {}
+            return {
+              screenFs: +(fs * sc).toFixed(2), lhRatio: (isFinite(lhr) && fs > 0) ? +(lhr / fs).toFixed(3) : 0,
+              rectW: +r.width.toFixed(1), rectH: +r.height.toFixed(1), lines,
+              text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
+            };
+          };
+          const ofStyleMap = (st) => {
+            const o = {};
+            String(st || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); });
+            return o;
+          };
+          const ofRel = (got, want, tol) => !!(got && want && Math.abs(got / want - 1) <= tol);
+          const ofTitleIdx = liveSlides().length > 1 ? 1 : 0;
+          showSlide(ofTitleIdx); await ofSleep(450);
+          const ofTitleSlide = liveSlides()[ofTitleIdx];
+          const ofTitleCands = Array.from(ofTitleSlide.querySelectorAll('[data-eid]')).filter((el) => el.tagName !== 'TABLE' && el.tagName !== 'IMG'
+            && !el.closest('.edit-overlay, table, aside.notes') && !isStaticDecorEl(el) && (el.innerText || el.textContent || '').trim().length >= 4);
+          const ofTitleEl = ofTitleCands.find((el) => /^H[1-6]$/.test(el.tagName) || /title/i.test(el.className || '')) || ofTitleCands[0] || null;
+          if (ofTitleEl) {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(ofTitleEl);
+            const ofSrcMet = ofMetric(ofTitleEl);
+            const ofSrcCs = getComputedStyle(ofTitleEl);
+            const ofSrcFsLocal = parseFloat(ofSrcCs.fontSize) || 0;
+            const ofSrcLhRatio = lcClipLineHeightRatio(ofSrcCs);
+            const ofSrcAlign = /^(left|right|center|justify)$/.test(ofSrcCs.textAlign || '') ? ofSrcCs.textAlign : (ofSrcCs.textAlign === 'start' ? 'left' : ofSrcCs.textAlign === 'end' ? 'right' : 'left');
+            const ofK = lcClipOverlayScale(ofTitleSlide, ofTitleEl);
+            const ofStage = ofTitleSlide.querySelector('.stage-canvas');
+            const ofStageK = ofStage ? (overlayFor(ofTitleSlide).offsetWidth / Math.max(1, ofStage.offsetWidth)) : 1;
+            const ofPay = collectSelectionClipboardPayload();
+            const ofIt = ofPay && ofPay.items && ofPay.items[0];
+            const ofItStyle = (ofIt && ofIt.style) || '';
+            const ofStM = ofStyleMap(ofItStyle);
+            const ofExpPt = (Math.abs(ofK - 1) < 0.005) ? Math.round(ofSrcFsLocal * 0.75) : Math.round(ofSrcFsLocal * ofK * 0.75 * 10) / 10;
+            const ofFsOk = !!ofIt && Math.abs(parseFloat(ofStM['font-size'] || '0') - ofExpPt) <= 0.11;
+            const ofScaleOk = ofStage
+              ? (Math.abs(ofK - 1.25) <= 0.04 && Math.abs(ofK - ofStageK) <= 0.06)
+              : (Math.abs(ofK - 1) <= 0.03);
+            t('clip: native authored text payload uses overlay scale (fixed 1.25x / flow 1x) for font-size (k=1 keeps legacy integer pt)',
+              ofFsOk && ofScaleOk && /^\d+(?:\.\d+)?pt$/.test(ofStM['font-size'] || ''),
+              JSON.stringify({ k: +ofK.toFixed(3), stageK: +ofStageK.toFixed(3), expPt: ofExpPt, got: ofItStyle.slice(0, 100) }).slice(0, 320));
+            const ofLhOk = Math.abs(parseFloat(ofStM['line-height'] || '0') - ofSrcLhRatio) <= 0.025;
+            const ofAlignOk = ofStM['text-align'] === ofSrcAlign;
+            t('clip: native authored text payload preserves computed line-height ratio and text-align',
+              !!ofIt && ofLhOk && ofAlignOk && !/"/.test(ofItStyle) && /color:/.test(ofItStyle) && /font-family:/.test(ofItStyle),
+              JSON.stringify({ srcLh: ofSrcLhRatio, gotLh: ofStM['line-height'], srcAlign: ofSrcAlign, gotAlign: ofStM['text-align'], style: ofItStyle.slice(0, 130) }).slice(0, 360));
+            // synthetic inline span font-size scaling via cleanInlineCssHtml(scale) + white-space/letter spacing
+            const ofHost = ofTitleSlide.querySelector('.stage-canvas') || ofTitleSlide;
+            const ofTmp = document.createElement('div');
+            ofTmp.dataset.eid = sidOf(ofTitleSlide) + ':ofclip98';
+            ofTmp.style.cssText = 'position:absolute;left:24px;top:24px;width:320px;font-size:20px;line-height:1.25;text-align:center;white-space:nowrap;color:rgb(10, 20, 30);font-weight:600;font-style:italic;';
+            ofTmp.innerHTML = '外<span style="font-size:20px;color:rgb(200, 0, 0);">内</span><span style="font-size:12pt;">点</span>';
+            ofHost.appendChild(ofTmp);
+            let ofTmpClone = null, ofTmpK = 1;
+            try {
+              clearSelection(true); clearAuthoredSelection(true);
+              selectAuthored(ofTmp);
+              ofTmpK = lcClipOverlayScale(ofTitleSlide, ofTmp);
+              const ofTmpPay = collectSelectionClipboardPayload();
+              const ofTmpIt = ofTmpPay && ofTmpPay.items && ofTmpPay.items[0];
+              const ofTmpSt = ofStyleMap((ofTmpIt && ofTmpIt.style) || '');
+              const ofTmpDoc = new DOMParser().parseFromString((ofTmpIt && ofTmpIt.html) || '', 'text/html');
+              const ofTmpSpans = Array.from(ofTmpDoc.querySelectorAll('span'));
+              const ofSp0 = ofStyleMap(ofTmpSpans[0] && ofTmpSpans[0].getAttribute('style'));
+              const ofSp1 = ofStyleMap(ofTmpSpans[1] && ofTmpSpans[1].getAttribute('style'));
+              const ofExpTmpPt = (Math.abs(ofTmpK - 1) < 0.005) ? Math.round(20 * 0.75) : Math.round(20 * ofTmpK * 0.75 * 10) / 10;
+              const ofExpInlinePx = Math.round(20 * ofTmpK * 100) / 100;
+              const ofExpInlinePtPx = Math.round(16 * ofTmpK * 100) / 100;
+              const ofStrip = (v) => String(v || '').replace(/\.0+$/, '');
+              ofTmpClone = {
+                ok: !!ofTmpIt && parseFloat(ofTmpSt['font-size'] || '0') === ofExpTmpPt
+                  && ofTmpSt['line-height'] === '1.25' && ofTmpSt['text-align'] === 'center' && ofTmpSt['white-space'] === 'nowrap'
+                  && ofTmpSt['font-weight'] === '600' && ofTmpSt['font-style'] === 'italic'
+                  && ofSp0['font-size'] === ofStrip(ofExpInlinePx) + 'px' && ofSp0['color'] === 'rgb(200, 0, 0)'
+                  && ofSp1['font-size'] === ofStrip(ofExpInlinePtPx) + 'px',
+                k: +ofTmpK.toFixed(3), outer: (ofTmpIt && ofTmpIt.style || '').slice(0, 130), sp0: ofSp0, sp1: ofSp1,
+              };
+            } finally {
+              try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+              if (ofTmp.parentNode) ofTmp.remove();
+            }
+            t('clip: native authored payload scales inline px/pt font-size into overlay px; keeps text-align/white-space/weight/style',
+              !!(ofTmpClone && ofTmpClone.ok), JSON.stringify(ofTmpClone).slice(0, 360));
+            // same-deck object paste of the real native title: screen font/lh/width/line preserved + single undo
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(ofTitleEl);
+            const ofPayAgain = collectSelectionClipboardPayload();
+            const ofStr = copyPayloadStrings(ofPayAgain);
+            const ofSid = sidOf(ofTitleSlide);
+            const ofB0 = ((slideStoreBySid(ofSid) || {}).blocks || []).length;
+            const ofAdded = await doPasteParts({ html: ofStr.html, plain: ofStr.plain, payload: ofPayAgain });
+            await ofSleep(120);
+            const ofBs = (slideStoreBySid(ofSid) || {}).blocks || [];
+            const ofNewM = ofBs[ofBs.length - 1];
+            const ofNewEl = ofNewM ? ofTitleSlide.querySelector(`.edit-block[data-bid="${ofNewM.id}"]`) : null;
+            const ofRoot = ofNewEl ? (ofNewEl.querySelector(':scope > .eb-body')?.firstElementChild || ofNewEl.querySelector(':scope > .eb-body')) : null;
+            const ofTgtMet = ofMetric(ofRoot);
+            const ofPasteFontOk = ofAdded === 1 && ofBs.length === ofB0 + 1 && ofRel(ofTgtMet.screenFs, ofSrcMet.screenFs, 0.05)
+              && Math.abs(ofTgtMet.lhRatio - ofSrcMet.lhRatio) <= 0.03;
+            const ofPasteWidthOk = ofRel(ofTgtMet.rectW, ofSrcMet.rectW, 0.05) && ofTgtMet.lines === ofSrcMet.lines
+              && ofTgtMet.text.replace(/\s+/g, '').includes(ofSrcMet.text.replace(/\s+/g, '').slice(0, 10));
+            t('clip: native authored text same-deck paste preserves screen font (±5%) and line-height ratio',
+              ofPasteFontOk, JSON.stringify({ src: ofSrcMet, got: ofTgtMet, added: ofAdded }).slice(0, 360));
+            t('clip: native authored text same-deck paste preserves width (±5%), text/lines, and one undo restores blocks',
+              ofPasteWidthOk && ofAdded === 1, JSON.stringify({ src: { w: ofSrcMet.rectW, lines: ofSrcMet.lines }, got: { w: ofTgtMet.rectW, lines: ofTgtMet.lines }, added: ofAdded }).slice(0, 300));
+            undo(); await ofSleep(120);
+            const ofUndoOk = ((slideStoreBySid(ofSid) || {}).blocks || []).length === ofB0;
+            t('clip: native authored text object paste single undo removes the pasted block', ofUndoOk, `b0=${ofB0} now=${(((slideStoreBySid(ofSid) || {}).blocks) || []).length}`);
+            clearSelection(true); clearAuthoredSelection(true);
+          }
+
+          // --- native table: live-cell computed style + overlay-scaled col/row/padding/fs ---
+          let ofTblIdx = -1;
+          for (let i = 0; i < liveSlides().length; i++) {
+            const sl = liveSlides()[i];
+            const tb = Array.from(sl.querySelectorAll('table')).find((x) => !x.closest('.edit-overlay, .edit-block'));
+            if (tb) { ofTblIdx = i; break; }
+          }
+          const ofTblTemp = ofTblIdx < 0;
+          if (ofTblTemp) ofTblIdx = 0;
+          showSlide(ofTblIdx); await ofSleep(450);
+          const ofTblSlide = liveSlides()[ofTblIdx];
+          let ofTbl = Array.from(ofTblSlide.querySelectorAll('table')).find((x) => !x.closest('.edit-overlay, .edit-block'));
+          if (!ofTbl) {
+            ofTbl = document.createElement('table');
+            ofTbl.dataset.eid = sidOf(ofTblSlide) + ':ofclip99';
+            ofTbl.style.cssText = 'position:absolute;left:30px;top:30px;width:300px;border-collapse:collapse;table-layout:fixed;font-size:20px;line-height:1.2;color:rgb(51, 51, 51);';
+            ofTbl.innerHTML = '<colgroup><col style="width:120px"><col style="width:180px"></colgroup><tbody>'
+              + '<tr style="height:60px"><td style="background:#EEE5F2;padding:3px 14px;border-bottom:1px solid rgb(223, 216, 226);font-size:16px;color:rgb(102, 8, 116);font-weight:700;text-align:right;vertical-align:middle;">指标甲</td>'
+              + '<td style="background:rgb(255, 255, 255);padding:3px 14px;border-bottom:1px solid rgb(223, 216, 226);font-size:16px;color:rgb(55, 49, 61);text-align:left;vertical-align:middle;">数值乙</td></tr>'
+              + '<tr style="height:60px"><td style="background:rgb(255, 255, 255);padding:3px 14px;border-bottom:1px solid rgb(223, 216, 226);font-size:16px;color:rgb(55, 49, 61);text-align:left;">行二</td>'
+              + '<td style="background:rgb(255, 255, 255);padding:3px 14px;border-bottom:1px solid rgb(223, 216, 226);font-size:16px;color:rgb(55, 49, 61);text-align:left;">值二</td></tr></tbody>';
+            (ofTblSlide.querySelector('.stage-canvas') || ofTblSlide).appendChild(ofTbl);
+          }
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(ofTbl);
+            const ofTblSid = sidOf(ofTblSlide);
+            const ofTblK = lcClipOverlayScale(ofTblSlide, ofTbl);
+            const ofTableBox = localBoxOf(ofTblSlide, ofTbl);
+            const ofTblSrcMet = ofMetric(ofTbl);
+            const ofTblRectSrc = ofTbl.getBoundingClientRect();
+            const ofTblCells = Array.from(ofTbl.querySelectorAll('td,th'));
+            const ofCellSrc = ofTblCells.find((c) => getComputedStyle(c).textAlign === 'right' && getComputedStyle(c).borderBottomStyle !== 'none')
+              || ofTblCells.find((c) => getComputedStyle(c).textAlign === 'right') || ofTblCells[1] || ofTblCells[0];
+            const ofCellIdx = ofTblCells.indexOf(ofCellSrc);
+            const ofCellSrcCs = getComputedStyle(ofCellSrc);
+            const ofCellSrcR = ofCellSrc.getBoundingClientRect();
+            const ofCellSrcSc = (ofCellSrcR.width > 0.5 && ofCellSrc.offsetWidth > 0.5) ? ofCellSrcR.width / ofCellSrc.offsetWidth : 1;
+            const ofCellSrcM = {
+              fs: parseFloat(ofCellSrcCs.fontSize) || 0,
+              screenFs: +((parseFloat(ofCellSrcCs.fontSize) || 0) * ofCellSrcSc).toFixed(2),
+              lhRatio: lcClipLineHeightRatio(ofCellSrcCs), align: ofCellSrcCs.textAlign, bg: ofCellSrcCs.backgroundColor,
+              color: ofCellSrcCs.color, weight: parseInt(ofCellSrcCs.fontWeight, 10) || 400,
+              padLScr: +((parseFloat(ofCellSrcCs.paddingLeft) || 0) * ofCellSrcSc).toFixed(2),
+              padTScr: +((parseFloat(ofCellSrcCs.paddingTop) || 0) * ofCellSrcSc).toFixed(2),
+              padL: parseFloat(ofCellSrcCs.paddingLeft) || 0, padT: parseFloat(ofCellSrcCs.paddingTop) || 0,
+              borderColor: ofCellSrcCs.borderBottomColor, borderStyle: ofCellSrcCs.borderBottomStyle, borderW: parseFloat(ofCellSrcCs.borderBottomWidth) || 0,
+            };
+            const ofCellK = lcClipOverlayScale(ofTblSlide, ofCellSrc);
+            const ofTblPay = collectSelectionClipboardPayload();
+            const ofTblIt = ofTblPay && ofTblPay.items && ofTblPay.items[0];
+            const ofTblDoc = new DOMParser().parseFromString((ofTblIt && ofTblIt.html) || '', 'text/html');
+            const ofTableEl = ofTblDoc.querySelector('table');
+            const ofTableSt = ofStyleMap(ofTableEl && ofTableEl.getAttribute('style'));
+            const ofCols = Array.from(ofTblDoc.querySelectorAll('col')).map((c) => parseFloat(((/width\s*:\s*([\d.]+)px/.exec(c.getAttribute('style') || '') || [])[1]) || '0'));
+            const ofRowEls = Array.from(ofTblDoc.querySelectorAll('tr'));
+            const ofRowSt0 = ofStyleMap(ofRowEls[0] && ofRowEls[0].getAttribute('style'));
+            const ofCellEls = Array.from(ofTblDoc.querySelectorAll('td,th'));
+            const ofCellEl = ofCellEls[ofCellIdx] || ofCellEls[0];
+            const ofCellSt = ofStyleMap(ofCellEl && ofCellEl.getAttribute('style'));
+            const ofPadParts = String(ofCellSt['padding'] || '').split(/\s+/).map((x) => parseFloat(x) || 0);
+            const ofColsSum = ofCols.reduce((a, b) => a + b, 0);
+            const ofTblFsExp = Math.round(parseFloat(getComputedStyle(ofTbl).fontSize) * ofTblK * 0.75 * 10) / 10;
+            const ofCellFsExp = Math.round(ofCellSrcM.fs * ofCellK * 0.75 * 10) / 10;
+            const ofRow0 = ofTbl.querySelector('tr');
+            const ofRow0H = ofRow0 ? localBoxOf(ofTblSlide, ofRow0).h : 0;
+            const ofTblGeometryOk = !!ofTableEl
+              && ofTableSt['border-collapse'] === 'collapse' && ofTableSt['table-layout'] === 'fixed'
+              && ofTableSt['width'] === '100%'
+              && Math.abs(parseFloat(ofTableSt['font-size'] || '0') - ofTblFsExp) <= 0.11
+              && Math.abs(parseFloat(ofTableSt['line-height'] || '0') - lcClipLineHeightRatio(getComputedStyle(ofTbl))) <= 0.03
+              && ofCols.length >= 2 && ofRow0H > 0 && ofRel(ofColsSum, ofTableBox.w, 0.03)
+              && Math.abs(parseFloat(ofRowSt0['height'] || '0') - ofRow0H) <= 0.15;
+            t('clip: native table payload uses overlay px for table font/col widths/row heights (live computed, fixed 1.25x / flow 1x)',
+              ofTblGeometryOk,
+              JSON.stringify({ k: +ofTblK.toFixed(3), boxW: +ofTableBox.w.toFixed(1), cols: ofCols.map((x) => +x.toFixed(1)), sum: +ofColsSum.toFixed(1), rowH: ofRowSt0['height'], srcRowH: +ofRow0H.toFixed(2), tableStyle: ofTableEl && ofTableEl.getAttribute('style') }).slice(0, 380));
+            const ofCellStyleOk = !!ofCellEl
+              && Math.abs(parseFloat(ofCellSt['font-size'] || '0') - ofCellFsExp) <= 0.11
+              && Math.abs(parseFloat(ofCellSt['line-height'] || '0') - ofCellSrcM.lhRatio) <= 0.03
+              && ofCellSt['color'] === ofCellSrcM.color
+              && ofCellSt['background-color'] === ofCellSrcM.bg
+              && ofCellSt['text-align'] === ofCellSrcM.align
+              && (ofCellSrcM.weight < 600 || ofCellSt['font-weight'] === '700')
+              && ofCellSt['border-bottom'] && ofCellSt['border-bottom'] !== 'none' && ofCellSt['border-bottom'].includes(ofCellSrcM.borderColor)
+              && ofPadParts.length >= 2
+              && Math.abs(ofPadParts[0] - Math.round(ofCellSrcM.padT * ofCellK * 100) / 100) <= 0.08
+              && Math.abs(ofPadParts[1] - Math.round(ofCellSrcM.padL * ofCellK * 100) / 100) <= 0.08;
+            t('clip: native table live cell keeps font/lh/color/bg/align/weight/padding/border (not detached clone; no uniform #c2c8d0)',
+              ofCellStyleOk,
+              JSON.stringify({ expPt: ofCellFsExp, cellStyle: ofCellEl && ofCellEl.getAttribute('style'), src: ofCellSrcM }).slice(0, 420));
+            const ofTblStr = copyPayloadStrings(ofTblPay);
+            const ofTblB0 = ((slideStoreBySid(ofTblSid) || {}).blocks || []).length;
+            const ofTblAdded = await doPasteParts({ html: ofTblStr.html, plain: ofTblStr.plain, payload: ofTblPay });
+            await ofSleep(120);
+            const ofTblBs = (slideStoreBySid(ofTblSid) || {}).blocks || [];
+            const ofTblNewM = ofTblBs[ofTblBs.length - 1];
+            const ofTblElNew = ofTblNewM ? ofTblSlide.querySelector(`.edit-block[data-bid="${ofTblNewM.id}"]`) : null;
+            const ofTblRoot = ofTblElNew ? (ofTblElNew.querySelector(':scope > .eb-body')?.firstElementChild || ofTblElNew.querySelector(':scope > .eb-body')) : null;
+            const ofTblTgtMet = ofMetric(ofTblRoot);
+            const ofTgtRect = ofTblRoot ? ofTblRoot.getBoundingClientRect() : { width: 0, height: 0 };
+            const ofTgtCells = ofTblRoot ? Array.from(ofTblRoot.querySelectorAll('td,th')) : [];
+            const ofTgtCell = ofTgtCells[ofCellIdx] || ofTgtCells[0];
+            const ofTgtCellCs = ofTgtCell ? getComputedStyle(ofTgtCell) : null;
+            const ofTgtCellR = ofTgtCell ? ofTgtCell.getBoundingClientRect() : { width: 0 };
+            const ofTgtCellSc = (ofTgtCell && ofTgtCellR.width > 0.5 && ofTgtCell.offsetWidth > 0.5) ? ofTgtCellR.width / ofTgtCell.offsetWidth : 1;
+            const ofTgtCellM = ofTgtCell ? {
+              screenFs: +((parseFloat(ofTgtCellCs.fontSize) || 0) * ofTgtCellSc).toFixed(2),
+              lhRatio: lcClipLineHeightRatio(ofTgtCellCs), align: ofTgtCellCs.textAlign, bg: ofTgtCellCs.backgroundColor,
+              padLScr: +((parseFloat(ofTgtCellCs.paddingLeft) || 0) * ofTgtCellSc).toFixed(2),
+              padTScr: +((parseFloat(ofTgtCellCs.paddingTop) || 0) * ofTgtCellSc).toFixed(2),
+            } : {};
+            const ofTblPasteOk = ofTblAdded === 1 && ofTblBs.length === ofTblB0 + 1 && !!ofTblRoot
+              && ofRel(ofTblTgtMet.screenFs, ofTblSrcMet.screenFs, 0.07)
+              && Math.abs(ofTblTgtMet.lhRatio - ofTblSrcMet.lhRatio) <= 0.04
+              && ofRel(ofTgtRect.width, ofTblRectSrc.width, 0.07)
+              && ofRel(ofTgtRect.height, ofTblRectSrc.height, 0.10);
+            t('clip: native table same-deck paste preserves table screen font/lh/width/height (±7/±10%)',
+              ofTblPasteOk,
+              JSON.stringify({ src: { fs: ofTblSrcMet.screenFs, lh: ofTblSrcMet.lhRatio, w: +ofTblRectSrc.width.toFixed(1), h: +ofTblRectSrc.height.toFixed(1) }, got: { fs: ofTblTgtMet.screenFs, lh: ofTblTgtMet.lhRatio, w: +ofTgtRect.width.toFixed(1), h: +ofTgtRect.height.toFixed(1) }, added: ofTblAdded }).slice(0, 380));
+            const ofTblCellPasteOk = ofRel(ofTgtCellM.screenFs, ofCellSrcM.screenFs, 0.06)
+              && Math.abs(ofTgtCellM.lhRatio - ofCellSrcM.lhRatio) <= 0.04
+              && ofTgtCellM.align === ofCellSrcM.align && ofTgtCellM.bg === ofCellSrcM.bg
+              && ofRel(ofTgtCellM.padLScr, ofCellSrcM.padLScr, 0.12) && ofRel(ofTgtCellM.padTScr, ofCellSrcM.padTScr, 0.12);
+            t('clip: native table pasted cell preserves screen font/lh/align/bg/padding (±12%)',
+              ofTblCellPasteOk,
+              JSON.stringify({ src: ofCellSrcM, got: ofTgtCellM }).slice(0, 380));
+            undo(); await ofSleep(120);
+            const ofTblUndoOk = ((slideStoreBySid(ofTblSid) || {}).blocks || []).length === ofTblB0;
+            t('clip: native table object paste single undo restores blocks', ofTblUndoOk, `b0=${ofTblB0} now=${(((slideStoreBySid(ofTblSid) || {}).blocks) || []).length}`);
+            // legacy nativeTableToCleanHtml + Office export must stay byte-compatible (old default table CSS)
+            const ofLegacy = nativeTableToCleanHtml(ofTbl);
+            const ofLegacyDoc = new DOMParser().parseFromString(ofLegacy, 'text/html');
+            const ofLegacyTd = ofLegacyDoc.querySelector('td');
+            const ofLegacySt = ofStyleMap(ofLegacyTd && ofLegacyTd.getAttribute('style'));
+            const ofLegacyTableSt = ofStyleMap(ofLegacyDoc.querySelector('table') && ofLegacyDoc.querySelector('table').getAttribute('style'));
+            const ofLegacyOk = ofLegacySt['border'] === '1px solid #c2c8d0' && ofLegacySt['padding'] === '5px 9px'
+              && ofLegacySt['line-height'] === '1.3' && ofLegacyTableSt['line-height'] === '1.3'
+              && !ofLegacy.includes('text-align:right') && !ofLegacy.includes('background-color:rgb(238, 229, 242)');
+            const ofOffice = buildOfficeSlideHtml(ofTblSlide) || '';
+            const ofOfficeDoc = new DOMParser().parseFromString(ofOffice, 'text/html');
+            const ofOfficeTd = ofOfficeDoc.querySelector('td');
+            const ofOfficeTdSt = ofStyleMap(ofOfficeTd && ofOfficeTd.getAttribute('style'));
+            const ofOfficeOk = !ofOfficeDoc.querySelector('table') || (ofOfficeTdSt['border'] === '1px solid #c2c8d0' && ofOfficeTdSt['padding'] === '5px 9px' && ofOfficeTdSt['line-height'] === '1.3');
+            t('clip: legacy nativeTableToCleanHtml + Office table export output stays unchanged (old default table CSS, no live-cell overrides)',
+              ofLegacyOk && ofOfficeOk, JSON.stringify({ legacyTd: ofLegacySt, officeTd: ofOfficeTdSt, legacy: ofLegacy.slice(0, 180) }).slice(0, 360));
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (ofTblTemp && ofTbl && ofTbl.parentNode) ofTbl.remove();
+          }
+          try { showSlide(ofPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+        } catch (e) { t('clip: object fidelity selftest block', false, String(e && e.stack || e)); }
 
         // --- chooser keyboard / anti-stacking (DOM level, normal + PPTX paths) ---
         {
