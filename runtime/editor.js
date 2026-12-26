@@ -4562,7 +4562,15 @@ function parseLcClipMarker(html) {
   } catch (_) { return null; }
 }
 const CLIP_STYLE_PROPS = new Set(['color', 'background-color', 'font-weight', 'font-style', 'font-family', 'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-align']);
-function cleanInlineCss(styleText, keepFontSize) {
+// Safe pure-CSS background values for Office free-block export: solid #hex / rgb() / rgba() and
+// linear-/radial-gradient(...); rejects url(), quotes, backslashes, braces/angle brackets.
+function lcSafeInlineBackground(v) {
+  if (!v || /url\s*\(|["'\\]|[{}<>]|expression\s*\(|javascript:/i.test(v)) return false;
+  if (/^#[0-9a-f]{3,8}$/i.test(v)) return true;
+  if (/^(?:rgb|rgba)\([0-9.,%\s/+\-]+\)$/i.test(v)) return true;
+  return /^(?:linear|radial)-gradient\([^;]*\)$/i.test(v);
+}
+function cleanInlineCss(styleText, keepFontSize, allowBackground) {
   if (!styleText) return '';
   const out = [];
   String(styleText).split(';').forEach((decl) => {
@@ -4577,6 +4585,8 @@ function cleanInlineCss(styleText, keepFontSize) {
       else if (/px$/i.test(v)) { const px = parseFloat(v); if (px < 8 || px > 96) return; }
       else if (/^(xx-small|x-small|small|medium|large|x-large|smaller|larger)$/i.test(v)) { /* keep */ }
       else return;
+      out.push(k + ':' + v);
+    } else if (k === 'background' && allowBackground && lcSafeInlineBackground(v)) {
       out.push(k + ':' + v);
     } else if (CLIP_STYLE_PROPS.has(k)) {
       out.push(k + ':' + v);
@@ -4723,11 +4733,11 @@ function nativeTableToCleanHtml(tbl) {
   });
   return `<table style="border-collapse:collapse;font-size:${fsPt}pt;line-height:1.3;">${clone.innerHTML}</table>`;
 }
-function cleanInlineCssHtml(innerHtml) {
+function cleanInlineCssHtml(innerHtml, keepFontSize, allowBackground) {
   try {
     const d = new DOMParser().parseFromString(`<div>${innerHtml}</div>`, 'text/html');
     d.querySelectorAll('*').forEach((el) => {
-      const st = cleanInlineCss(el.getAttribute('style') || '', false);
+      const st = cleanInlineCss(el.getAttribute('style') || '', !!keepFontSize, !!allowBackground);
       if (st) el.setAttribute('style', st); else el.removeAttribute('style');
       Array.from(el.attributes).forEach((a) => { if (a.name.startsWith('data-') || a.name === 'id' || a.name === 'class') el.removeAttribute(a.name); });
     });
@@ -5756,7 +5766,7 @@ function buildOfficeSlideHtml(slide) {
       if (r.w < 1 || r.h < 1) return;
       let inner = '', fullH = false;
       if (m.type === 'image') { inner = m.src ? `<img src="${escapeHtml(m.src)}" style="width:100%;height:100%;object-fit:fill;">` : ''; fullH = true; }
-      else { const b = document.createElement('div'); b.innerHTML = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || ''); inner = cleanInlineCssHtml(b.innerHTML); }
+      else { const b = document.createElement('div'); b.innerHTML = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || ''); inner = cleanInlineCssHtml(b.innerHTML, false, true); }
       const bcs = getComputedStyle(el.querySelector('.eb-body') || el);
       const bRot = lcBlockRot(m.rot);
       const bFlipH = lcBlockFlipH(m), bFlipV = lcBlockFlipV(m);
@@ -5791,9 +5801,15 @@ function buildOfficeSlideHtml(slide) {
       }
       boxes.push(`<div style="${boxStyle}${extra}">${inner}</div>`);
     });
-    let bg = '#ffffff';
-    try { const bcs = getComputedStyle(canvasEl); if (bcs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)/.test(bcs.backgroundColor)) bg = bcs.backgroundColor; } catch (_) {}
-    return `<div style="position:relative;width:960pt;height:540pt;overflow:hidden;background-color:${bg};margin:0;padding:0;">${boxes.join('')}</div>`;
+    let bg = '#ffffff', bgImg = '';
+    try {
+      const bcs = getComputedStyle(canvasEl);
+      if (bcs.backgroundColor && !/rgba\(0,\s*0,\s*0,\s*0\)/.test(bcs.backgroundColor)) bg = bcs.backgroundColor;
+      const bi = bcs.backgroundImage || '';
+      if (/gradient\(/.test(bi) && !/["\\]/.test(bi) && !/url\s*\(/i.test(bi)) bgImg = bi;
+    } catch (_) {}
+    const wrapBg = bgImg ? `background-color:${bg};background-image:${bgImg};` : `background-color:${bg};`;
+    return `<div style="position:relative;width:960pt;height:540pt;overflow:hidden;${wrapBg}margin:0;padding:0;">${boxes.join('')}</div>`;
   } catch (_) { return ''; }
 }
 
@@ -6315,29 +6331,45 @@ function lcPptxThemeColors(xmlText) {
   return out;
 }
 const LC_PPTX_NAMED_COLORS = { black: '#000000', white: '#FFFFFF', red: '#FF0000', green: '#008000', blue: '#0000FF', yellow: '#FFFF00', gray: '#808080', grey: '#808080', orange: '#FFA500', purple: '#800080', cyan: '#00FFFF', magenta: '#FF00FF' };
-function lcPptxColorFromFill(fillEl, theme) {
+function lcPptxColorFromFill(fillEl, theme, withAlpha) {
   if (!fillEl || !fillEl.children) return '';
+  const finish = (hex, node, isSrgb) => {
+    if (!hex) return '';
+    const alphas = node && node.getElementsByTagNameNS ? node.getElementsByTagNameNS('*', 'alpha') : [];
+    if (!withAlpha) {
+      // Legacy non-gradient callers: only srgbClr used to drop alpha < 5000; keep that contract.
+      if (isSrgb && alphas.length && parseFloat(alphas[0].getAttribute('val') || '100000') < 5000) return '';
+      return hex;
+    }
+    let a = 100000;
+    if (alphas.length) {
+      const raw = parseFloat(alphas[0].getAttribute('val') || '100000');
+      if (isFinite(raw)) a = Math.max(0, Math.min(100000, raw));
+    }
+    if (a < 5000) return '';
+    if (a >= 100000 || !/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    const af = Math.round((a / 100000) * 1000) / 1000;
+    return `rgba(${r}, ${g}, ${b}, ${af})`;
+  };
   for (const c of Array.from(fillEl.children)) {
     if (c.localName === 'srgbClr') {
       const v = (c.getAttribute('val') || '').trim();
-      const alphas = c.getElementsByTagNameNS('*', 'alpha');
-      if (alphas.length && parseFloat(alphas[0].getAttribute('val') || '100000') < 5000) return '';
-      if (/^[0-9a-f]{6}$/i.test(v)) return '#' + v.toUpperCase();
-      return '';
+      if (/^[0-9a-f]{6}$/i.test(v)) return finish('#' + v.toUpperCase(), c, true);
+      return finish('', c, true);
     }
     if (c.localName === 'schemeClr') {
       const v = (c.getAttribute('val') || '').trim();
       const m = theme && (theme[v] || theme[{ bg1: 'lt1', tx1: 'dk1', bg2: 'lt2', tx2: 'dk2' }[v]]);
-      return m || '';
+      return finish(m || '', c, false);
     }
     if (c.localName === 'sysClr') {
       const v = c.getAttribute('lastClr') || c.getAttribute('val') || '';
-      if (/^[0-9a-f]{6}$/i.test(v)) return '#' + v.toUpperCase();
-      return '';
+      return finish(/^[0-9a-f]{6}$/i.test(v) ? '#' + v.toUpperCase() : '', c, false);
     }
     if (c.localName === 'prstClr') {
       const v = (c.getAttribute('val') || '').toLowerCase();
-      return LC_PPTX_NAMED_COLORS[v] || '';
+      return finish(LC_PPTX_NAMED_COLORS[v] || '', c, false);
     }
   }
   return '';
@@ -6598,10 +6630,38 @@ function lcPptxGeomParse(spPr) {
   if (LC_PPTX_CLIP_PRESETS.indexOf(prst) >= 0) return { prst };
   return null; // rect / unknown presets → no geom (plain rectangle)
 }
-// Linear gradient fill (a:gradFill). Angle: a:lin@ang is 1/60000 deg; CSS deg = (ang/60000 + 90) mod 360
-// (missing a:lin → 90deg). Radial a:path is approximated by the first→last colours at 90deg.
-// Returns { css, solid } (css = 'linear-gradient(<deg>deg, <c> <p>%, ...)' for >=2 valid stops,
-// solid = single-colour fallback for 1 stop) or null when no valid stop remains.
+// Gradient fill (a:gradFill). Stops resolve srgbClr/schemeClr/sysClr/prstClr with alpha:
+// alpha < 5000 skipped; alpha 100000 → #RRGGBB; otherwise rgba(R, G, B, A) with A rounded to 3 decimals.
+// Linear: a:lin@ang is 1/60000 deg; CSS deg = (ang/60000 + 90) mod 360 (missing a:lin → 90deg).
+// Radial a:path path="circle"|"rect": center from a:fillToRect l/t/r/b (0..100000 or "N%", missing=0,
+// invalid/out-of-range → whole rect falls back to 50% 50%): cx=(l+1-r)/2, cy=(t+1-b)/2, 2-decimal %.
+// path="shape"/missing/unknown path → full-stop 90deg linear-gradient fallback.
+// Returns { css, solid } (css = gradient(<deg>deg|circle at ...|ellipse farthest-side at ..., <all stops>)
+// for >=2 valid stops, solid = single-colour fallback for 1 stop) or null when no valid stop remains.
+function lcPptxGradFillRectVal(raw) {
+  if (raw == null) return 0;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const pm = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(s);
+  if (pm) {
+    const n = parseFloat(pm[1]);
+    return isFinite(n) && n >= 0 && n <= 100 ? n / 100 : null;
+  }
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s)) return null;
+  const n = parseFloat(s);
+  return isFinite(n) && n >= 0 && n <= 100000 ? n / 100000 : null;
+}
+function lcPptxGradFillCenter(pathEl, kids) {
+  const ftr = (pathEl && pathEl.getElementsByTagNameNS && pathEl.getElementsByTagNameNS('*', 'fillToRect')[0])
+    || (kids || []).find((c) => c.localName === 'fillToRect');
+  if (!ftr) return [50, 50];
+  const vals = ['l', 't', 'r', 'b'].map((k) => lcPptxGradFillRectVal(ftr.getAttribute(k)));
+  if (vals.some((v) => v == null)) return [50, 50];
+  const cx = (vals[0] + 1 - vals[2]) / 2;
+  const cy = (vals[1] + 1 - vals[3]) / 2;
+  const fmt = (v) => String(Math.round(v * 10000) / 100 + 0);
+  return [fmt(cx), fmt(cy)];
+}
 function lcPptxGradFillParse(gradFill, theme) {
   if (!gradFill) return null;
   const kids = Array.from(gradFill.children || []);
@@ -6610,7 +6670,7 @@ function lcPptxGradFillParse(gradFill, theme) {
   if (gsLst) {
     for (const gs of Array.from(gsLst.children || [])) {
       if (gs.localName !== 'gs') continue;
-      const col = lcPptxColorFromFill(gs, theme); // alpha < 5000 (transparent) → '' → skipped
+      const col = lcPptxColorFromFill(gs, theme, true); // alpha < 5000 (transparent) → '' → skipped
       if (!col) continue;
       let pos = parseFloat(gs.getAttribute('pos') || '0');
       if (!isFinite(pos)) pos = 0;
@@ -6623,17 +6683,27 @@ function lcPptxGradFillParse(gradFill, theme) {
   stops.sort((a, b) => (a.p - b.p) || (a.i - b.i));
   const lin = kids.find((c) => c.localName === 'lin');
   const path = kids.find((c) => c.localName === 'path');
-  let list = stops, deg = 90;
+  const pct = (p) => (Math.round(p / 10) / 100) + '%';
+  const stopText = (list) => list.map((s) => `${s.c} ${pct(s.p)}`).join(', ');
+  let css = '';
   if (lin) {
     const ang = parseFloat(lin.getAttribute('ang') || '0') || 0;
     let d = (ang / 60000 + 90) % 360;
     if (d < 0) d += 360;
-    deg = Math.round(d * 100) / 100;
+    const deg = Math.round(d * 100) / 100;
+    css = `linear-gradient(${deg}deg, ${stopText(stops)})`;
   } else if (path) {
-    list = [{ c: stops[0].c, p: 0 }, { c: stops[stops.length - 1].c, p: 100000 }];
+    const ptype = (path.getAttribute('path') || '').trim().toLowerCase();
+    if (ptype === 'circle' || ptype === 'rect') {
+      const [cx, cy] = lcPptxGradFillCenter(path, kids);
+      const shape = ptype === 'circle' ? 'circle' : 'ellipse farthest-side';
+      css = `radial-gradient(${shape} at ${cx}% ${cy}%, ${stopText(stops)})`;
+    } else {
+      css = `linear-gradient(90deg, ${stopText(stops)})`;
+    }
+  } else {
+    css = `linear-gradient(90deg, ${stopText(stops)})`;
   }
-  const pct = (p) => (Math.round(p / 10) / 100) + '%';
-  const css = `linear-gradient(${deg}deg, ${list.map((s) => `${s.c} ${pct(s.p)}`).join(', ')})`;
   return { css, solid: '' };
 }
 // Natural pixel size of a data-URL image (PNG/JPEG/GIF/WebP) via Image() decode; null on failure.
@@ -8607,7 +8677,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         }
 
         // — PPTX preset clip-path geometry + a:gradFill (sorted stops, angle 0/90/270, schemeClr,
-        //   single-stop fallback, transparent stops skipped, radial a:path approx) —
+        //   single-stop fallback, transparent stops skipped, radial a:path circle at 50% 50%) —
         try {
           const ggXf = (x, y, w, h) => `<a:xfrm><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
           const ggGeom = (k, adj) => k === 'roundRect' && adj != null
@@ -8707,15 +8777,16 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const ggG24 = ggFillOf('linear-gradient(0deg, #00FF00 0%, #FF0000 60%)');
           const ggG25 = ggFillOf('#445566');
           const ggG26 = ggFillOf('linear-gradient(90deg, #ABCDEF 0%, #123456 100%)');
-          const ggG30 = ggFillOf('linear-gradient(90deg, #112233 0%, #998877 100%)');
+          const ggG30 = ggFillOf('radial-gradient(circle at 50% 50%, #112233 0%, #FFFFFF 50%, #998877 100%)');
           const ggG31 = ggFillOf('#22AA66');
           t('clip: slide background gradFill sorts stops and maps ang=90° → 180deg linear-gradient',
             ggS0.bg === 'linear-gradient(180deg, #AABBCC 0%, #112233 100%)', String(ggS0.bg));
-          t('clip: gradFill stops sort, schemeClr resolves, ang 90°/270°/0° → 180deg/0deg/90deg, single-stop falls back to solid',
+          t('clip: gradFill stops sort, schemeClr resolves, ang 90°/270°/0° → 180deg/0deg/90deg, single-stop falls back to solid; radial circle keeps all stops',
             ggG23.bg === 'linear-gradient(180deg, #4472C4 0%, #223344 100%)'
               && !!ggG24.bg && !!ggG25.bg && !!ggG26.bg && !!ggG30.bg && !!ggG31.bg
+              && ggG30.bg === 'radial-gradient(circle at 50% 50%, #112233 0%, #FFFFFF 50%, #998877 100%)'
               && ggFills.filter((x) => x.bg === '#445566').length === 1
-              && !ggFills.some((x) => /#FFFFFF/.test(x.bg || '') && /#998877/.test(x.bg || '')),
+              && !ggFills.some((x) => x.bg === 'linear-gradient(90deg, #112233 0%, #998877 100%)'),
             JSON.stringify([ggG23.bg, ggG24.bg, ggG26.bg, ggG30.bg]));
           const ggT27 = ggTexts.find((x) => x.text === '渐变底') || {};
           const ggT28 = ggTexts.find((x) => x.text === '纯色底') || {};
@@ -8772,6 +8843,207 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: one undo removes the pasted grad/clip fixture page', liveSlides().length === npGG, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: grad/clip fixture selftest block', false, String(e)); }
+
+        // — PPTX gradFill fidelity: alpha color stops (srgb/scheme/sys/prst, threshold/rounding/single-stop
+        //   fallback), true radial circle/rect with a:fillToRect center/fallback, path=shape/missing/unknown
+        //   full-stop 90deg fallback, pasted model DOM / object copy / Office HTML / whole-slide wrapper —
+        try {
+          const agXf = (x, y, w, h) => `<a:xfrm><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const agSp = (id, fill, txt, geom) => {
+            const i = id - 2;
+            const x = 10 + (i % 8) * 110, y = 20 + Math.floor(i / 8) * 70;
+            return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="AG${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${agXf(x, y, 100, 50)}<a:prstGeom prst="${geom || 'rect'}"><a:avLst/></a:prstGeom>${fill}</p:spPr>${txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"/><a:t>${txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          };
+          const agGs = (pos, body) => `<a:gs pos="${pos}">${body}</a:gs>`;
+          const agGrad = (stops, tail) => `<a:gradFill><a:gsLst>${stops}</a:gsLst>${tail || ''}</a:gradFill>`;
+          const agLin = (ang) => `<a:lin ang="${ang}" scaled="1"/>`;
+          const agSolid = (c) => `<a:solidFill><a:srgbClr val="${c}"/></a:solidFill>`;
+          const agA = (hex, a) => `<a:srgbClr val="${hex}">${a == null ? '' : `<a:alpha val="${a}"/>`}</a:srgbClr>`;
+          const agSA = (name, a) => `<a:schemeClr val="${name}">${a == null ? '' : `<a:alpha val="${a}"/>`}</a:schemeClr>`;
+          const agPath = (pt, ftr) => `<a:path${pt == null ? '' : ` path="${pt}"`}>${ftr || ''}</a:path>`;
+          const agRect = (l, t, r, b) => `<a:fillToRect${l == null ? '' : ` l="${l}"`}${t == null ? '' : ` t="${t}"`}${r == null ? '' : ` r="${r}"`}${b == null ? '' : ` b="${b}"`}/>`;
+          const agBg = '<p:bg><p:bgPr>' + agGrad(
+            agGs(0, agA('FF0000', 50000)) + agGs(100000, '<a:srgbClr val="0000FF"/>'),
+            agPath('circle', agRect(50000, 50000, 50000, 50000))) + '</p:bgPr></p:bg>';
+          const agSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld>' + agBg + '<p:spTree>'
+            + agSp(2, agGrad(agGs(100000, '<a:srgbClr val="0000FF"/>') + agGs(0, agA('FF0000', 50000)), agLin(0)))
+            + agSp(3, agGrad(agGs(0, agSA('accent1', 25000)) + agGs(100000, agSA('accent2', 60000)), agLin(0)))
+            + agSp(4, agGrad(agGs(0, '<a:sysClr val="windowText" lastClr="112233"><a:alpha val="5000"/></a:sysClr>') + agGs(50000, '<a:prstClr val="red"><a:alpha val="75000"/></a:prstClr>') + agGs(100000, agA('FFFFFF', 100000)), agLin(0)))
+            + agSp(5, agGrad(agGs(0, agSA('accent1', 4999)) + agGs(50000, agA('ABCDEF', 1000)) + agGs(100000, '<a:srgbClr val="123456"/>'), agLin(0)))
+            + agSp(6, agGrad(agGs(0, agA('FF0000', 50000)), agLin(0)))
+            + agSp(7, agGrad(agGs(0, '<a:srgbClr val="112233"/>') + agGs(50000, agA('FFFFFF', 50000)) + agGs(100000, '<a:srgbClr val="998877"/>'), agPath('circle')))
+            + agSp(8, agGrad(agGs(0, '<a:srgbClr val="FF00FF"/>') + agGs(100000, '<a:srgbClr val="00FFFF"/>'), agPath('circle', agRect(0, 0, 100000, 100000))))
+            + agSp(9, agGrad(agGs(0, '<a:srgbClr val="111111"/>') + agGs(25000, '<a:srgbClr val="222222"/>') + agGs(100000, '<a:srgbClr val="333333"/>'), agPath('rect', agRect(25000, 50000, 25000, 0))))
+            + agSp(10, agGrad(agGs(0, '<a:srgbClr val="AABBCC"/>') + agGs(100000, '<a:srgbClr val="DDEEFF"/>'), agPath('circle', agRect('25%', '10%', '75%', '90%'))))
+            + agSp(11, agGrad(agGs(0, '<a:srgbClr val="123ABC"/>') + agGs(100000, '<a:srgbClr val="DEF456"/>'), agPath('circle', agRect('-10', 'abc', '200000', '50%'))))
+            + agSp(12, agGrad(agGs(0, agA('AA0000', 50000)) + agGs(50000, '<a:srgbClr val="00BB00"/>') + agGs(100000, '<a:srgbClr val="0000CC"/>'), agPath('shape', agRect(0, 0, 0, 0))))
+            + agSp(13, agGrad(agGs(0, '<a:srgbClr val="101010"/>') + agGs(50000, '<a:srgbClr val="202020"/>') + agGs(100000, '<a:srgbClr val="303030"/>'), agPath(null)))
+            + agSp(14, agGrad(agGs(0, '<a:srgbClr val="404040"/>') + agGs(50000, '<a:srgbClr val="505050"/>') + agGs(100000, '<a:srgbClr val="606060"/>'), agPath('weird')))
+            + agSp(15, agGrad(agGs(0, agA('112233', 50000)), agPath('circle')))
+            + agSp(16, agSolid('2E7D32') + agGrad(agGs(0, '<a:srgbClr val="FF0000"/>') + agGs(100000, '<a:srgbClr val="0000FF"/>'), agPath('circle')))
+            + agSp(17, agGrad(agGs(0, agA('FF0000', 50000)) + agGs(100000, '<a:srgbClr val="0000FF"/>'), agPath('rect', agRect(0, 0, 50000, 50000))), '径向半透文字')
+            + agSp(18, agGrad(agGs(0, agA('FF0000', 50000)) + agGs(100000, '<a:srgbClr val="0000FF"/>'), agPath('circle', agRect(50000, 50000, 50000, 50000))), '', 'ellipse')
+            + agSp(19, agGrad(agGs(0, agA('FF0000', 50000)) + agGs(100000, '<a:srgbClr val="0000FF"/>'), agLin(0)), '线性半透文字')
+            + agSp(20, agGrad(agGs(0, '<a:srgbClr val="AA0000"/>') + agGs(100000, '<a:srgbClr val="00AA00"/>'), agLin(0) + agPath('circle')))
+            + agSp(21, agGrad(agGs(0, '<a:srgbClr val="102030"/>') + agGs(100000, '<a:srgbClr val="304050"/>'), agPath('circle', agRect(0, null, 100000, null))))
+            + agSp(22, agGrad(agGs(0, '<a:srgbClr val="506070"/>') + agGs(100000, '<a:srgbClr val="8090A0"/>'), agPath('circle', agRect('50000', '0', '0', '100000'))))
+            + agSp(23, agGrad(agGs(0, '<a:srgbClr val="708090"/>') + agGs(100000, '<a:srgbClr val="A0B0C0"/>'), agPath('circle', agRect('0', '0', '66667', '33333'))))
+            + '</p:spTree></p:cSld></p:sld>';
+          const agPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const agPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const agSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>';
+          const agTheme = '<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements><a:clrScheme name="T"><a:dk1><a:srgbClr val="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2></a:clrScheme></a:themeElements></a:theme>';
+          const agPptx = zipStore([
+            ['ppt/presentation.xml', agPres], ['ppt/_rels/presentation.xml.rels', agPresRels],
+            ['ppt/slides/slide1.xml', agSlide], ['ppt/slides/_rels/slide1.xml.rels', agSlideRels],
+            ['ppt/theme/theme1.xml', agTheme],
+          ]);
+          const agParsed = await parsePptxBytes(agPptx);
+          const agS0 = agParsed.slides[0] || {};
+          const agShapes = agS0.shapes || [];
+          const agFills = agShapes.filter((x) => x.kind === 'fill');
+          const agTexts = agShapes.filter((x) => x.kind === 'text');
+          const agBgOf = (bg) => agFills.find((x) => x.bg === bg) || {};
+          const agT17 = agTexts.find((x) => x.text === '径向半透文字') || {};
+          const agT19 = agTexts.find((x) => x.text === '线性半透文字') || {};
+          const AG_EXP = {
+            s2: 'linear-gradient(90deg, rgba(255, 0, 0, 0.5) 0%, #0000FF 100%)',
+            s3: 'linear-gradient(90deg, rgba(68, 114, 196, 0.25) 0%, rgba(237, 125, 49, 0.6) 100%)',
+            s4: 'linear-gradient(90deg, rgba(17, 34, 51, 0.05) 0%, rgba(255, 0, 0, 0.75) 50%, #FFFFFF 100%)',
+            s5: '#123456',
+            s6: 'rgba(255, 0, 0, 0.5)',
+            s7: 'radial-gradient(circle at 50% 50%, #112233 0%, rgba(255, 255, 255, 0.5) 50%, #998877 100%)',
+            s8: 'radial-gradient(circle at 0% 0%, #FF00FF 0%, #00FFFF 100%)',
+            s9: 'radial-gradient(ellipse farthest-side at 50% 75%, #111111 0%, #222222 25%, #333333 100%)',
+            s10: 'radial-gradient(circle at 25% 10%, #AABBCC 0%, #DDEEFF 100%)',
+            s11: 'radial-gradient(circle at 50% 50%, #123ABC 0%, #DEF456 100%)',
+            s12: 'linear-gradient(90deg, rgba(170, 0, 0, 0.5) 0%, #00BB00 50%, #0000CC 100%)',
+            s13: 'linear-gradient(90deg, #101010 0%, #202020 50%, #303030 100%)',
+            s14: 'linear-gradient(90deg, #404040 0%, #505050 50%, #606060 100%)',
+            s15: 'rgba(17, 34, 51, 0.5)',
+            s16: '#2E7D32',
+            s17: 'radial-gradient(ellipse farthest-side at 25% 25%, rgba(255, 0, 0, 0.5) 0%, #0000FF 100%)',
+            s18: 'radial-gradient(circle at 50% 50%, rgba(255, 0, 0, 0.5) 0%, #0000FF 100%)',
+            s19: 'linear-gradient(90deg, rgba(255, 0, 0, 0.5) 0%, #0000FF 100%)',
+            s20: 'linear-gradient(90deg, #AA0000 0%, #00AA00 100%)',
+            s21: 'radial-gradient(circle at 0% 50%, #102030 0%, #304050 100%)',
+            s22: 'radial-gradient(circle at 75% 0%, #506070 0%, #8090A0 100%)',
+            s23: 'radial-gradient(circle at 16.67% 33.33%, #708090 0%, #A0B0C0 100%)',
+            page: 'radial-gradient(circle at 50% 50%, rgba(255, 0, 0, 0.5) 0%, #0000FF 100%)',
+          };
+          const agAlphaOk = agS0.bg === AG_EXP.page
+            && agShapes.length === 22 && agFills.length === 20 && agTexts.length === 2
+            && Object.keys(AG_EXP).filter((k) => /^s(2|3|4|5|6)$/.test(k)).every((k) => !!agBgOf(AG_EXP[k]).bg)
+            && agT17.bg === AG_EXP.s17 && agT19.bg === AG_EXP.s19
+            && Object.keys(AG_EXP).filter((k) => /^s(1[5-9]|2[0-3])$/.test(k)).every((k) => {
+              if (k === 's16') return !!agBgOf(AG_EXP[k]).bg;
+              if (k === 's17') return !!agT17.bg;
+              if (k === 's19') return !!agT19.bg;
+              return !!agBgOf(AG_EXP[k]).bg;
+            });
+          t('clip: gradFill alpha stops — rgba(R, G, B, A) 3-decimal trimmed for srgb/scheme/sys/prst (≥5000), #hex at 100000, <5000 skipped, single-stop rgba fallback; radial/fallback/lin-priority/page bg exact',
+            agAlphaOk,
+            JSON.stringify({ n: agShapes.length, f: agFills.length, t: agTexts.length, got: agShapes.map((x) => x.bg || x.text) }).slice(0, 1000));
+          t('clip: gradFill circle/rect radial — all stops kept, fillToRect numeric/percent/partial/invalid/default centers, shape/missing/unknown path 90deg full-stop fallback',
+            !agFills.some((x) => !x.bg) && agT17.bg === AG_EXP.s17 && agT19.bg === AG_EXP.s19
+              && agFills.filter((x) => /^radial-gradient\(/.test(x.bg || '')).length === 9
+              && agFills.filter((x) => /^linear-gradient\(/.test(x.bg || '')).length === 7,
+            JSON.stringify({ radial: agFills.filter((x) => /^radial-gradient\(/.test(x.bg || '')).map((x) => x.bg), linear: agFills.filter((x) => /^linear-gradient\(/.test(x.bg || '')).map((x) => x.bg) }).slice(0, 900));
+          const npAG = liveSlides().length;
+          const sidAG = await pastePptxSlideAsNewSlide(agParsed, 0);
+          const agBlocks = sidAG ? (slideStoreBySid(sidAG).blocks || []) : [];
+          const agEl = liveSlides().find((s) => sidOf(s) === sidAG);
+          const agHas = (re) => agBlocks.some((b) => re.test(b.content || ''));
+          const agBgBlock = (bg, geomCss) => agBlocks.some((b) => (b.content || '') === `<div style="width:100%;height:100%;background:${bg};${geomCss || 'border-radius:2px'}"></div>`);
+          const agPasteChecks = {
+            n: agBlocks.length === 22 && liveSlides().length === npAG + 1 && !!agEl,
+            s2: agBgBlock(AG_EXP.s2), s6: agBgBlock(AG_EXP.s6), s15: agBgBlock(AG_EXP.s15),
+            s7: agBgBlock(AG_EXP.s7), s9: agBgBlock(AG_EXP.s9), s12: agBgBlock(AG_EXP.s12),
+            s18: agBgBlock(AG_EXP.s18, 'border-radius:50%;'),
+            t17: agHas(new RegExp(';background:' + AG_EXP.s17.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ';text-align:left;">径向半透文字')),
+            t19: agHas(new RegExp(';background:' + AG_EXP.s19.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ';text-align:left;">线性半透文字')),
+          };
+          const agPasteOk = Object.keys(agPasteChecks).every((k) => agPasteChecks[k]);
+          t('clip: pasted gradFill alpha/radial fills and text shapes keep exact rgba/radial CSS + ellipse geometry; 22 blocks',
+            agPasteOk, `blocks=${agBlocks.length} pages=${liveSlides().length} checks=${JSON.stringify(agPasteChecks)}`);
+          let agDomOk = false;
+          let agDomDbg = {};
+          if (agEl) {
+            try {
+              const cvAG = agEl.querySelector('.stage-canvas') || agEl;
+              const bgI = getComputedStyle(cvAG).backgroundImage || '';
+              const bgS = cvAG.style.background || cvAG.style.backgroundImage || '';
+              const tB = agBlocks.find((b) => /径向半透文字/.test(b.content || '')) || {};
+              const tE = tB.id ? agEl.querySelector(`.edit-block[data-bid="${tB.id}"]`) : null;
+              const tBgEl = tE ? (tE.querySelector('div[style*="radial-gradient"]') || tE) : null;
+              const tBgI = tBgEl ? getComputedStyle(tBgEl).backgroundImage || '' : '';
+              agDomOk = /radial-gradient\(circle/.test(bgI) && /rgba\(255, 0, 0, 0\.5\)/.test(bgI)
+                && /radial-gradient\(/.test(tBgI) && /25% 25%/.test(tBgI) && /rgba\(255, 0, 0, 0\.5\)/.test(tBgI)
+                && /radial-gradient\(circle/.test(bgS);
+              agDomDbg = { bgI: bgI.slice(0, 160), bgS: bgS.slice(0, 160), tE: !!tE, tBgI: tBgI.slice(0, 160) };
+            } catch (_) {}
+          }
+          t('clip: pasted radial+rgba page background and text shape background resolve in DOM (no escaping/attribute break)', agDomOk, JSON.stringify(agDomDbg).slice(0, 360));
+          let agCopyOk = false, agOffOk = false, agPlainOk = false, agSlideStrOk = false;
+          let agDbg = {};
+          if (agEl) {
+            clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+            const agTB = agBlocks.find((b) => /径向半透文字/.test(b.content || '')) || {};
+            const agTE = agTB.id ? agEl.querySelector(`.edit-block[data-bid="${agTB.id}"]`) : null;
+            if (agTE) selectBlock(agTE);
+            const agPay = collectSelectionClipboardPayload();
+            const agIt = agPay && agPay.items && agPay.items[0];
+            const agStr = agPay ? copyPayloadStrings(agPay) : { html: '', plain: '' };
+            agCopyOk = !!(agIt && agIt.kind === 'block' && agIt.model
+              && String(agIt.model.content || '').includes(`background:${AG_EXP.s17}`)
+              && String(agIt.html || '').includes(`background:${AG_EXP.s17}`)
+              && String(agStr.html || '').startsWith('<!--lcdeck-clip:') && String(agStr.html || '').includes(`background:${AG_EXP.s17}`)
+              && /径向半透文字/.test(agIt.plain || '') && !/radial-gradient/.test(agIt.plain || '')
+              && !/&quot;|&#34;|&amp;quot;/.test(String(agIt.html || '')));
+            const agOff = buildOfficeSlideHtml(agEl) || '';
+            const agDoc = new DOMParser().parseFromString(agOff, 'text/html');
+            const agWrap = agDoc.body.firstElementChild;
+            const agWS = agWrap ? agWrap.getAttribute('style') || '' : '';
+            agOffOk = !!agWrap && agWrap.style.width === '960pt' && agWrap.style.height === '540pt'
+              && /radial-gradient\(circle/.test(agWrap.style.backgroundImage || '')
+              && /rgba\(255, 0, 0, 0\.5\)/.test(agWrap.style.backgroundImage || '')
+              && /background-color:[^;]+/.test(agWS)
+              && agOff.includes(`background:${AG_EXP.s17}`)
+              && agOff.includes(`background:${AG_EXP.s18}`)
+              && agOff.includes(`background:${AG_EXP.s19}`)
+              && agOff.includes(`background:${AG_EXP.s2}`)
+              && agOff.includes(`background:${AG_EXP.s6}`)
+              && agOff.includes(`background:${AG_EXP.s15}`)
+              && agOff.includes('background:#2E7D32')
+              && !/&quot;|&#34;|&amp;quot;/.test(agOff);
+            Object.assign(agDbg, { w: agWrap ? agWrap.style.width : '', h: agWrap ? agWrap.style.height : '', bi: agWrap ? (agWrap.style.backgroundImage || '').slice(0, 140) : '', ws: agWS.slice(0, 220), has17: agOff.includes(`background:${AG_EXP.s17}`), has18: agOff.includes(`background:${AG_EXP.s18}`), has19: agOff.includes(`background:${AG_EXP.s19}`), has2: agOff.includes(`background:${AG_EXP.s2}`), has6: agOff.includes(`background:${AG_EXP.s6}`), has15: agOff.includes(`background:${AG_EXP.s15}`), has16: agOff.includes('background:#2E7D32'), offSnip: agOff.slice(0, 260) });
+            const agSlideStr = slidePayloadStrings({ title: 'AG', html: '', plain: '' }, agEl) || {};
+            agSlideStrOk = /background-image:radial-gradient\(circle/.test(String(agSlideStr.html || ''))
+              && /rgba\(255, 0, 0, 0\.5\)/.test(String(agSlideStr.html || ''))
+              && String(agSlideStr.html || '').includes(`background:${AG_EXP.s17}`);
+            Object.assign(agDbg, { slHas: /background-image:radial-gradient\(circle/.test(String(agSlideStr.html || '')), slSnip: String(agSlideStr.html || '').slice(0, 220) });
+            const agPlainSlide = liveSlides().find((s) => s !== agEl);
+            let agPlainOff = '';
+            if (agPlainSlide) {
+              const pc = agPlainSlide.querySelector('.stage-canvas') || agPlainSlide;
+              const prevBg = pc.style.background;
+              try { pc.style.background = '#FAFAFA'; agPlainOff = buildOfficeSlideHtml(agPlainSlide) || ''; }
+              finally { pc.style.background = prevBg; }
+            }
+            const agPlainWrap = new DOMParser().parseFromString(agPlainOff, 'text/html').body.firstElementChild;
+            const agPlainStyle = agPlainWrap ? agPlainWrap.getAttribute('style') || '' : '';
+            agPlainOk = !!agPlainWrap && !/background-image/.test(agPlainStyle)
+              && agPlainOff.startsWith('<div style="position:relative;width:960pt;height:540pt;overflow:hidden;background-color:rgb(250, 250, 250);margin:0;padding:0;">');
+            Object.assign(agDbg, { plainStyle: agPlainStyle.slice(0, 300), plainHead: agPlainOff.slice(0, 150) });
+            clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+          }
+          t('clip: gradFill rgba/radial object copy payload + external HTML + plain stay intact (no escaping); Office HTML keeps page wrapper gradient + text/fill gradients; plain wrapper unchanged',
+            agCopyOk && agOffOk && agSlideStrOk && agPlainOk,
+            JSON.stringify({ agCopyOk, agOffOk, agSlideStrOk, agPlainOk, agDbg }).slice(0, 1800));
+          undo();
+          t('clip: one undo removes the pasted gradFill alpha/radial fixture page', liveSlides().length === npAG, `pages=${liveSlides().length}`);
+          showSlide(0);
+        } catch (e) { t('clip: gradFill alpha/radial fixture selftest block', false, String(e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —

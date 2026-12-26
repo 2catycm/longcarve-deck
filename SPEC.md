@@ -272,14 +272,28 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   parallelogram/trapezoid/pentagon/hexagon/octagon/chevron/homePlate/rightArrow/leftArrow/upArrow/downArrow/plus/star5）
   → `{prst}`，`flowChartDecision`→`diamond`、`flowChartTerminator`→`roundRect adj=0.5`；`lcGeomCss` 输出固定顶点的
   `clip-path:polygon(…)`（百分号坐标），img wrapper 与 fill div 均适用；`rect`/未知仍返回 null。
-  `lcPptxGradFillParse(gradFill, theme)`：`a:gsLst/a:gs` pos clamp 0..100000 → 颜色（同一 color helper，alpha<5000
-  跳过）→ 升序；`a:lin@ang`(1/60000°) → `deg=(ang/60000+90) mod 360`（缺 a:lin → 90deg；`a:path` 径向按首末两色
-  90deg 近似）；≥2 色标 → `linear-gradient(<deg>deg, <c> <p>%, …)`，1 色标回退 `#RRGGBB`，0 色标为空。
+  `lcPptxGradFillParse(gradFill, theme)`：`a:gsLst/a:gs` pos clamp 0..100000 → 颜色（`srgbClr`/`schemeClr`/
+  `sysClr`/`prstClr`）→ 升序。渐变色标 alpha（`a:alpha@val`，1/1000%）：缺省/非法/NaN 视为 100000，夹到 0..100000；
+  <5000 跳过；alpha=100000 输出 `#RRGGBB`（旧格式）；5000..99999 输出 `rgba(R, G, B, A)`（R/G/B 整数、逗号后空格，
+  `A=Math.round(alpha*1000)/1000` 去尾零，如 `rgba(255, 0, 0, 0.5)`；99999 四舍五入为 `1`）；非渐变调用保持旧规则
+  （仅 `srgbClr` alpha<5000 跳过，其余颜色忽略 alpha）。`a:lin@ang`(1/60000°) 优先于 `a:path` →
+  `deg=(ang/60000+90) mod 360`（缺 a:lin 且无 a:path 默认 90deg；a:lin@ang 缺省 0 → 90deg）；
+  `a:path path="circle"` → `radial-gradient(circle at <cx>% <cy>%, <全部色标>)`；`path="rect"` →
+  `radial-gradient(ellipse farthest-side at <cx>% <cy>%, <全部色标>)`（矩形径向按 CSS ellipse 椭圆近似，不是精确 rect 距离场）；
+  `path="shape"`/缺 `path` 属性/未知 path → `linear-gradient(90deg, <全部色标>)`（保留全部中间色标，不再只取首末）。
+  径向中心读 `a:path/a:fillToRect`（兼容 `a:gradFill` 直接子元素）的 `l/t/r/b`：数值 `0..100000` 归一化 /100000，
+  百分比字符串 `"N%"` 归一化 /100；缺失属性=0；空串/非数字/非有限/超界（数值越 0..100000 或百分比越 0..100%）→
+  整个 `fillToRect` 回退 50% 50%；无 `fillToRect` 等价全 0 → 50% 50%；`cx=(l+1-r)/2`、`cy=(t+1-b)/2`，
+  百分比保留 2 位小数并去尾零（0% 0%、50% 75%、16.67% 33.33%）。≥2 有效色标 → 对应 gradient CSS
+  （stop 位置 `pos/1000`% 最多 2 位小数）；1 色标回退纯色（半透明输出同一 `rgba(...)`，不透明 `#RRGGBB`）；0 色标为空。
   应用：`p:bg/p:bgPr/a:gradFill` 整页背景（fixed-stage 写 `.stage-canvas`，流式主题写页节点）；`p:sp` 无文字无
   solidFill/blipFill 时 gradFill→`kind:'fill'`（可与 geom 叠加）；`p:sp` 有文字且 blipFill 无效/无、仅 gradFill 时写入 text 的 `bg`；
-  solidFill 优先级与旧 markup 不变。未做：`a:tile`
-  平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、gradFill
-  alpha/径向精确渲染、未列预设（按矩形）。
+  solidFill 优先级与旧 markup 不变。Office HTML 导出：free block 内联 `background` 允许安全纯 CSS 值
+  （`#hex`/`rgb()`/`rgba()`/`linear-gradient()`/`radial-gradient()`，拒绝 `url(`、引号、反斜杠、大括号、尖括号、
+  `expression(`/`javascript:`），fill 块 solid/rgba/gradient 与渐变文字背景均进入 Office HTML（无 background 旧内容输出不变）；
+  `buildOfficeSlideHtml` 的 960×540pt 包装层取 canvas 的 computed `backgroundImage`：含 `gradient(` 且无引号/反斜杠/`url(` 时
+  在原 `background-color` 后追加 `background-image:<computed>;`，无渐变时包装层 markup 逐字节不变。未做：`a:tile`
+  平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、未列预设（按矩形）。
   **`a:xfrm@rot` 形状旋转与 `p:grpSp` 组旋转/翻转传播**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针，→
   `lcNormRotDeg`：`%360` 到 `[0,360)`，round2，非法/缺省/0/整圈→0）与 `flipH/flipV`（布尔）；`p:sp`（text /
   img 含 tile / fill）、`p:pic`、`p:graphicFrame`(table) payload 仅 `rot>0` 写 `rot`、仅 true 写
@@ -389,7 +403,7 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   rot90+flipH 读块拖动保持 flip 与 1:1 位移、画布内、撤销贴页）；
   `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
-  透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
+  透明色标跳过/径向 circle 保留全部色标、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
   计算 clipPath/backgroundImage/borderRadius、画布内、undo）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针

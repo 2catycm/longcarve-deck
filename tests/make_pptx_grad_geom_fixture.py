@@ -21,7 +21,7 @@ Row 4 (y=290, 145x80):
   24 p:sp text "渐变底" + gradFill only (0 #FFCC00, 100000 #CC3300, ang=0 → 90deg)
   25 p:sp text "纯色底" + solidFill #EEEEEE (control: bg '#EEEEEE')
   26 p:sp solidFill rect #AABBCC (control: border-radius:2px)
-  27 p:sp gradFill a:path radial (0 #112233, 50000 #FFFFFF, 100000 #998877) → linear approx 90deg first/last
+  27 p:sp gradFill a:path path="circle" (0 #112233, 50000 #FFFFFF, 100000 #998877) → radial circle at 50% 50% with all stops
   28 p:sp solidFill #22AA66 + gradFill → solidFill wins (control)
   29 p:pic rect (control: plain <img> markup, no geom)
 Row 5 (y=400, 145x80):
