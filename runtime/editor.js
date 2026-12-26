@@ -5236,52 +5236,74 @@ function collectSelectionClipboardPayload() {
   const itemsEls = topLevelItems(allSelectedEls(), false);
   if (!itemsEls.length) return null;
   const outItems = [];
-  itemsEls.forEach((el) => {
-    if (isStaticDecorEl(el)) return;   // page numbers / static decor never copied as objects
-    if (el.classList.contains('edit-block')) {
-      const m = modelOfBlock(el);
-      if (!m) return;
-      const copy = JSON.parse(JSON.stringify(m));
-      delete copy.id; delete copy.promoted;
-      const info = computeTextPlainAndHtml(m);
-      outItems.push({ kind: 'block', model: copy, isImg: !!info.isImg, src: info.src || '', html: info.html, plain: info.plain, style: '', x: m.x || 0, y: m.y || 0, w: m.w || 360 });
-    } else {
-      const box = localBoxOf(slide, el);
-      let html = '', plain = '', isImg = false, src = '', style = '';
-      if (el.tagName === 'IMG') {
-        isImg = true; src = el.currentSrc || el.src || '';
-        html = `<p><img src="${src}"></p>`;
-      } else if (el.tagName === 'TABLE') {
-        html = nativeTableToClipboardHtml(el, slide);
-        plain = Array.from(el.querySelectorAll('tr')).map((tr) => Array.from(tr.querySelectorAll('td,th')).map((c) => (c.innerText || c.textContent || '').trim()).join('\t')).join('\n');
+  // Selection/inline-edit chrome classes (x-studio.css) add editor-only border-radius/box-shadow
+  // while an object is selected. Strip them (root + descendants, including table cells) only while
+  // reading computed styles, then restore the exact class attributes synchronously before returning.
+  const chromeSaved = new Map();
+  const stripChrome = (root) => {
+    if (!root || root.nodeType !== 1) return;
+    const nodes = [];
+    if (root.classList.contains('lc-authored-sel') || root.classList.contains('lc-inline-editing')) nodes.push(root);
+    root.querySelectorAll('.lc-authored-sel, .lc-inline-editing').forEach((n) => nodes.push(n));
+    nodes.forEach((n) => {
+      if (chromeSaved.has(n)) return;
+      chromeSaved.set(n, n.getAttribute('class'));
+      n.classList.remove('lc-authored-sel', 'lc-inline-editing');
+    });
+  };
+  try {
+    itemsEls.forEach(stripChrome);
+    itemsEls.forEach((el) => {
+      if (isStaticDecorEl(el)) return;   // page numbers / static decor never copied as objects
+      if (el.classList.contains('edit-block')) {
+        const m = modelOfBlock(el);
+        if (!m) return;
+        const copy = JSON.parse(JSON.stringify(m));
+        delete copy.id; delete copy.promoted;
+        const info = computeTextPlainAndHtml(m);
+        outItems.push({ kind: 'block', model: copy, isImg: !!info.isImg, src: info.src || '', html: info.html, plain: info.plain, style: '', x: m.x || 0, y: m.y || 0, w: m.w || 360 });
       } else {
-        const cs = getComputedStyle(el);
-        const kToOverlay = lcClipOverlayScale(slide, el);
-        const fsLocal = parseFloat(cs.fontSize) || 20;
-        const keepLegacyInt = Math.abs(kToOverlay - 1) < 0.005;
-        const fsPt = keepLegacyInt
-          ? Math.max(9, Math.round(fsLocal * 0.75))
-          : Math.max(9, Math.round(fsLocal * kToOverlay * 0.75 * 10) / 10);
-        const lhRatio = lcClipLineHeightRatio(cs);
-        const align = /^(left|right|center|justify)$/.test(cs.textAlign || '') ? cs.textAlign : (cs.textAlign === 'start' ? 'left' : cs.textAlign === 'end' ? 'right' : 'left');
-        const ws = /^(nowrap|pre-wrap|pre|pre-line|break-spaces)$/.test(cs.whiteSpace || '') ? `white-space:${cs.whiteSpace};` : '';
-        let ls = '';
-        try {
-          const lsv = parseFloat(cs.letterSpacing);
-          if (isFinite(lsv) && Math.abs(lsv) > 0.01) ls = `letter-spacing:${lcClipNum(lsv * kToOverlay, 2)}px;`;
-        } catch (_) {}
-        // cs.fontFamily on macOS Chrome is `"PingFang SC", "Microsoft YaHei", ...` — raw double
-        // quotes would truncate the enclosing style="…" attribute; normalize them to single quotes.
-        style = `font-size:${lcClipNum(fsPt, 4)}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:${lcClipNum(lhRatio, 4)};text-align:${align};${ws}${ls}`;
-        const isListRoot = el.tagName === 'UL' || el.tagName === 'OL';
-        const richExtra = lcClipRootExtras(cs, kToOverlay, isListRoot);
-        if (richExtra) style += richExtra + ';';
-        html = `<div style="${style}">${nativeRichInlineHtml(el, slide, kToOverlay)}</div>`;
-        plain = (el.innerText || el.textContent || '').trim();
+        const box = localBoxOf(slide, el);
+        let html = '', plain = '', isImg = false, src = '', style = '';
+        if (el.tagName === 'IMG') {
+          isImg = true; src = el.currentSrc || el.src || '';
+          html = `<p><img src="${src}"></p>`;
+        } else if (el.tagName === 'TABLE') {
+          html = nativeTableToClipboardHtml(el, slide);
+          plain = Array.from(el.querySelectorAll('tr')).map((tr) => Array.from(tr.querySelectorAll('td,th')).map((c) => (c.innerText || c.textContent || '').trim()).join('\t')).join('\n');
+        } else {
+          const cs = getComputedStyle(el);
+          const kToOverlay = lcClipOverlayScale(slide, el);
+          const fsLocal = parseFloat(cs.fontSize) || 20;
+          const keepLegacyInt = Math.abs(kToOverlay - 1) < 0.005;
+          const fsPt = keepLegacyInt
+            ? Math.max(9, Math.round(fsLocal * 0.75))
+            : Math.max(9, Math.round(fsLocal * kToOverlay * 0.75 * 10) / 10);
+          const lhRatio = lcClipLineHeightRatio(cs);
+          const align = /^(left|right|center|justify)$/.test(cs.textAlign || '') ? cs.textAlign : (cs.textAlign === 'start' ? 'left' : cs.textAlign === 'end' ? 'right' : 'left');
+          const ws = /^(nowrap|pre-wrap|pre|pre-line|break-spaces)$/.test(cs.whiteSpace || '') ? `white-space:${cs.whiteSpace};` : '';
+          let ls = '';
+          try {
+            const lsv = parseFloat(cs.letterSpacing);
+            if (isFinite(lsv) && Math.abs(lsv) > 0.01) ls = `letter-spacing:${lcClipNum(lsv * kToOverlay, 2)}px;`;
+          } catch (_) {}
+          // cs.fontFamily on macOS Chrome is `"PingFang SC", "Microsoft YaHei", ...` — raw double
+          // quotes would truncate the enclosing style="…" attribute; normalize them to single quotes.
+          style = `font-size:${lcClipNum(fsPt, 4)}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:${lcClipNum(lhRatio, 4)};text-align:${align};${ws}${ls}`;
+          const isListRoot = el.tagName === 'UL' || el.tagName === 'OL';
+          const richExtra = lcClipRootExtras(cs, kToOverlay, isListRoot);
+          if (richExtra) style += richExtra + ';';
+          html = `<div style="${style}">${nativeRichInlineHtml(el, slide, kToOverlay)}</div>`;
+          plain = (el.innerText || el.textContent || '').trim();
+        }
+        outItems.push({ kind: 'authored', isImg, src, html, plain, style, x: Math.round(box.x), y: Math.round(box.y), w: Math.max(80, Math.round(box.w)) });
       }
-      outItems.push({ kind: 'authored', isImg, src, html, plain, style, x: Math.round(box.x), y: Math.round(box.y), w: Math.max(80, Math.round(box.w)) });
-    }
-  });
+    });
+  } finally {
+    chromeSaved.forEach((cls, node) => {
+      if (cls == null) node.removeAttribute('class'); else node.setAttribute('class', cls);
+    });
+  }
   return outItems.length ? { __lcDeckClipboard: 1, items: outItems } : null;
 }
 function imgSrcToPngBlob(src) {
@@ -13918,6 +13940,116 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           }
           try { showSlide(orPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
         } catch (e) { t('clip: object rich/merged selftest block', false, String(e && e.stack || e)); }
+
+        // --- selection/inline-edit chrome must not leak into clipboard computed styles ---
+        try {
+          const scSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const scPrevIdx = editIdx;
+          const scIdx = liveSlides().length > 1 ? 1 : 0;
+          showSlide(scIdx); await scSleep(420);
+          const scSlide = liveSlides()[scIdx];
+          const scHost = scSlide.querySelector('.stage-canvas') || scSlide;
+          const scStyleMap = (st) => {
+            const o = {};
+            String(st || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); });
+            return o;
+          };
+          const scNum = (v, dp) => String(Math.round(Number(v) * Math.pow(10, dp == null ? 2 : dp)) / Math.pow(10, dp == null ? 2 : dp));
+          const scSid = sidOf(scSlide);
+          const scPrevClipModel = clipboardModel;
+          const scZero = document.createElement('div');
+          scZero.dataset.eid = scSid + ':scclip90';
+          scZero.style.cssText = 'position:absolute;left:30px;top:40px;width:320px;font-size:20px;line-height:1.3;color:rgb(20, 30, 40);';
+          scZero.textContent = '无圆角选中文本';
+          scHost.appendChild(scZero);
+          await scSleep(60);
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(scZero);
+            const scZeroCls = scZero.getAttribute('class');
+            const scZeroSelBefore = scZero.classList.contains('lc-authored-sel');
+            const scZeroChromeRadius = getComputedStyle(scZero).borderRadius;
+            const scZeroK = lcClipOverlayScale(scSlide, scZero);
+            const scZeroPay = collectSelectionClipboardPayload();
+            const scZeroIt = scZeroPay && scZeroPay.items && scZeroPay.items[0];
+            const scZeroHtml = String((scZeroIt && scZeroIt.html) || '');
+            const scZeroDoc = new DOMParser().parseFromString(scZeroHtml, 'text/html');
+            const scZeroRoot = scZeroDoc.body.firstElementChild;
+            const scZeroSt = scStyleMap(scZeroRoot && scZeroRoot.getAttribute('style'));
+            const scZeroSelAfter = scZero.getAttribute('class') === scZeroCls && scZero.classList.contains('lc-authored-sel') && selectedAuthoredEl === scZero;
+            const scZeroLeakOk = scZeroSelBefore && scZeroChromeRadius === '3px'
+              && !scZeroSt['border-radius'] && !scZeroSt['box-shadow']
+              && !/border-radius\s*:\s*3px/.test(scZeroHtml)
+              && !/lc-authored-sel|lc-inline-editing/.test(scZeroHtml);
+            t('clip: selected authored text (radius=0) strips studio selection chrome radius from payload and restores selection classes',
+              scZeroLeakOk && scZeroSelAfter,
+              JSON.stringify({ preselected: scZeroSelBefore, chromeRadius: scZeroChromeRadius, k: +scZeroK.toFixed(3), rootStyle: scZeroSt, selAfter: scZeroSelAfter }).slice(0, 420));
+            // same-deck paste: pasted root must remain square; single undo removes it
+            const scZeroStr = copyPayloadStrings(scZeroPay);
+            const scB0 = ((slideStoreBySid(scSid) || {}).blocks || []).length;
+            const scAdded = await doPasteParts({ html: scZeroStr.html, plain: scZeroStr.plain, payload: scZeroPay });
+            await scSleep(140);
+            const scBs = (slideStoreBySid(scSid) || {}).blocks || [];
+            const scM = scBs[scBs.length - 1];
+            const scEl = scM ? scSlide.querySelector(`.edit-block[data-bid="${scM.id}"]`) : null;
+            const scPRoot = scEl ? (scEl.querySelector(':scope > .eb-body')?.firstElementChild || scEl.querySelector(':scope > .eb-body')) : null;
+            const scPRootCs = scPRoot ? getComputedStyle(scPRoot) : null;
+            const scPasteOk = !!scPRoot && scAdded === 1 && scPRootCs.borderRadius === '0px' && !/border-radius/.test(scPRoot.getAttribute('style') || '');
+            t('clip: pasted selection-chrome-stripped text stays square (0px, no 3px chrome radius)',
+              scPasteOk, JSON.stringify({ added: scAdded, radius: scPRootCs && scPRootCs.borderRadius, style: scPRoot && scPRoot.getAttribute('style') }).slice(0, 340));
+            undo(); await scSleep(120);
+            const scUndoOk = ((slideStoreBySid(scSid) || {}).blocks || []).length === scB0;
+            t('clip: selection-chrome-stripped text paste single undo restores block count', scUndoOk, `b0=${scB0}`);
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (scZero.parentNode) scZero.remove();
+          }
+          // authored text that really declares border-radius:4px must keep it scaled by k
+          const scRound = document.createElement('div');
+          scRound.dataset.eid = scSid + ':scclip91';
+          scRound.style.cssText = 'position:absolute;left:30px;top:120px;width:320px;font-size:20px;line-height:1.3;color:rgb(20, 30, 40);border-radius:4px;padding:4px 8px;background:rgb(245, 240, 250);';
+          scRound.textContent = '自身四像素圆角文本';
+          scHost.appendChild(scRound);
+          await scSleep(60);
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(scRound);
+            const scRoundCls = scRound.getAttribute('class');
+            const scRoundK = lcClipOverlayScale(scSlide, scRound);
+            const scRoundPay = collectSelectionClipboardPayload();
+            const scRoundIt = scRoundPay && scRoundPay.items && scRoundPay.items[0];
+            const scRoundDoc = new DOMParser().parseFromString((scRoundIt && scRoundIt.html) || '', 'text/html');
+            const scRoundRoot = scRoundDoc.body.firstElementChild;
+            const scRoundSt = scStyleMap(scRoundRoot && scRoundRoot.getAttribute('style'));
+            const scWantRad = scNum(4 * scRoundK, 2) + 'px';
+            const scRoundSelOk = scRound.getAttribute('class') === scRoundCls && scRound.classList.contains('lc-authored-sel') && selectedAuthoredEl === scRound;
+            t('clip: authored text with inline border-radius:4px keeps scaled radius (not chrome 3px) and restores selection',
+              scRoundSt['border-radius'] === scWantRad && scRoundSelOk,
+              JSON.stringify({ k: +scRoundK.toFixed(3), got: scRoundSt['border-radius'], want: scWantRad, selOk: scRoundSelOk }).slice(0, 300));
+            // paste and verify the pasted root carries the scaled radius; single undo
+            const scRoundStr = copyPayloadStrings(scRoundPay);
+            const scRB0 = ((slideStoreBySid(scSid) || {}).blocks || []).length;
+            const scRAdded = await doPasteParts({ html: scRoundStr.html, plain: scRoundStr.plain, payload: scRoundPay });
+            await scSleep(140);
+            const scRBs = (slideStoreBySid(scSid) || {}).blocks || [];
+            const scRM = scRBs[scRBs.length - 1];
+            const scREl = scRM ? scSlide.querySelector(`.edit-block[data-bid="${scRM.id}"]`) : null;
+            const scRRoot = scREl ? (scREl.querySelector(':scope > .eb-body')?.firstElementChild || scREl.querySelector(':scope > .eb-body')) : null;
+            const scRPastedRad = scRRoot ? scStyleMap(scRRoot.getAttribute('style'))['border-radius'] : '';
+            t('clip: pasted inline-radius text preserves scaled border-radius through same-deck paste',
+              scRAdded === 1 && scRPastedRad === scWantRad,
+              JSON.stringify({ added: scRAdded, got: scRPastedRad, want: scWantRad }).slice(0, 240));
+            undo(); await scSleep(120);
+            t('clip: inline-radius text paste single undo restores block count',
+              ((slideStoreBySid(scSid) || {}).blocks || []).length === scRB0, `b0=${scRB0}`);
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (scRound.parentNode) scRound.remove();
+          }
+          clipboardModel = scPrevClipModel;
+          try { showSlide(scPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+          await scSleep(160);
+        } catch (e) { t('clip: selection chrome strip selftest block', false, String(e && e.stack || e)); }
 
         // --- chooser keyboard / anti-stacking (DOM level, normal + PPTX paths) ---
         {
