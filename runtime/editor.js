@@ -6614,13 +6614,25 @@ function lcPortableRelStyle(el, cs, ctx, outTag, skipEffects) {
   }
   const ls = parseFloat(cs.letterSpacing);
   if (isFinite(ls) && ls !== 0) decls.push('letter-spacing:' + lcPortableNum(ls / fs, 3) + 'em');
-  const isBox = !!bg || /^(?:DIV|P|UL|OL|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|TD|TH)$/.test(el.tagName);
+  const pad = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['padding' + k]) || 0);
+  const mar = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['margin' + k]) || 0);
+  const rad = lcPortableRadiusEm(cs, fs);
+  const hasBorder = ['Top', 'Right', 'Bottom', 'Left'].some((S) => {
+    const w = parseFloat(cs['border' + S + 'Width']) || 0;
+    const st = cs['border' + S + 'Style'] || 'none';
+    const bc = cs['border' + S + 'Color'] || '';
+    return w > 0 && st && st !== 'none' && st !== 'hidden' && !!bc;
+  });
+  const disp = cs.display || '';
+  // Materialized pseudo-elements / styled inline spans (e.g. after a cross-theme re-copy) are real
+  // SPAN nodes: keep their box model when they carry non-zero padding/margin/border/radius or an
+  // inline-block/flex/grid display, without changing ordinary inline spans (no declarations).
+  const spanBox = el.tagName === 'SPAN' && (pad.some((v) => v > 0) || mar.some((v) => Math.abs(v) > 0.01)
+    || hasBorder || !!rad || /^(?:inline-block|inline-flex|inline-grid)$/.test(disp));
+  const isBox = !!bg || spanBox || /^(?:DIV|P|UL|OL|LI|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|TD|TH)$/.test(el.tagName);
   if (isBox) {
-    const pad = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['padding' + k]) || 0);
     if (pad.some((v) => v > 0)) decls.push('padding:' + pad.map((v) => lcPortablePxToEm(v, fs)).join(' '));
-    const mar = ['Top', 'Right', 'Bottom', 'Left'].map((k) => parseFloat(cs['margin' + k]) || 0);
     if (mar.some((v) => Math.abs(v) > 0.01)) decls.push('margin:' + mar.map((v) => lcPortablePxToEm(v, fs)).join(' '));
-    const rad = lcPortableRadiusEm(cs, fs);
     if (rad) decls.push(rad);
     ['Top', 'Right', 'Bottom', 'Left'].forEach((S, i) => {
       const w = parseFloat(cs['border' + S + 'Width']) || 0;
@@ -6629,7 +6641,6 @@ function lcPortableRelStyle(el, cs, ctx, outTag, skipEffects) {
       if (w > 0 && st && st !== 'none' && st !== 'hidden' && bc) decls.push('border-' + ['top', 'right', 'bottom', 'left'][i] + ':' + lcPortablePxToEm(w, fs) + ' ' + st + ' ' + bc);
     });
   }
-  const disp = cs.display || '';
   if (outTag === 'span' && (disp === 'inline-block' || disp === 'inline-flex' || disp === 'inline-grid')) decls.push('display:' + disp);
   if (outTag === 'div' && (disp === 'flex' || disp === 'grid')) {
     decls.push('display:' + disp);
@@ -6699,6 +6710,7 @@ function lcPortableSerializeElement(el, ctx) {
   if (/^(?:UL|OL|LI|TABLE|THEAD|TBODY|TFOOT|TR|TH|TD|SUB|SUP)$/.test(tag)) outTag = tag.toLowerCase();
   else if (/^(?:DIV|P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|SECTION|ARTICLE|HEADER|FOOTER|FIGURE|DL|DT|DD)$/.test(tag)) outTag = 'div';
   const decls = lcPortableRelStyle(el, cs, ctx, outTag, !!(ctx && ctx.rootEl === el));
+  if (tag === 'TABLE' && !decls.some((d) => d.startsWith('font-size:'))) decls.push('font-size:1em');
   if (tag === 'PRE') decls.push('white-space:pre-wrap');
   const childCtx = lcPortableCtxFor(el, cs, ctx.parentFs);
   const inner = lcPortableSerializeChildren(el, childCtx);
@@ -12427,7 +12439,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             return a.every((v, i) => cteNear(b[i], v * k, Math.max(0.3, Math.abs(v * k) * (tol || 0.22))));
           };
           const ctePseudoStyle = document.createElement('style');
-          ctePseudoStyle.textContent = '.slide .cte-root::before{content:"\\201C";color:rgb(160, 40, 20);font-size:1.2em;margin-right:.1em;}'
+          ctePseudoStyle.textContent = '.slide .cte-root::before{content:"\\201C";color:rgb(160, 40, 20);font-size:1.2em;margin-right:.1em;padding:0 .05em;border-right:1px solid rgb(90, 20, 20);}'
             + '.slide .cte-root::after{content:"ABS_SKIP";position:absolute;left:0;}'
             + '.slide .cte-child::before{content:"<b>&";color:rgb(20, 120, 60);font-weight:700;}'
             + '.slide .cte-abs::before{content:"ABS_CHILD_SKIP";position:absolute;left:0;}'
@@ -12567,6 +12579,10 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const cteTFreeCs = cteTFree ? getComputedStyle(cteTFree) : null;
           const cteTFreeChild = cteTFree ? Array.from(cteTFree.querySelectorAll('span')).find((e) => (e.textContent || '').includes('自由块子')) : null;
           const cteTFreeChildCs = cteTFreeChild ? getComputedStyle(cteTFreeChild) : null;
+          const cteTPseudoSpan = cteTRoot ? Array.from(cteTRoot.querySelectorAll('span')).find((e) => e.textContent === '“') : null;
+          const cteTPseudoCs = cteTPseudoSpan ? getComputedStyle(cteTPseudoSpan) : null;
+          const cteFirstPseudo = cteTPseudoCs ? { mr: parseFloat(cteTPseudoCs.marginRight) || 0, pr: parseFloat(cteTPseudoCs.paddingRight) || 0, br: parseFloat(cteTPseudoCs.borderRightWidth) || 0 } : {};
+          const cteFirstCell = cteTCellCs ? { fs: parseFloat(cteTCellCs.fontSize) || 0, ts: cteTCellCs.textShadow, bs: cteTCellCs.boxShadow } : {};
           const cteTPasteOk = !!cteNewSid && liveSlides().length === cteBaseN + 1 && !!cteNewSlide
             && cteBlocks.length === cteShapes.length
             && !!cteTRootCs && cteNear(parseFloat(cteTRootCs.opacity), 0.8, 0.03)
@@ -12607,6 +12623,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
 
           // Recopy the pasted page and paste across themes again; verify effects + pseudo survive and two undos restore baseline.
           let cteRecOk = false, cteRecDbg = {};
+          let cteRecSpanOk = false, cteRecCellScaleOk = false, cteRecSpanDbg = {}, cteRecCellDbg = {};
           try {
             const cteRecIdx = liveSlides().findIndex((x) => sidOf(x) === cteNewSid);
             const cteP2 = cteRecIdx >= 0 ? buildCopiedSlidePayload(cteRecIdx) : null;
@@ -12631,6 +12648,22 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             const cte2FreeCs = cte2FreeEl ? getComputedStyle(cte2FreeEl) : null;
             const cte2Cell = cte2TableWrap ? Array.from(cte2TableWrap.querySelectorAll('td')).find((e) => (e.textContent || '').includes('单元格甲')) : null;
             const cte2CellCs = cte2Cell ? getComputedStyle(cte2Cell) : null;
+            const cte2PseudoSpan = cte2RootEl ? Array.from(cte2RootEl.querySelectorAll('span')).find((e) => e.textContent === '“') : null;
+            const cte2PseudoCs = cte2PseudoSpan ? getComputedStyle(cte2PseudoSpan) : null;
+            const cte2Pseudo = cte2PseudoCs ? { mr: parseFloat(cte2PseudoCs.marginRight) || 0, pr: parseFloat(cte2PseudoCs.paddingRight) || 0, br: parseFloat(cte2PseudoCs.borderRightWidth) || 0 } : {};
+            const cte2PseudoStyle = cte2PseudoSpan ? String(cte2PseudoSpan.getAttribute('style') || '') : '';
+            cteRecSpanOk = !!cte2PseudoCs && !!cte2PseudoSpan && cteFirstPseudo.mr > 0.5 && cte2Pseudo.mr > 0.5
+              && cteNear(cte2Pseudo.mr, cteFirstPseudo.mr, Math.max(0.35, cteFirstPseudo.mr * 0.15))
+              && cteFirstPseudo.pr > 0.1 && cte2Pseudo.pr > 0.1 && cteNear(cte2Pseudo.pr, cteFirstPseudo.pr, Math.max(0.3, cteFirstPseudo.pr * 0.2))
+              && cteFirstPseudo.br > 0.5 && cte2Pseudo.br > 0.5 && cteNear(cte2Pseudo.br, cteFirstPseudo.br, Math.max(0.35, cteFirstPseudo.br * 0.15))
+              && /(?:^|;)margin:/.test(cte2PseudoStyle) && /(?:^|;)padding:/.test(cte2PseudoStyle) && /(?:^|;)border-right:/.test(cte2PseudoStyle);
+            cteRecSpanDbg = { first: cteFirstPseudo, rec: cte2Pseudo, style: cte2PseudoStyle.slice(0, 180) };
+            const cte2CellFont = cte2CellCs ? (parseFloat(cte2CellCs.fontSize) || 0) : 0;
+            cteRecCellScaleOk = !!cte2CellCs && cteFirstCell.fs > 4 && cte2CellFont > 4
+              && cteNear(cte2CellFont / cteFirstCell.fs, 1, 0.06)
+              && cteRatioOk(cteFirstCell.ts, cte2CellCs.textShadow, 1, 0.16)
+              && cteRatioOk(cteFirstCell.bs, cte2CellCs.boxShadow, 1, 0.16);
+            cteRecCellDbg = { first: cteFirstCell, rec: { fs: cte2CellFont, ts: cte2CellCs && cte2CellCs.textShadow, bs: cte2CellCs && cte2CellCs.boxShadow }, tableStyle: cte2TableWrap && cte2TableWrap.querySelector('table') && cte2TableWrap.querySelector('table').getAttribute('style') };
             cteRecOk = !!cteP2 && !!cteSid2 && !!cteSl2 && cteB2.length === cteBlocks.length
               && !/NaN/.test(JSON.stringify(cteP2.portable || {})) && !/NaN/.test(cteSl2.innerHTML || '')
               && cteNear(cteP2Root.fx && cteP2Root.fx.opacity, 0.8, 0.04) && /rgb\(200,\s*10,\s*20\)/.test((cteP2Root.fx && cteP2Root.fx.textShadow) || '')
@@ -12656,6 +12689,10 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           } catch (e) { cteRecDbg = { err: String(e && e.stack || e) }; }
           t('clip: portable extras recopy — pasted page snapshots fx/pseudo again, second cross-theme paste preserves computed effects/content, two undos restore baseline',
             cteRecOk, JSON.stringify(cteRecDbg).slice(0, 950));
+          t('clip: portable extras recopy — materialized pseudo SPAN keeps margin/padding/border box styles across recopy',
+            cteRecSpanOk, JSON.stringify(cteRecSpanDbg).slice(0, 700));
+          t('clip: portable extras recopy — pasted table pins font-size:1em so cell font and em-based shadows keep screen scale across themes',
+            cteRecCellScaleOk, JSON.stringify(cteRecCellDbg).slice(0, 700));
 
           // Old portable payload without fx fields, legacy payload (no theme), same-theme payload: old output paths stay unchanged.
           let cteOldOk = false, cteOldDbg = {};
