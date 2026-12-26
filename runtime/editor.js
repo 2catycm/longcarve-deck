@@ -965,12 +965,25 @@ function attachResize(handle, dir, el, slide, sid, model) {
         north = dir.indexOf('n') >= 0, south = dir.indexOf('s') >= 0;
   const corner = (west || east) && (north || south);
   let sx = 0, sy = 0, baseX = 0, baseY = 0, baseW = 0, baseH = 0,
-      scale = 1, aspect = 1, active = false, lockAspect = false;
+      scale = 1, aspect = 1, active = false, lockAspect = false, pointerId = null;
+
+  // Move/up/cancel are listened on window (capture) only while a gesture is active, like
+  // attachDrag: pointer capture on the handle can fail or be lost mid-drag (synthetic
+  // PointerEvents, real-browser capture quirks), and then handle-local listeners silently
+  // stop receiving the pointer. Window listeners are filtered by pointerId and removed on
+  // end, so nothing leaks and a move/up never fires twice.
+  const detachWin = () => {
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', finishResize, true);
+    window.removeEventListener('pointercancel', finishResize, true);
+  };
 
   handle.addEventListener('pointerdown', (e) => {
     if (!editing) return;
     if (model.locked) return;
+    if (active) { active = false; detachWin(); }   // stale gesture whose pointerup was never seen
     active = true;
+    pointerId = e.pointerId;
     sx = e.clientX; sy = e.clientY;
     baseX = model.x || 0; baseY = model.y || 0;
     const rect = el.getBoundingClientRect();
@@ -983,11 +996,16 @@ function attachResize(handle, dir, el, slide, sid, model) {
     aspect = baseH > 0 ? baseW / baseH : 1;
     lockAspect = (model.type === 'image') && corner && !e.shiftKey;
     try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', finishResize, true);
+    window.addEventListener('pointercancel', finishResize, true);
     el.classList.add('dragging');
     e.preventDefault(); e.stopPropagation();
   });
-  handle.addEventListener('pointermove', (e) => {
+
+  function onMove(e) {
     if (!active) return;
+    if (pointerId != null && e.pointerId != null && e.pointerId !== pointerId) return;
     const dx = (e.clientX - sx) / scale;      // screen -> slide-local px
     const dy = (e.clientY - sy) / scale;
     const rot = lcBlockRot(model.rot);
@@ -1041,17 +1059,19 @@ function attachResize(handle, dir, el, slide, sid, model) {
     el.style.height = model.h + 'px';
     lcApplyBlockTransform(el, model);
     showBadge(el, `${model.w} × ${model.h} · ${model.x}, ${model.y}`);
-  });
-  const end = (e) => {
+  }
+
+  function finishResize(e) {
     if (!active) return;
+    if (pointerId != null && e && e.pointerId != null && e.pointerId !== pointerId) return;
     active = false;
+    detachWin();
     el.classList.remove('dragging');
     clearGuides(slide); hideBadge();
-    try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+    try { handle.releasePointerCapture(pointerId); } catch (_) {}
+    pointerId = null;
     save();
-  };
-  handle.addEventListener('pointerup', end);
-  handle.addEventListener('pointercancel', end);
+  }
 }
 
 function restoreBlocks() {
@@ -8708,6 +8728,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const rBlocks = sidR ? (slideStoreBySid(sidR).blocks || []) : [];
           const rElSlide = liveSlides().find((s) => sidOf(s) === sidR);
           let rDomOk = false, rOfficeOk = false, rResizeOk = false, rAnchorOk = false, rDragOk = false, rUndoOk = false, rRedoOk = false, rGeomKeepOk = false;
+          let rCapFallbackOk = false, rCapFallbackDetail = '';
           if (rElSlide && rBlocks.length === 12) {
             const rEl0 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[0].id}"]`);
             const rEl1 = rElSlide.querySelector(`.edit-block[data-bid="${rBlocks[1].id}"]`);
@@ -8826,6 +8847,63 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             const rGeomOk3 = rGl.rot === 30 && Math.abs(rGl.x - rExpAlignX) <= 1
               && rGlel.style.transform === `translate(${rGl.x}px, ${rGl.y}px) rotate(30deg)`;
             rGeomKeepOk = rGeomOk1 && rGeomOk2 && rGeomOk3;
+            // --- pointer capture unavailable / lost: resize must still follow the pointer ---
+            // pointerdown lands on the handle, but setPointerCapture throws (or capture is lost
+            // mid-gesture), so move/up/cancel are delivered outside the handle (document.body,
+            // like .stage-canvas in the field report). Window listeners must drive the resize,
+            // ignore foreign pointerIds, and detach after pointerup (no leak / double save).
+            {
+              const rKeepRoot = rSlideNow();
+              const rEl2 = rKeepRoot.querySelector(`.edit-block[data-bid="${rBlocks[2].id}"]`);
+              const rSe2 = rEl2 && rEl2.querySelector(':scope > .eb-rs-se');
+              if (rEl2 && rSe2) {
+                const rOv2 = rKeepRoot.querySelector('.edit-overlay');
+                const rSc2 = (rOv2 && rOv2.offsetWidth) ? (rOv2.getBoundingClientRect().width / rOv2.offsetWidth) : rSc;
+                const rModel2 = () => ((slideStoreBySid(sidR).blocks || []).find((b) => b.id === rBlocks[2].id) || {});
+                const rM20 = rModel2(), r2x0 = rM20.x, r2y0 = rM20.y, r2w0 = rM20.w, r2h0 = rM20.h;
+                const r2Th = 90 * Math.PI / 180, r2Co = Math.cos(r2Th), r2Si = Math.sin(r2Th);
+                const r2Anchor = (x, y, w, h) => ({ x: x + w / 2 + r2Co * (-w / 2) - r2Si * (-h / 2), y: y + h / 2 + r2Si * (-w / 2) + r2Co * (-h / 2) });
+                const r2A0 = r2Anchor(r2x0, r2y0, r2w0, r2h0);
+                const r2Set0 = rSe2.setPointerCapture, r2Rel0 = rSe2.releasePointerCapture;
+                rSe2.setPointerCapture = () => { throw new Error('capture unavailable'); };
+                rSe2.releasePointerCapture = () => { throw new Error('capture unavailable'); };
+                try {
+                  const r2R = rSe2.getBoundingClientRect();
+                  const r2hx = r2R.left + r2R.width / 2, r2hy = r2R.top + r2R.height / 2;
+                  rSe2.dispatchEvent(rPe('pointerdown', r2hx, r2hy, 43));
+                  document.body.dispatchEvent(rPe('pointermove', r2hx + 80, r2hy + 40, 43));
+                  const r2Lx = 80 / rSc2, r2Ly = 40 / rSc2;
+                  const r2Du = r2Co * r2Lx + r2Si * r2Ly, r2Dv = -r2Si * r2Lx + r2Co * r2Ly;
+                  const r2Ew = Math.round(r2w0 + r2Du), r2Eh = Math.round(r2h0 + r2Dv);
+                  const rM21 = rModel2();
+                  const r2A1 = r2Anchor(rM21.x, rM21.y, rM21.w, rM21.h);
+                  const r2FollowOk = Math.abs(rM21.w - r2Ew) <= 1 && Math.abs(rM21.h - r2Eh) <= 1
+                    && rM21.w !== r2w0 && rM21.h !== r2h0 && rM21.rot === 90
+                    && rEl2.style.transform === `translate(${rM21.x}px, ${rM21.y}px) rotate(90deg)`
+                    && Math.hypot(r2A1.x - r2A0.x, r2A1.y - r2A0.y) <= 1.5;
+                  // a foreign pointerId must not drive the resize, including its pointerup
+                  const rM21s = { x: rM21.x, y: rM21.y, w: rM21.w, h: rM21.h };
+                  document.body.dispatchEvent(rPe('pointermove', r2hx + 500, r2hy + 500, 99));
+                  document.body.dispatchEvent(rPe('pointerup', r2hx + 500, r2hy + 500, 99));
+                  const rM22 = rModel2();
+                  const r2FilterOk = rM22.x === rM21s.x && rM22.y === rM21s.y && rM22.w === rM21s.w && rM22.h === rM21s.h
+                    && rEl2.classList.contains('dragging');
+                  // pointerup outside the handle finishes the gesture and detaches window listeners
+                  document.body.dispatchEvent(rPe('pointerup', r2hx + 80, r2hy + 40, 43));
+                  const rM23 = rModel2();
+                  const rEndedOk = !rEl2.classList.contains('dragging')
+                    && rM23.x === rM22.x && rM23.y === rM22.y && rM23.w === rM22.w && rM23.h === rM22.h;
+                  document.body.dispatchEvent(rPe('pointermove', r2hx + 300, r2hy + 300, 43));
+                  const rM24 = rModel2();
+                  const r2DetachedOk = rM24.x === rM23.x && rM24.y === rM23.y && rM24.w === rM23.w && rM24.h === rM23.h;
+                  rCapFallbackOk = r2FollowOk && r2FilterOk && rEndedOk && r2DetachedOk;
+                  rCapFallbackDetail = JSON.stringify({ follow: r2FollowOk, filter: r2FilterOk, ended: rEndedOk, detached: r2DetachedOk, w: rM23.w, h: rM23.h, expW: r2Ew, expH: r2Eh }).slice(0, 240);
+                } finally {
+                  rSe2.setPointerCapture = r2Set0;
+                  rSe2.releasePointerCapture = r2Rel0;
+                }
+              }
+            }
           }
           t('clip: a:xfrm@rot paste — payload rot lands on block models; inline translate+rotate(30deg) + transform-origin 50% 50%; computed matrix; non-rot blocks keep old transform', rDomOk);
           t('clip: a:xfrm@rot Office HTML — rotated blocks use layout-size box at AABB centre + transform:rotate(deg); unrotated keep old box (no rotate)', rOfficeOk);
@@ -8833,6 +8911,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: a:xfrm@rot drag — slideLocalScale delta, no snap, transform keeps rotate(30deg)', rDragOk);
           t('clip: a:xfrm@rot undo/redo — undo restores size then position, redo replays, rot kept in model + inline transform', rUndoOk && rRedoOk, `undo=${rUndoOk} redo=${rRedoOk}`);
           t('clip: a:xfrm@rot numeric geometry — setBlockGeom / arrow-nudge / align keep rotate(deg) in model and inline transform', rGeomKeepOk);
+          t('clip: a:xfrm@rot resize — pointer capture unavailable/lost: move/up outside the handle still resize via window listeners, filtered by pointerId, detached after end', rCapFallbackOk, rCapFallbackDetail);
           let rGuard = 0;
           while (liveSlides().length > npR && rGuard++ < 12) undo();
           t('clip: undo rolls back the pasted rotation fixture page and its rot history entries', liveSlides().length === npR, `pages=${liveSlides().length}`);

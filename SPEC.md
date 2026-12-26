@@ -263,7 +263,9 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   拖拽 scale = `slideLocalScale(slide)`；`lcBlockRot(model.rot)` 非 0 时跳过 `computeSnap`/辅助线。
   缩放（旋转块）：`du=cos·dx+sin·dy`、`dv=-sin·dx+cos·dy` 按 `east/west/north/south` 改写 w/h 并
   `min` clamp（lockAspect 同旧），取锚点局部 `(-hx*w0/2, -hy*h0/2)` 世界坐标不变，反算新中心
-  `C=A-R·A_local'`；θ=0 与旧公式等价。`buildOfficeSlideHtml` free block 带 `rot`：按未旋转布局尺寸
+  `C=A-R·A_local'`；θ=0 与旧公式等价。缩放手势的 `pointermove`/`pointerup`/`pointercancel`
+  在 pointerdown 时临时挂到 `window`（capture，按 pointerId 过滤，end 时移除；`setPointerCapture`
+  仅 best-effort）：capture 失败或中途丢失时 resize 仍跟随指针，且不重复触发/保存。`buildOfficeSlideHtml` free block 带 `rot`：按未旋转布局尺寸
   （`offsetWidth*slideLocalScale`）+ AABB 中心输出绝对盒，带 `transform:rotate(<deg>deg);
   transform-origin:50% 50%;`，字号系数用 `slideLocalScale`；未旋转块输出旧格式不变。未做：`grpSp` 组旋转、
   旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
