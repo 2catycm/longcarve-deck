@@ -856,10 +856,25 @@ function renderBlock(slide, sid, model) {
       fillBg.innerHTML = fillHtml;
       fillBg._lcKey = fillKey;
     }
+  } else if (fillBg) fillBg.remove();
+  // Shape-geometry background for text blocks with solidFill/gradFill (model.bgGeom): a separate
+  // direct child layer before .eb-body so clip-path/border-radius clips only the background and
+  // the editable body stays unclipped. No bgGeom → layer absent and legacy DOM/style untouched.
+  const bgGeomKey = fillKey ? '' : lcBlockBgGeomKey(model);
+  let bgShape = el.querySelector(':scope > .eb-bgshape');
+  if (bgGeomKey) {
+    if (!bgShape) { bgShape = document.createElement('div'); bgShape.className = 'eb-bgshape'; }
+    if (bgShape.parentNode !== el || bgShape.nextSibling !== body) el.insertBefore(bgShape, body);
+    bgShape.style.cssText = 'position:absolute;inset:0;pointer-events:none;';
+    if (bgShape._lcKey !== bgGeomKey) {
+      bgShape.innerHTML = lcBlockBgGeomHtml(model);
+      bgShape._lcKey = bgGeomKey;
+    }
+  } else if (bgShape) bgShape.remove();
+  if (fillKey || bgGeomKey) {
     body.style.position = 'relative';
     body.style.zIndex = '1';
   } else {
-    if (fillBg) fillBg.remove();
     if (body.style.position) body.style.removeProperty('position');
     if (body.style.zIndex) body.style.removeProperty('z-index');
   }
@@ -4781,7 +4796,7 @@ function computeTextPlainAndHtml(model) {
   if (model.color) st += `color:${model.color};`;
   if (model.bold) st += 'font-weight:700;';
   if (model.align) st += `text-align:${model.align};`;
-  const fillHtml = lcBlockImgFillHtml(model);
+  const fillHtml = lcBlockTextBgHtml(model);
   if (fillHtml) {
     const bgLayer = `<div style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;">${fillHtml}</div>`;
     return { plain, html: `<div style="position:relative;${st}">${bgLayer}<div style="position:relative;z-index:1;">${tmp.innerHTML}</div></div>`, isImg: false };
@@ -5906,9 +5921,10 @@ function buildOfficeSlideHtml(slide) {
       }
       const fsPt = Math.max(6, (parseFloat(bcs.fontSize) || 20) * k * ptPerPx);
       const extra = `font-family:${cssFontFamily(bcs.fontFamily)};font-size:${fsPt.toFixed(1)}pt;line-height:1.3;color:${bcs.color};font-weight:${bcs.fontWeight};text-align:${m.align || 'left'};` + hCss;
-      const fillHtml = lcBlockImgFillHtml(m);
+      const fillHtml = lcBlockTextBgHtml(m);
       if (fillHtml) {
         // One absolute box (same transform/geometry), background layer + text layer inside.
+        // Background geometry clips only the background layer; the text layer is unclipped.
         const fillLayer = `<div style="position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;pointer-events:none;">${fillHtml}</div>`;
         boxes.push(`<div style="${boxStyle}${extra}">${fillLayer}<div style="position:relative;z-index:1;">${inner}</div></div>`);
         return;
@@ -7091,11 +7107,14 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           if (geom) imgFill.geom = geom;
         }
         const textBg = imgFill ? '' : (fillCol || gradBgOf());
+        const textBgGeom = (!imgFill && textBg && geom) ? geom : null;
         out.shapes.push({
           kind: 'text', x: pg.x, y: pg.y, w: pg.w, h: pg.h,
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
-          font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(imgFill ? { imgFill } : {}), ...(isTitlePh ? { isTitle: true } : {}),
+          font: tb.font || '', ...(textBg ? { bg: textBg } : {}),
+          ...(textBgGeom ? { bgGeom: textBgGeom, bgGeomW: pg.w, bgGeomH: pg.h } : {}),
+          ...(imgFill ? { imgFill } : {}), ...(isTitlePh ? { isTitle: true } : {}),
           ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
         });
       } else {
@@ -7416,6 +7435,37 @@ function lcBlockImgFillKey(model) {
   const box = lcBlockImgFillBox(model);
   return box.w + 'x' + box.h + '|' + JSON.stringify(f);
 }
+// Shape geometry background for text blocks with solidFill/gradFill: model.bgGeom (+ source pt box
+// bgGeomW/bgGeomH, same parity as imgFillW/imgFillH) renders as a separate layer so clip-path /
+// border-radius clips only the background, never the editable text. Missing/invalid geometry
+// falls back to a plain rectangular layer; no bgGeom keeps the legacy content background markup.
+function lcBlockBgGeomBox(model) {
+  const w = model && typeof model.bgGeomW === 'number' && model.bgGeomW > 0 ? model.bgGeomW : (model && +model.w > 0 ? +model.w : 1);
+  const h = model && typeof model.bgGeomH === 'number' && model.bgGeomH > 0 ? model.bgGeomH : (model && +model.h > 0 ? +model.h : 1);
+  return { w, h };
+}
+function lcBlockBgGeomHtml(model) {
+  if (!model || !model.bgGeom || typeof model.bgGeom !== 'object') return '';
+  const bg = String(model.bg == null ? '' : model.bg);
+  if (!bg || !lcSafeInlineBackground(bg)) return '';
+  const box = lcBlockBgGeomBox(model);
+  const geomCss = lcGeomCss(model.bgGeom, box.w, box.h);
+  return `<div style="width:100%;height:100%;background:${escapeHtml(bg)};${geomCss}"></div>`;
+}
+function lcBlockBgGeomKey(model) {
+  if (!model || !model.bgGeom || typeof model.bgGeom !== 'object') return '';
+  const bg = String(model.bg == null ? '' : model.bg);
+  if (!bg || !lcSafeInlineBackground(bg)) return '';
+  const box = lcBlockBgGeomBox(model);
+  let g = '';
+  try { g = JSON.stringify(model.bgGeom); } catch (_) { return ''; }
+  return 'bgg|' + box.w + 'x' + box.h + '|' + bg + '|' + g;
+}
+function lcBlockTextBgHtml(model) {
+  const fillHtml = lcBlockImgFillHtml(model);
+  if (fillHtml) return fillHtml;
+  return lcBlockBgGeomHtml(model);
+}
 async function pasteShapeListAsNewSlide(shapes, opts) {
   opts = opts || {};
   const title = opts.title || '粘贴的幻灯片';
@@ -7450,7 +7500,7 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const nx = (p.x - ox) / srcW, ny = (p.y - oy) / srcH, nw = p.w / srcW, nh = p.h / srcH;
         if (!(nw >= 0.01) || !(nh >= 0.005)) return;
         const kind = p.kind || 'text';
-        let content = '', fixedH = false, imgFill = null;
+        let content = '', fixedH = false, imgFill = null, rawBgGeom = null;
         if (kind === 'img') {
           const src = p.src || p.imgSrc || '';
           if (/^(data:|https?:|blob:)/i.test(src)) {
@@ -7474,9 +7524,14 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
           const fsLocal = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
           const rawFill = (p.imgFill && typeof p.imgFill === 'object' && /^(data:|https?:|blob:)/i.test(p.imgFill.src || '')) ? JSON.parse(JSON.stringify(p.imgFill)) : null;
           imgFill = rawFill;
-          const bgCss = (!imgFill && p.bg) ? 'background:' + p.bg + ';' : '';
+          rawBgGeom = null;
+          if (!imgFill && p.bg && p.bgGeom && typeof p.bgGeom === 'object') {
+            try { rawBgGeom = JSON.parse(JSON.stringify(p.bgGeom)); } catch (_) { rawBgGeom = null; }
+          }
+          const hasBgGeom = !!rawBgGeom;
+          const bgCss = (!imgFill && !hasBgGeom && p.bg) ? 'background:' + p.bg + ';' : '';
           content = `<div style="font-size:${fsLocal}px;line-height:1.28;${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
-          if (imgFill) fixedH = true;
+          if (imgFill || hasBgGeom) fixedH = true;
         }
         const wScreen = Math.max(24, nw * sr.w);
         const cx = sr.x + (nx + nw / 2) * sr.w;
@@ -7485,6 +7540,7 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)),
           ...(pRot ? { rot: pRot } : {}), ...(p.flipH ? { flipH: true } : {}), ...(p.flipV ? { flipV: true } : {}) };
         if (imgFill) { model.imgFill = imgFill; model.imgFillW = p.w; model.imgFillH = p.h; }
+        else if (rawBgGeom) { model.bg = p.bg; model.bgGeom = rawBgGeom; model.bgGeomW = p.w; model.bgGeomH = p.h; }
         // Set the final box height up front for fills / asynchronously-decoded images so
         // the placement maths measures the real footprint (not a not-yet-loaded img).
         if (fixedH) model.h = Math.max(12, Math.round((nh * sr.h) / sc));
@@ -10044,6 +10100,527 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             cgOffOk, JSON.stringify(cgOffDbg).slice(0, 220));
           showSlide(0);
         } catch (e) { t('clip: custGeom fixture selftest block', false, String(e)); }
+
+// — PPTX p:sp text shape solidFill/gradFill background geometry (bgGeom): preset/custom
+        //   geometry clips only a separate background layer, text stays unclipped/editable, legacy
+        //   no-geom / rect / no-fill blocks keep old DOM/content; copy, re-paste, undo/redo, Office HTML —
+        try {
+          const tbgCv = document.createElement('canvas'); tbgCv.width = 4; tbgCv.height = 2;
+          const tbgCx = tbgCv.getContext('2d');
+          tbgCx.fillStyle = '#DC1E1E'; tbgCx.fillRect(0, 0, 2, 2); tbgCx.fillStyle = '#1EAA3C'; tbgCx.fillRect(2, 0, 2, 2);
+          tbgCx.fillStyle = '#1E46DC'; tbgCx.fillRect(0, 1, 2, 1); tbgCx.fillStyle = '#F0C81E'; tbgCx.fillRect(2, 1, 2, 1);
+          const tbgPng = Uint8Array.from(atob(tbgCv.toDataURL('image/png').split(',')[1]), (c) => c.charCodeAt(0));
+          const tbgXf = (x, y, w, h, a) => `<a:xfrm${a || ''}><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const tbgGeom = (k, adj) => k === 'roundRect' && adj != null
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : (k ? `<a:prstGeom prst="${k}"><a:avLst/></a:prstGeom>` : '');
+          const tbgCust = (inner) => `<a:custGeom><a:avLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="100" h="100">${inner}</a:path></a:pathLst></a:custGeom>`;
+          const tbgMove = (x, y) => `<a:moveTo><a:pt x="${x}" y="${y}"/></a:moveTo>`;
+          const tbgLn = (x, y) => `<a:lnTo><a:pt x="${x}" y="${y}"/></a:lnTo>`;
+          const tbgClose = '<a:close/>';
+          const tbgSolid = (h) => `<a:solidFill><a:srgbClr val="${h}"/></a:solidFill>`;
+          const tbgGs = (pos, h, alpha) => `<a:gs pos="${pos}"><a:srgbClr val="${h}">${alpha == null ? '' : `<a:alpha val="${alpha}"/>`}</a:srgbClr></a:gs>`;
+          const tbgGrad = (stops, ang) => `<a:gradFill><a:gsLst>${stops}</a:gsLst><a:lin ang="${ang || 0}" scaled="1"/></a:gradFill>`;
+          const tbgBlip = (rel) => `<a:blipFill><a:blip r:embed="${rel}"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>`;
+          const tbgSp = (id, name, x, y, w, h, geomXml, fillXml, txt, xf) =>
+            `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>`
+            + `<p:spPr>${xf || tbgXf(x, y, w, h)}${geomXml || ''}${fillXml || ''}</p:spPr>`
+            + `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr><a:t>${txt}</a:t></a:r></a:p></p:txBody></p:sp>`;
+          const tbgWid = 220, tbgHei = 78;
+          const tbgCols = [20, 250, 480, 710], tbgRows = [20, 112, 204, 296, 388];
+          const tbgDiamond = tbgCust(tbgMove(50, 0) + tbgLn(100, 50) + tbgLn(50, 100) + tbgLn(0, 50) + tbgClose);
+          const tbgQuad = tbgCust(tbgMove(0, 0) + tbgLn(100, 0) + tbgLn(100, 100) + tbgLn(0, 60) + tbgClose);
+          const tbgBadCust = '<a:custGeom><a:avLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst>'
+            + `<a:path w="100" h="100">${tbgMove(0, 0) + tbgLn(100, 0) + tbgLn(100, 100) + tbgClose}</a:path>`
+            + `<a:path w="100" h="100">${tbgMove(0, 0) + tbgLn(50, 0) + tbgLn(50, 100) + tbgClose}</a:path></a:pathLst></a:custGeom>`
+            + tbgGeom('ellipse');
+          const tbgGrp = `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="TxtBgGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>`
+            + `<p:grpSpPr><a:xfrm><a:off x="${tbgCols[3] * 12700}" y="${tbgRows[2] * 12700}"/><a:ext cx="${tbgWid * 12700}" cy="${tbgHei * 12700}"/>`
+            + `<a:chOff x="0" y="0"/><a:chExt cx="${tbgWid * 2 * 12700}" cy="${tbgHei * 2 * 12700}"/></a:xfrm></p:grpSpPr>`
+            + tbgSp(21, 'TxtGroupTri', 0, 0, tbgWid * 2, tbgHei * 2, tbgGeom('triangle'), tbgSolid('7C3AED'), '组内三角')
+            + '</p:grpSp>';
+          const tbgEG = 'linear-gradient(90deg, #FF0000 0%, #0000FF 100%)';
+          const tbgTAG = 'linear-gradient(90deg, rgba(255, 0, 0, 0.5) 0%, rgba(0, 128, 0, 0.75) 100%)';
+          const tbgRG = 'linear-gradient(90deg, #AABBCC 0%, #112233 100%)';
+          const tbgCG = 'linear-gradient(90deg, rgba(46, 125, 50, 0.75) 0%, #FFEB3B 100%)';
+          const tbgSlideXml = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + tbgSp(2, 'TxtEllipseSolid', tbgCols[0], tbgRows[0], tbgWid, tbgHei, tbgGeom('ellipse'), tbgSolid('3366CC'), '椭圆实色')
+            + tbgSp(3, 'TxtRoundSolid', tbgCols[1], tbgRows[0], tbgWid, tbgHei, tbgGeom('roundRect', 25000), tbgSolid('2E7D32'), '圆角实色')
+            + tbgSp(4, 'TxtTriSolid', tbgCols[2], tbgRows[0], tbgWid, tbgHei, tbgGeom('triangle'), tbgSolid('6A1B9A'), '三角实色')
+            + tbgSp(5, 'TxtRectSolid', tbgCols[3], tbgRows[0], tbgWid, tbgHei, tbgGeom('rect'), tbgSolid('EEEEEE'), '矩形实色对照')
+            + tbgSp(6, 'TxtEllipseGrad', tbgCols[0], tbgRows[1], tbgWid, tbgHei, tbgGeom('ellipse'), tbgGrad(tbgGs(0, 'FF0000') + tbgGs(100000, '0000FF'), 0), '椭圆渐变')
+            + tbgSp(7, 'TxtTriAlphaGrad', tbgCols[1], tbgRows[1], tbgWid, tbgHei, tbgGeom('triangle'), tbgGrad(tbgGs(0, 'FF0000', 50000) + tbgGs(100000, '008000', 75000), 0), '三角半透渐变')
+            + tbgSp(8, 'TxtCustSolid', tbgCols[2], tbgRows[1], tbgWid, tbgHei, tbgDiamond, tbgSolid('F57C00'), '自定义实色')
+            + tbgSp(9, 'TxtRectGrad', tbgCols[3], tbgRows[1], tbgWid, tbgHei, tbgGeom('rect'), tbgGrad(tbgGs(0, 'AABBCC') + tbgGs(100000, '112233'), 0), '渐变对照')
+            + tbgSp(10, 'TxtCustGrad', tbgCols[0], tbgRows[2], tbgWid, tbgHei, tbgQuad, tbgGrad(tbgGs(0, '2E7D32', 75000) + tbgGs(100000, 'FFEB3B'), 0), '自定义渐变')
+            + tbgSp(11, 'TxtRotEllipse', tbgCols[1], tbgRows[2], tbgWid, tbgHei, tbgGeom('ellipse'), tbgSolid('C2185B'), '旋转椭圆', tbgXf(tbgCols[1], tbgRows[2], tbgWid, tbgHei, ' rot="1800000"'))
+            + tbgSp(12, 'TxtFlipRound', tbgCols[2], tbgRows[2], tbgWid, tbgHei, tbgGeom('roundRect', 25000), tbgSolid('0EA5E9'), '翻转圆角', tbgXf(tbgCols[2], tbgRows[2], tbgWid, tbgHei, ' flipH="1"'))
+            + tbgGrp
+            + tbgSp(13, 'TxtNoFill', tbgCols[0], tbgRows[3], tbgWid, tbgHei, tbgGeom('ellipse'), '', '无底对照')
+            + tbgSp(14, 'TxtBadCust', tbgCols[1], tbgRows[3], tbgWid, tbgHei, tbgBadCust, tbgSolid('DDDDDD'), '非法几何回退')
+            + tbgSp(15, 'TxtNoGeom', tbgCols[2], tbgRows[3], tbgWid, tbgHei, '', tbgSolid('BBBBBB'), '缺失几何回退')
+            + tbgSp(16, 'TxtBlipWins', tbgCols[3], tbgRows[3], tbgWid, tbgHei, tbgGeom('ellipse'), tbgSolid('123456') + tbgBlip('rId2'), '图片优先')
+            + tbgSp(17, 'TxtBadBlipFallback', tbgCols[0], tbgRows[4], tbgWid, tbgHei, tbgGeom('ellipse'), tbgSolid('22AA66') + tbgBlip('rIdMissing'), '坏图回退')
+            + '</p:spTree></p:cSld></p:sld>';
+          const tbgPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const tbgPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const tbgSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const tbgPptx = zipStore([
+            ['ppt/presentation.xml', tbgPres], ['ppt/_rels/presentation.xml.rels', tbgPresRels],
+            ['ppt/slides/slide1.xml', tbgSlideXml], ['ppt/slides/_rels/slide1.xml.rels', tbgSlideRels],
+            ['ppt/media/quad.png', tbgPng],
+          ]);
+          const tbgParsed = await parsePptxBytes(tbgPptx);
+          const tbgS0 = tbgParsed.slides[0] || {};
+          const tbgSh = tbgS0.shapes || [];
+          const tbgP = (txt) => tbgSh.find((s) => s.text === txt) || {};
+          const tbgEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+          const TP1 = tbgP('椭圆实色'), TP2 = tbgP('圆角实色'), TP3 = tbgP('三角实色'), TP4 = tbgP('矩形实色对照');
+          const TP5 = tbgP('椭圆渐变'), TP6 = tbgP('三角半透渐变'), TP7 = tbgP('自定义实色'), TP8 = tbgP('渐变对照');
+          const TP9 = tbgP('自定义渐变'), TP10 = tbgP('旋转椭圆'), TP11 = tbgP('翻转圆角'), TP12 = tbgP('组内三角');
+          const TP13 = tbgP('无底对照'), TP14 = tbgP('非法几何回退'), TP15 = tbgP('缺失几何回退'), TP16 = tbgP('图片优先'), TP17 = tbgP('坏图回退');
+          t('clip: text bgGeom parse — 17 text shapes; preset ellipse/roundRect(adj)/triangle + solid/grad fills carry bg/bgGeom/bgGeomW/H; rgba gradient, rot30, flipH, group scale 0.5 preserved',
+            tbgS0.skipped === 0 && tbgSh.length === 17 && tbgSh.every((s) => s.kind === 'text')
+              && TP1.bg === '#3366CC' && tbgEq(TP1.bgGeom, { prst: 'ellipse' }) && TP1.bgGeomW === 220 && TP1.bgGeomH === 78
+              && TP2.bg === '#2E7D32' && tbgEq(TP2.bgGeom, { prst: 'roundRect', adj: 0.25 }) && TP2.bgGeomW === 220 && TP2.bgGeomH === 78
+              && TP3.bg === '#6A1B9A' && tbgEq(TP3.bgGeom, { prst: 'triangle' }) && TP3.bgGeomW === 220 && TP3.bgGeomH === 78
+              && TP5.bg === tbgEG && tbgEq(TP5.bgGeom, { prst: 'ellipse' }) && TP5.bgGeomW === 220 && TP5.bgGeomH === 78
+              && TP6.bg === tbgTAG && tbgEq(TP6.bgGeom, { prst: 'triangle' }) && TP6.bgGeomW === 220 && TP6.bgGeomH === 78
+              && TP10.bg === '#C2185B' && tbgEq(TP10.bgGeom, { prst: 'ellipse' }) && TP10.rot === 30
+              && TP11.bg === '#0EA5E9' && tbgEq(TP11.bgGeom, { prst: 'roundRect', adj: 0.25 }) && TP11.flipH === true
+              && TP12.x === 710 && TP12.y === 204 && TP12.w === 220 && TP12.h === 78 && TP12.bg === '#7C3AED' && tbgEq(TP12.bgGeom, { prst: 'triangle' }) && TP12.bgGeomW === 220 && TP12.bgGeomH === 78,
+            JSON.stringify({ n: tbgSh.length, p1: [TP1.bg, TP1.bgGeom], p2: [TP2.bg, TP2.bgGeom], p6: [TP6.bg, TP6.bgGeom], p12: [TP12.x, TP12.y, TP12.w, TP12.h, TP12.bgGeom] }).slice(0, 360));
+          t('clip: text bgGeom parse — custom diamond/quad paths + solid/rgba gradient; rect controls/no-fill/invalid custom/missing geom keep legacy background (no bgGeom); bad blip falls back to solid+geom, valid blip wins',
+            TP7.bg === '#F57C00' && tbgEq(TP7.bgGeom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] }) && TP7.bgGeomW === 220 && TP7.bgGeomH === 78
+              && TP9.bg === tbgCG && tbgEq(TP9.bgGeom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 60]] }) && TP9.bgGeomW === 220 && TP9.bgGeomH === 78
+              && TP4.bg === '#EEEEEE' && !('bgGeom' in TP4)
+              && TP8.bg === tbgRG && !('bgGeom' in TP8)
+              && !('bg' in TP13) && !('bgGeom' in TP13)
+              && TP14.bg === '#DDDDDD' && !('bgGeom' in TP14)
+              && TP15.bg === '#BBBBBB' && !('bgGeom' in TP15)
+              && !!TP16.imgFill && tbgEq(TP16.imgFill.geom, { prst: 'ellipse' }) && !('bg' in TP16) && !('bgGeom' in TP16)
+              && TP17.bg === '#22AA66' && tbgEq(TP17.bgGeom, { prst: 'ellipse' }),
+            JSON.stringify({ p7: [TP7.bg, TP7.bgGeom], p9: [TP9.bg, TP9.bgGeom], t4: 'bgGeom' in TP4, t13: 'bg' in TP13, t14: 'bgGeom' in TP14, t16img: TP16.imgFill && TP16.imgFill.geom, t17: [TP17.bg, TP17.bgGeom] }).slice(0, 360));
+          const tbgN0 = liveSlides().length;
+          const sidB = await pastePptxSlideAsNewSlide(tbgParsed, 0);
+          await new Promise((r) => setTimeout(r, 120));
+          const tbgLive = () => liveSlides().find((s) => sidOf(s) === sidB) || null;
+          const blkB = sidB ? (slideStoreBySid(sidB).blocks || []) : [];
+          const tbgByTxt = (txt) => blkB.find((b) => {
+            const d = document.createElement('div'); d.innerHTML = b.content || '';
+            return (d.textContent || '').trim() === txt;
+          }) || {};
+          const b1 = tbgByTxt('椭圆实色'), b2 = tbgByTxt('圆角实色'), b3 = tbgByTxt('三角实色'), b4 = tbgByTxt('矩形实色对照');
+          const b5 = tbgByTxt('椭圆渐变'), b6 = tbgByTxt('三角半透渐变'), b7 = tbgByTxt('自定义实色'), b8 = tbgByTxt('渐变对照');
+          const b9 = tbgByTxt('自定义渐变'), b10 = tbgByTxt('旋转椭圆'), b11 = tbgByTxt('翻转圆角'), b12 = tbgByTxt('组内三角');
+          const b13 = tbgByTxt('无底对照'), b14 = tbgByTxt('非法几何回退'), b15 = tbgByTxt('缺失几何回退'), b16 = tbgByTxt('图片优先'), b17 = tbgByTxt('坏图回退');
+          const tbgBare = (b, txt) => new RegExp('^<div style="font-size:\\d+px;line-height:1\\.28;color:#1F2937;text-align:left;">' + txt + '</div>$').test(b.content || '')
+            && !/background:|clip-path|border-radius|linear-gradient/.test(b.content || '');
+          const tbgLegacy = (b, bgCss, txt) => {
+            const s = b.content || '';
+            return s.startsWith('<div style="font-size:') && s.includes('line-height:1.28;color:#1F2937;background:' + bgCss + ';text-align:left;">' + txt + '</div>')
+              && !('bg' in b) && !('bgGeom' in b) && !('h' in b) && !/clip-path|border-radius/.test(s);
+          };
+          t('clip: text bgGeom paste — geometry text models carry bg/bgGeom/bgGeomW/H + fixed height, content is bare text (no background/clip-path); preset/custom/gradient/rgba/rot/flip/group/fallback all mapped',
+            !!sidB && liveSlides().length === tbgN0 + 1 && blkB.length === 17
+              && b1.type === 'html' && b1.bg === '#3366CC' && tbgEq(b1.bgGeom, { prst: 'ellipse' }) && b1.bgGeomW === 220 && b1.bgGeomH === 78 && typeof b1.h === 'number' && b1.h > 0 && tbgBare(b1, '椭圆实色')
+              && b2.bg === '#2E7D32' && tbgEq(b2.bgGeom, { prst: 'roundRect', adj: 0.25 }) && tbgBare(b2, '圆角实色')
+              && b3.bg === '#6A1B9A' && tbgEq(b3.bgGeom, { prst: 'triangle' }) && tbgBare(b3, '三角实色')
+              && b5.bg === tbgEG && tbgEq(b5.bgGeom, { prst: 'ellipse' }) && tbgBare(b5, '椭圆渐变')
+              && b6.bg === tbgTAG && tbgEq(b6.bgGeom, { prst: 'triangle' }) && tbgBare(b6, '三角半透渐变')
+              && b7.bg === '#F57C00' && tbgEq(b7.bgGeom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] }) && tbgBare(b7, '自定义实色')
+              && b9.bg === tbgCG && tbgEq(b9.bgGeom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 60]] }) && tbgBare(b9, '自定义渐变')
+              && b10.rot === 30 && b10.bg === '#C2185B' && tbgEq(b10.bgGeom, { prst: 'ellipse' }) && tbgBare(b10, '旋转椭圆')
+              && b11.flipH === true && b11.bg === '#0EA5E9' && tbgEq(b11.bgGeom, { prst: 'roundRect', adj: 0.25 }) && tbgBare(b11, '翻转圆角')
+              && b12.bg === '#7C3AED' && tbgEq(b12.bgGeom, { prst: 'triangle' }) && b12.bgGeomW === 220 && b12.bgGeomH === 78 && tbgBare(b12, '组内三角')
+              && b17.bg === '#22AA66' && tbgEq(b17.bgGeom, { prst: 'ellipse' }) && tbgBare(b17, '坏图回退')
+              && !/NaN/.test(JSON.stringify(blkB)),
+            JSON.stringify({ n: blkB.length, b1: [b1.bg, b1.bgGeom, b1.bgGeomW, b1.bgGeomH, b1.content], b7: [b7.bg, b7.bgGeom], b12: [b12.bg, b12.bgGeom], b17: [b17.bg, b17.bgGeom] }).slice(0, 420));
+          t('clip: text bgGeom paste controls — rect solid/grad, no-fill, invalid custom, missing geom keep exact legacy content background + no new model keys/fixed height; imgFill priority (ellipse geom, no bgGeom) kept',
+            tbgLegacy(b4, '#EEEEEE', '矩形实色对照')
+              && tbgLegacy(b8, 'linear-gradient(90deg, #AABBCC 0%, #112233 100%)', '渐变对照')
+              && tbgBare(b13, '无底对照') && !('bg' in b13) && !('bgGeom' in b13) && !('h' in b13)
+              && tbgLegacy(b14, '#DDDDDD', '非法几何回退')
+              && tbgLegacy(b15, '#BBBBBB', '缺失几何回退')
+              && b16.type === 'html' && !!b16.imgFill && tbgEq(b16.imgFill.geom, { prst: 'ellipse' }) && !('bg' in b16) && !('bgGeom' in b16) && typeof b16.h === 'number' && b16.h > 0 && tbgBare(b16, '图片优先'),
+            JSON.stringify({ b4: [b4.content, 'bgGeom' in b4, 'h' in b4], b8: [b8.content, 'bgGeom' in b8], b13: b13.content, b14: [b14.content, 'bgGeom' in b14], b16: [!!b16.imgFill, b16.imgFill && b16.imgFill.geom, 'bgGeom' in b16, b16.content] }).slice(0, 420));
+
+          const tbgBe = (b) => (b && b.id && tbgLive()) ? tbgLive().querySelector(`.edit-block[data-bid="${b.id}"]`) : null;
+          const tbgInfo = (b) => {
+            const be = tbgBe(b), body = be && be.querySelector('.eb-body'), layer = be && be.querySelector(':scope > .eb-bgshape');
+            const inner = layer && layer.firstElementChild, cs = inner ? getComputedStyle(inner) : null;
+            const bcs = body ? getComputedStyle(body) : null;
+            return {
+              be, body, layer, inner, style: inner ? inner.getAttribute('style') || '' : '',
+              clip: cs ? cs.clipPath || '' : '', br: cs ? cs.borderTopLeftRadius || '' : '', bgc: cs ? cs.backgroundColor || '' : '', bgi: cs ? cs.backgroundImage || '' : '',
+              bodyClip: bcs ? bcs.clipPath || '' : '', bodyText: body ? (body.innerText || '').trim() : '',
+              kids: be ? Array.from(be.children) : [],
+            };
+          };
+          const tbgLayerOk = (inf, txt) => {
+            if (!inf.be || !inf.body || !inf.layer || !inf.inner) return false;
+            const bi = inf.kids.indexOf(inf.layer), ti = inf.kids.indexOf(inf.body);
+            return bi >= 0 && ti > bi && inf.be.querySelectorAll(':scope > .eb-bgshape').length === 1
+              && inf.layer.style.position === 'absolute' && inf.layer.style.inset === '0px' && inf.layer.style.pointerEvents === 'none'
+              && !inf.layer.innerText.replace(/\s+/g, '') && inf.layer.textContent === '' && !inf.layer.hasAttribute('data-bid')
+              && inf.body.style.position === 'relative' && inf.body.style.zIndex === '1'
+              && inf.bodyClip === 'none' && inf.bodyText === txt
+              && !inf.body.querySelector('.eb-bgshape') && !/background:|clip-path|border-radius/.test(inf.body.getAttribute('style') || '');
+          };
+          let tbgDomPreset = false, tbgDomCustom = false, tbgDomTf = false, tbgDomLegacy = false, tbgDomDbg = {};
+          if (tbgLive()) {
+            try {
+              const i1 = tbgInfo(b1), i2 = tbgInfo(b2), i3 = tbgInfo(b3), i5 = tbgInfo(b5), i6 = tbgInfo(b6);
+              tbgDomPreset = tbgLayerOk(i1, '椭圆实色') && i1.br === '50%' && i1.style === 'width:100%;height:100%;background:#3366CC;border-radius:50%;' && i1.bgc === 'rgb(51, 102, 204)'
+                && tbgLayerOk(i2, '圆角实色') && i2.style === 'width:100%;height:100%;background:#2E7D32;border-radius:8.864% / 25.000%;' && /^8\.864% 25%/.test(i2.br)
+                && tbgLayerOk(i3, '三角实色') && i3.style === 'width:100%;height:100%;background:#6A1B9A;clip-path:polygon(50% 0%, 100% 100%, 0% 100%);' && /^polygon\(/.test(i3.clip) && i3.bgc === 'rgb(106, 27, 154)'
+                && tbgLayerOk(i5, '椭圆渐变') && i5.br === '50%' && i5.style.includes('background:' + tbgEG + ';') && /^linear-gradient\(/.test(i5.bgi)
+                && tbgLayerOk(i6, '三角半透渐变') && i6.style.includes('rgba(255, 0, 0, 0.5)') && i6.style.includes('rgba(0, 128, 0, 0.75)') && /^polygon\(/.test(i6.clip) && /^linear-gradient\(/.test(i6.bgi);
+              tbgDomDbg = { i1: [i1.br, i1.style, i1.bgc], i2: [i2.br, i2.style], i3: [i3.clip.slice(0, 30), i3.style], i5: [i5.br, i5.bgi.slice(0, 40)], i6: [i6.clip.slice(0, 30), i6.style.slice(0, 95)] };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom DOM preset — separate .eb-bgshape layer before .eb-body; ellipse 50%, roundRect 8.864%/25%, triangle polygon clip on layer only; body clip none, position relative/z1, text exact editable; gradient + rgba kept',
+            tbgDomPreset, JSON.stringify(tbgDomDbg).slice(0, 420));
+          if (tbgLive()) {
+            try {
+              const i7 = tbgInfo(b7), i9 = tbgInfo(b9);
+              tbgDomCustom = tbgLayerOk(i7, '自定义实色') && i7.style === 'width:100%;height:100%;background:#F57C00;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);' && /^polygon\(/.test(i7.clip)
+                && tbgLayerOk(i9, '自定义渐变') && i9.style === 'width:100%;height:100%;background:' + tbgCG + ';clip-path:polygon(0% 0%, 100% 0%, 100% 100%, 0% 60%);' && /^polygon\(/.test(i9.clip) && /^linear-gradient\(/.test(i9.bgi);
+              tbgDomDbg.custom = { i7: [i7.clip.slice(0, 40), i7.style], i9: [i9.clip.slice(0, 40), i9.style.slice(0, 120)] };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom DOM custom — custom polygon clip-path on background layer; custom gradient rgba/hex gradient + quad polygon; .eb-body unclipped, layer has no text', tbgDomCustom, JSON.stringify(tbgDomDbg.custom || {}).slice(0, 360));
+          if (tbgLive()) {
+            try {
+              const i10 = tbgInfo(b10), i11 = tbgInfo(b11), i12 = tbgInfo(b12);
+              const be10 = i10.be, be11 = i11.be;
+              tbgDomTf = tbgLayerOk(i10, '旋转椭圆') && /rotate\(30deg\)/.test((be10 && be10.getAttribute('style')) || '') && i10.br === '50%'
+                && tbgLayerOk(i11, '翻转圆角') && /scaleX\(-1\)/.test((be11 && be11.getAttribute('style')) || '') && i11.style.includes('border-radius:8.864% / 25.000%;')
+                && tbgLayerOk(i12, '组内三角') && /^polygon\(/.test(i12.clip) && i12.style === 'width:100%;height:100%;background:#7C3AED;clip-path:polygon(50% 0%, 100% 100%, 0% 100%);'
+                && (be10 && be10.querySelector(':scope > .eb-bgshape') && getComputedStyle(be10.querySelector(':scope > .eb-bgshape')).transform === 'none')
+                && !/NaN/.test(tbgLive().innerHTML);
+              tbgDomDbg.tf = { r: (be10 && be10.getAttribute('style')) || '', f: (be11 && be11.getAttribute('style')) || '', i12: i12.clip.slice(0, 40) };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom DOM transforms/group — rot30 outer transform and flipH scaleX(-1) apply to bg layer + body together; grouped triangle child carries triangle layer; no NaN, inner layer untransformed', tbgDomTf, JSON.stringify(tbgDomDbg.tf || {}).slice(0, 300));
+          if (tbgLive()) {
+            try {
+              const e4 = tbgInfo(b4), e8 = tbgInfo(b8), e13 = tbgInfo(b13), e14 = tbgInfo(b14), e15 = tbgInfo(b15), e16 = tbgInfo(b16), e17 = tbgInfo(b17);
+              const beAny = (inf) => inf.be;
+              const noLayerBody = (inf, txt) => inf.be && inf.body && !inf.be.querySelector(':scope > .eb-bgshape') && !inf.be.querySelector(':scope > .eb-fillbg')
+                && inf.body.style.position === '' && inf.body.style.zIndex === '' && inf.bodyClip === 'none' && inf.bodyText === txt;
+              const innerBgStyle = (b) => { const be = tbgBe(b); const body = be && be.querySelector('.eb-body'); const d = body && body.querySelector('div'); return d ? d.getAttribute('style') || '' : ''; };
+              const be16 = beAny(e16), be17 = beAny(e17);
+              const fb16 = be16 && be16.querySelector(':scope > .eb-fillbg'), bs16 = be16 && be16.querySelector(':scope > .eb-bgshape');
+              const fb17 = be17 && be17.querySelector(':scope > .eb-fillbg');
+              tbgDomLegacy = noLayerBody(e4, '矩形实色对照') && innerBgStyle(b4).includes('background:#EEEEEE;')
+                && noLayerBody(e8, '渐变对照') && innerBgStyle(b8).includes('background:linear-gradient(90deg, #AABBCC 0%, #112233 100%);')
+                && noLayerBody(e13, '无底对照') && !/background:/.test(innerBgStyle(b13) || '')
+                && noLayerBody(e14, '非法几何回退') && innerBgStyle(b14).includes('background:#DDDDDD;')
+                && noLayerBody(e15, '缺失几何回退') && innerBgStyle(b15).includes('background:#BBBBBB;')
+                && !!be16 && !!fb16 && !bs16 && fb16.innerHTML.includes('border-radius:50%;') && /data:image\/png/.test(fb16.innerHTML) && e16.bodyClip === 'none' && e16.bodyText === '图片优先' && e16.body.style.position === 'relative'
+                && !!be17 && !fb17 && !!e17.layer && e17.br === '50%' && e17.style.includes('background:#22AA66;border-radius:50%;') && e17.bodyClip === 'none' && e17.bodyText === '坏图回退'
+                && !/NaN/.test(tbgLive().innerHTML);
+              tbgDomDbg.leg = { b4: innerBgStyle(b4), b8: innerBgStyle(b8).slice(0, 80), b13: innerBgStyle(b13), b16fb: !!fb16, b16bg: !!bs16, b17: e17.br };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom legacy DOM controls — rect/no-fill/invalid/missing keep old content background, no .eb-bgshape/.eb-fillbg, body position/zIndex empty; imgFill block keeps .eb-fillbg (ellipse) with no bg shape; bad blip fallback renders .eb-bgshape ellipse', tbgDomLegacy, JSON.stringify(tbgDomDbg.leg || {}).slice(0, 360));
+
+          let tbgRerenderOk = false, tbgRerenderDbg = {};
+          if (tbgLive() && b1.id && b7.id && b2.id && b12.id) {
+            try {
+              const el0 = tbgLive(), be1a = tbgBe(b1), be7a = tbgBe(b7), lay1a = be1a && be1a.querySelector(':scope > .eb-bgshape'), lay7a = be7a && be7a.querySelector(':scope > .eb-bgshape');
+              const html1a = lay1a ? lay1a.innerHTML : '', html7a = lay7a ? lay7a.innerHTML : '';
+              const contentBefore = [b1.content, b7.content, b2.content, b12.content].join('|');
+              const modelBefore = JSON.stringify([b1.bg, b1.bgGeom, b1.bgGeomW, b1.bgGeomH]);
+              renderBlock(el0, sidB, b1); renderBlock(el0, sidB, b7); renderBlock(el0, sidB, b2); renderBlock(el0, sidB, b12);
+              const el1 = tbgLive(), be1b = tbgBe(b1), be7b = tbgBe(b7), lay1b = be1b && be1b.querySelector(':scope > .eb-bgshape'), lay7b = be7b && be7b.querySelector(':scope > .eb-bgshape');
+              const contentAfter = [b1.content, b7.content, b2.content, b12.content].join('|');
+              const modelAfter = JSON.stringify([b1.bg, b1.bgGeom, b1.bgGeomW, b1.bgGeomH]);
+              const sameLayers = lay1b === lay1a && lay7b === lay7a && lay1b.innerHTML === html1a && lay7b.innerHTML === html7a
+                && be1b.querySelectorAll(':scope > .eb-bgshape').length === 1 && be7b.querySelectorAll(':scope > .eb-bgshape').length === 1;
+              const stillGeom = getComputedStyle(lay1b.firstElementChild).borderTopLeftRadius === '50%' && /^polygon\(/.test(getComputedStyle(lay7b.firstElementChild).clipPath || '');
+              const stillLayerOk = tbgLayerOk(tbgInfo(b1), '椭圆实色') && tbgLayerOk(tbgInfo(b7), '自定义实色');
+              const savedGeom = b1.bgGeom;
+              b1.bgGeom = null;
+              renderBlock(el1, sidB, b1);
+              const offBe = tbgBe(b1), offBody = offBe && offBe.querySelector('.eb-body');
+              const offOk = !!offBe && !offBe.querySelector(':scope > .eb-bgshape') && !!offBody && offBody.style.position === '' && offBody.style.zIndex === '' && offBody.innerText.trim() === '椭圆实色';
+              b1.bgGeom = savedGeom;
+              renderBlock(el1, sidB, b1);
+              const backBe = tbgBe(b1), backBody = backBe && backBe.querySelector('.eb-body'), backLay = backBe && backBe.querySelector(':scope > .eb-bgshape');
+              const backOk = !!backLay && backLay.nextSibling === backBody && getComputedStyle(backLay.firstElementChild).borderTopLeftRadius === '50%'
+                && backBody.style.position === 'relative' && backBody.style.zIndex === '1' && getComputedStyle(backBody).clipPath === 'none' && backBody.innerText.trim() === '椭圆实色';
+              tbgRerenderOk = sameLayers && contentBefore === contentAfter && modelBefore === modelAfter && stillGeom && stillLayerOk && offOk && backOk;
+              tbgRerenderDbg = { sameLayers, content: contentBefore === contentAfter, model: modelBefore === modelAfter, stillGeom, stillLayerOk, offOk, backOk };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom re-render is idempotent — same .eb-bgshape layer node/innerHTML, single layer before body, model/content unchanged, computed geometry survives; removing bgGeom drops layer + body stacking styles, restoring re-inserts layer before body', tbgRerenderOk, JSON.stringify(tbgRerenderDbg).slice(0, 320));
+
+          let tbgHelperOk = false;
+          try {
+            const h1 = lcBlockBgGeomHtml({ bg: '#ABCDEF', bgGeom: { prst: 'custom', pts: [] }, bgGeomW: 100, bgGeomH: 50 });
+            const h2 = lcBlockBgGeomHtml({ bg: '#ABCDEF', bgGeom: { prst: 'ellipse' }, bgGeomW: 0, bgGeomH: 0, w: 200, h: 100 });
+            const h3 = lcBlockBgGeomHtml({ bg: 'url(javascript:alert(1))', bgGeom: { prst: 'ellipse' }, bgGeomW: 100, bgGeomH: 50 });
+            const k0 = lcBlockBgGeomKey({ bg: '#ABCDEF', bgGeom: null });
+            const k1 = lcBlockBgGeomKey({ bg: '#ABCDEF', bgGeom: { prst: 'ellipse' }, bgGeomW: 100, bgGeomH: 50 });
+            const h4 = lcBlockBgGeomHtml({ bg: '#ABCDEF' });
+            const h5 = lcBlockTextBgHtml(b1);
+            const pri = !b16 || (lcBlockTextBgHtml(b16) === lcBlockImgFillHtml(b16) && !/123456/.test(lcBlockTextBgHtml(b16)));
+            tbgHelperOk = h1 === '<div style="width:100%;height:100%;background:#ABCDEF;"></div>'
+              && h2 === '<div style="width:100%;height:100%;background:#ABCDEF;border-radius:50%;"></div>'
+              && h3 === '' && h4 === '' && k0 === '' && k1 === 'bgg|100x50|#ABCDEF|{"prst":"ellipse"}'
+              && h5 === '<div style="width:100%;height:100%;background:#3366CC;border-radius:50%;"></div>' && pri;
+          } catch (_) {}
+          t('clip: text bgGeom helpers — invalid geom falls back rectangular layer, missing/invalid bg returns empty (never unsafe url), box falls back to model w/h, key stable, lcBlockTextBgHtml preserves imgFill priority', tbgHelperOk);
+
+          let tbgEditOk = false, tbgEditDbg = {};
+          if (tbgLive() && b1.id) {
+            try {
+              const elE = tbgLive(), be1 = tbgBe(b1), body1 = be1 && be1.querySelector('.eb-body'), lay1 = be1 && be1.querySelector(':scope > .eb-bgshape');
+              const baseContent = b1.content, baseBg = b1.bg, baseGeom = JSON.stringify(b1.bgGeom), layerHtml = lay1 ? lay1.innerHTML : '';
+              const r = body1 ? body1.getBoundingClientRect() : null;
+              const beforeEditText = !textEditEl && body1 && !body1.hasAttribute('contenteditable');
+              if (body1 && r) body1.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: r.left + 8, clientY: r.top + 8 }));
+              const entered = textEditEl === body1 && body1.getAttribute('contenteditable') === 'true';
+              const leaf = body1 && body1.firstElementChild;
+              if (leaf) leaf.textContent = '椭圆实色改';
+              if (body1) body1.dispatchEvent(new Event('input', { bubbles: true }));
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+              const curB = () => ((slideStoreBySid(sidB) || {}).blocks || []).find((x) => x.id === b1.id) || {};
+              const curInf = () => tbgInfo(curB());
+              const b1e = curB(), infE = curInf();
+              const outOk = !textEditEl && /椭圆实色改/.test(b1e.content || '') && !/background:|clip-path/.test(b1e.content || '')
+                && b1e.bg === baseBg && JSON.stringify(b1e.bgGeom) === baseGeom
+                && !!infE.layer && infE.br === '50%' && infE.bodyClip === 'none' && infE.bodyText === '椭圆实色改'
+                && (infE.layer.innerHTML === layerHtml);
+              undo(); await new Promise((res) => setTimeout(res, 50));
+              const b1u = curB(), infU = curInf();
+              const undoOk = b1u.content === baseContent && b1u.bg === baseBg && JSON.stringify(b1u.bgGeom) === baseGeom
+                && !!infU.layer && infU.br === '50%' && infU.bodyClip === 'none' && infU.bodyText === '椭圆实色';
+              redo(); await new Promise((res) => setTimeout(res, 50));
+              const b1r = curB(), infR = curInf();
+              const redoOk = /椭圆实色改/.test(b1r.content || '') && JSON.stringify(b1r.bgGeom) === baseGeom
+                && !!infR.layer && infR.br === '50%' && infR.bodyText === '椭圆实色改';
+              undo(); await new Promise((res) => setTimeout(res, 50));
+              const b1b = curB(), infB = curInf();
+              const backOk = b1b.content === baseContent && JSON.stringify(b1b.bgGeom) === baseGeom && !!infB.layer && infB.br === '50%' && infB.bodyText === '椭圆实色';
+              tbgEditOk = beforeEditText && entered && outOk && undoOk && redoOk && backOk;
+              tbgEditDbg = { beforeEditText, entered, outOk, undoOk, redoOk, backOk, body: (b1b.content || '').slice(-30) };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom inline edit — dblclick/beginTextEdit on unclipped body; input updates model.content only (bg/bgGeom/layer unchanged); Esc exits; single undo/redo restores text with ellipse layer preserved', tbgEditOk, JSON.stringify(tbgEditDbg).slice(0, 320));
+
+          const tbgReadPay = (model) => {
+            clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+            const el = tbgLive() && model && model.id ? tbgLive().querySelector(`.edit-block[data-bid="${model.id}"]`) : null;
+            if (el) selectBlock(el);
+            const pay = collectSelectionClipboardPayload();
+            const str = pay ? copyPayloadStrings(pay) : { html: '', plain: '' };
+            clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+            return { pay, str, it: pay && pay.items && pay.items[0] };
+          };
+          const tbgClipOnlyBg = (html, txt) => {
+            const d = document.createElement('div'); d.innerHTML = html || '';
+            const clipped = Array.from(d.querySelectorAll('*')).filter((el) => /clip-path|border-radius/.test(el.getAttribute('style') || ''));
+            const leaves = Array.from(d.querySelectorAll('*')).filter((el) => (el.textContent || '').trim() === txt && el.children.length === 0);
+            return clipped.length > 0 && clipped.every((el) => !(el.textContent || '').includes(txt))
+              && leaves.length >= 1 && leaves.every((el) => {
+                let p = el;
+                while (p) { if (/clip-path/.test((p.getAttribute && p.getAttribute('style')) || '')) return false; p = p.parentElement; }
+                return true;
+              });
+          };
+          let tbgCopyOk = false, tbgCopyDbg = {};
+          if (b1.id && b7.id && b9.id) {
+            try {
+              const p1 = tbgReadPay(b1), p7 = tbgReadPay(b7), p9 = tbgReadPay(b9);
+              const it1 = p1.it || {}, it7 = p7.it || {}, it9 = p9.it || {};
+              const polyD = 'clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);';
+              const polyQ = 'clip-path:polygon(0% 0%, 100% 0%, 100% 100%, 0% 60%);';
+              const plainClean = (it, str, txt) => String(it.plain || '').trim() === txt && !/background|clip-path|border-radius|linear-gradient/.test(String(it.plain || ''))
+                && String(str.plain || '').includes(txt) && !/clip-path|border-radius/.test(String(str.plain || ''));
+              tbgCopyOk = !!(it1.kind === 'block' && it1.model && it1.model.bg === '#3366CC' && tbgEq(it1.model.bgGeom, { prst: 'ellipse' }) && it1.model.bgGeomW === 220 && it1.model.bgGeomH === 78
+                  && !/background:|clip-path/.test(it1.model.content || '') && (it1.html || '').includes('background:#3366CC;border-radius:50%;') && tbgClipOnlyBg(it1.html, '椭圆实色')
+                  && String(p1.str.html || '').startsWith('<!--lcdeck-clip:') && (p1.str.html || '').includes('background:#3366CC;border-radius:50%;') && plainClean(it1, p1.str, '椭圆实色'))
+                && !!(it7.kind === 'block' && it7.model && it7.model.bg === '#F57C00' && tbgEq(it7.model.bgGeom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] })
+                  && (it7.html || '').includes('background:#F57C00;' + polyD) && tbgClipOnlyBg(it7.html, '自定义实色') && (p7.str.html || '').includes(polyD) && plainClean(it7, p7.str, '自定义实色'))
+                && !!(it9.kind === 'block' && it9.model && it9.model.bg === tbgCG && tbgEq(it9.model.bgGeom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 60]] })
+                  && (it9.html || '').includes(tbgCG) && (it9.html || '').includes(polyQ) && tbgClipOnlyBg(it9.html, '自定义渐变') && (p9.str.html || '').includes(polyQ) && plainClean(it9, p9.str, '自定义渐变'));
+              tbgCopyDbg = { p1: [it1.kind, it1.model && it1.model.bgGeom, (it1.html || '').length], p7: [it7.kind, it7.model && it7.model.bgGeom, (it7.html || '').length], p9: [it9.kind, it9.model && it9.model.bg, (it9.html || '').length] };
+              // keep payloads for object re-paste test below
+              window.__tbgPays = { p1, p7, p9 };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom object copy — payload deep keeps bg/bgGeom/bgGeomW/H; item HTML and clip strings carry background layer clip/border-radius with text unclipped; plain text only (no CSS/geometry tokens)', tbgCopyOk, JSON.stringify(tbgCopyDbg).slice(0, 360));
+
+          let tbgObjRePasteOk = false, tbgObjRePasteDbg = [];
+          if (window.__tbgPays && b1.id && b7.id && b9.id) {
+            try {
+              const pays = window.__tbgPays;
+              const cases = [
+                { p: pays.p1, txt: '椭圆实色', geom: { prst: 'ellipse' }, poly: false, bg: '#3366CC' },
+                { p: pays.p7, txt: '自定义实色', geom: { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] }, poly: true, bg: '#F57C00' },
+                { p: pays.p9, txt: '自定义渐变', geom: { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 60]] }, poly: true, bg: tbgCG },
+              ];
+              let allOk = true;
+              for (const c of cases) {
+                const curBefore = (slideStoreBySid(sidB) || {}).blocks || [];
+                const nb = curBefore.length, np = liveSlides().length;
+                const beforeIds = new Set(curBefore.map((x) => x.id));
+                const added = c.p.pay ? await doPasteParts({ html: c.p.str.html, plain: c.p.str.plain, payload: c.p.pay }) : 0;
+                await new Promise((res) => setTimeout(res, 100));
+                const cur = (slideStoreBySid(sidB) || {}).blocks || [];
+                const addedB = cur.find((x) => !beforeIds.has(x.id));
+                let ok = !!addedB && added >= 1 && liveSlides().length === np && cur.length === nb + added;
+                let cp = '', br = '';
+                if (ok) {
+                  const elNow = tbgLive();
+                  const be = elNow && elNow.querySelector(`.edit-block[data-bid="${addedB.id}"]`);
+                  const body = be && be.querySelector('.eb-body');
+                  const lay = be && be.querySelector(':scope > .eb-bgshape');
+                  const inr = lay && lay.firstElementChild;
+                  const cs = inr ? getComputedStyle(inr) : null;
+                  cp = cs ? cs.clipPath || '' : ''; br = cs ? cs.borderTopLeftRadius || '' : '';
+                  ok = tbgEq(addedB.bgGeom, c.geom) && addedB.bg === c.bg && addedB.bgGeomW === 220 && addedB.bgGeomH === 78
+                    && !/background:|clip-path/.test(addedB.content || '') && !/NaN/.test(JSON.stringify(addedB))
+                    && !!be && !!lay && !!body && body.innerText.trim() === c.txt
+                    && getComputedStyle(body).clipPath === 'none' && body.style.position === 'relative'
+                    && (c.poly ? /^polygon\(/.test(cp) : br === '50%')
+                    && !/NaN/.test(elNow.innerHTML);
+                }
+                allOk = allOk && ok;
+                undo(); await new Promise((res) => setTimeout(res, 60));
+                const back = (slideStoreBySid(sidB) || {}).blocks || [];
+                const elBack = tbgLive();
+                const okUndo = back.length === nb && liveSlides().length === np && !!back.find((x) => x.id === b1.id) && !!back.find((x) => x.id === b7.id)
+                  && !!elBack && !!elBack.querySelector(`.edit-block[data-bid="${b1.id}"] > .eb-bgshape`)
+                  && !!elBack.querySelector(`.edit-block[data-bid="${b7.id}"] > .eb-bgshape`);
+                allOk = allOk && okUndo;
+                tbgObjRePasteDbg.push({ txt: c.txt, added: !!addedB, ok, undo: okUndo, cp: cp.slice(0, 26), br });
+                clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+              }
+              tbgObjRePasteOk = allOk;
+            } catch (_) {}
+          }
+          t('clip: text bgGeom object re-paste — payload paste back preserves bg model + rendered .eb-bgshape ellipse/custom polygon + unclipped text; single undo per case restores original block count and existing layers', tbgObjRePasteOk, JSON.stringify(tbgObjRePasteDbg).slice(0, 360));
+
+          let tbgSlideCopyOk = false, tbgSlideCopyDbg = {};
+          let tbgSpB = null;
+          if (tbgLive()) {
+            try {
+              const idx = liveSlides().indexOf(tbgLive());
+              tbgSpB = buildCopiedSlidePayload(idx);
+              const spStr = slidePayloadStrings(tbgSpB, tbgLive());
+              const spBlocks = (tbgSpB && tbgSpB.blocks) || [];
+              const sB1 = spBlocks.find((b) => b && b.bg === '#3366CC' && tbgEq(b.bgGeom, { prst: 'ellipse' })) || {};
+              const sB7 = spBlocks.find((b) => b && b.bg === '#F57C00' && b.bgGeom && b.bgGeom.prst === 'custom') || {};
+              const sB9 = spBlocks.find((b) => b && b.bg === tbgCG && b.bgGeom && b.bgGeom.prst === 'custom') || {};
+              const sB12 = spBlocks.find((b) => b && b.bg === '#7C3AED' && b.bgGeom && b.bgGeom.prst === 'triangle') || {};
+              const sB4 = spBlocks.find((b) => b && (b.content || '').includes('矩形实色对照')) || {};
+              const sB16 = spBlocks.find((b) => b && (b.content || '').includes('图片优先')) || {};
+              const off = String(spStr.office || ''), html = String(spStr.html || ''), plain = String(spStr.plain || '');
+              tbgSlideCopyOk = !!tbgSpB && spBlocks.length === 17
+                && !!sB1.id && sB1.bgGeomW === 220 && sB1.bgGeomH === 78 && tbgBare(sB1, '椭圆实色')
+                && !!sB7.id && tbgEq(sB7.bgGeom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] })
+                && !!sB9.id && tbgEq(sB9.bgGeom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 60]] })
+                && !!sB12.id && sB12.bgGeomW === 220 && sB12.bgGeomH === 78
+                && !('bgGeom' in sB4) && !('bg' in sB4) && (sB4.content || '').includes('background:#EEEEEE;')
+                && !!sB16.imgFill && tbgEq(sB16.imgFill.geom, { prst: 'ellipse' }) && !('bgGeom' in sB16)
+                && off.length > 0 && !/NaN/.test(off)
+                && off.includes('background:#3366CC;border-radius:50%;')
+                && off.includes('background:#F57C00;') && off.includes('clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);')
+                && off.includes(tbgCG) && off.includes('clip-path:polygon(0% 0%, 100% 0%, 100% 100%, 0% 60%);')
+                && off.includes('background:#2E7D32;') && off.includes('background:#6A1B9A;') && off.includes('background:#7C3AED;')
+                && html.includes('lcdeck-slide:') && !/NaN/.test(html) && html.includes('background:#3366CC;border-radius:50%;')
+                && plain.includes('椭圆实色') && plain.includes('自定义渐变') && !/clip-path|border-radius|linear-gradient/.test(plain)
+                && !/NaN/.test(JSON.stringify(spBlocks));
+              tbgSlideCopyDbg = { n: spBlocks.length, s1: !!sB1.id, s7: !!sB7.id, s9: !!sB9.id, s12: !!sB12.id, off: off.length, html: html.length, plain: plain.length };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom whole-slide copy — payload keeps all 17 models with bg/bgGeom/boxes (legacy no-geom controls unmodified); Office/HTML strings carry clipped background layers + text, plain only text; no NaN', tbgSlideCopyOk, JSON.stringify(tbgSlideCopyDbg).slice(0, 320));
+
+          let tbgOfficeOk = false, tbgOfficeDbg = {};
+          if (tbgLive()) {
+            try {
+              const off = buildOfficeSlideHtml(tbgLive()) || '';
+              const od = new DOMParser().parseFromString(off, 'text/html');
+              const wrap = od.body.firstElementChild;
+              const allDivs = Array.from(od.querySelectorAll('div'));
+              const clipLayers = allDivs.filter((d) => /clip-path:polygon\(|border-radius:/.test(d.getAttribute('style') || ''));
+              const targetTexts = ['椭圆实色', '圆角实色', '三角实色', '椭圆渐变', '三角半透渐变', '自定义实色', '自定义渐变', '旋转椭圆', '翻转圆角', '组内三角', '坏图回退'];
+              const clipHasText = clipLayers.some((d) => /(椭圆实色|自定义实色|自定义渐变|三角半透渐变|旋转椭圆|翻转圆角|组内三角|坏图回退)/.test(d.textContent || ''));
+              const ancClip = (node) => { let p = node.parentElement; while (p) { if (/clip-path/.test((p.getAttribute && p.getAttribute('style')) || '')) return true; p = p.parentElement; } return false; };
+              const textUnclipped = targetTexts.every((txt) => {
+                const leaves = allDivs.filter((d) => (d.textContent || '').trim() === txt);
+                return leaves.length >= 1 && leaves.every((d) => !/clip-path|border-radius/.test(d.getAttribute('style') || '') && !ancClip(d));
+              });
+              const occ = (s) => off.split(s).length - 1;
+              tbgOfficeOk = !!wrap && wrap.style.width === '960pt' && wrap.style.height === '540pt'
+                && !/NaN/.test(off) && !/&quot;|&#34;|&amp;quot/.test(off)
+                && clipLayers.length >= 8 && !clipHasText && textUnclipped
+                && targetTexts.every((t) => occ(t) === 1)
+                && off.includes('background:#3366CC;border-radius:50%;')
+                && off.includes('background:#2E7D32;border-radius:8.864% / 25.000%;')
+                && off.includes('background:#6A1B9A;clip-path:polygon(50% 0%, 100% 100%, 0% 100%);')
+                && off.includes('background:#F57C00;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);')
+                && off.includes(tbgCG) && off.includes('linear-gradient(90deg, #FF0000 0%, #0000FF 100%)')
+                && off.includes('rgba(255, 0, 0, 0.5)') && off.includes('rgba(0, 128, 0, 0.75)')
+                && off.includes('rotate(30deg)') && off.includes('scaleX(-1)')
+                && off.includes('background:#EEEEEE;') && off.includes('background:#22AA66;border-radius:50%;')
+                && off.includes('background:#0EA5E9;border-radius:8.864% / 25.000%;');
+              tbgOfficeDbg = { wrap: [wrap && wrap.style.width, wrap && wrap.style.height], clipLayers: clipLayers.length, clipHasText, textUnclipped, nan: /NaN/.test(off), len: off.length, occ: targetTexts.map((t) => occ(t)) };
+            } catch (_) {}
+          }
+          t('clip: text bgGeom Office HTML — geometry/rgba gradient/rot/flip layers on background only; text appears once unclipped (no clip ancestor); legacy content backgrounds intact; no NaN/broken quotes', tbgOfficeOk, JSON.stringify(tbgOfficeDbg).slice(0, 360));
+
+          let tbgSlideReOk = false, tbgSlideReDbg = {};
+          if (tbgSpB) {
+            try {
+              const nBefore = liveSlides().length;
+              const reSid = pasteSlidePayloadAsNewSlide(tbgSpB);
+              await new Promise((r) => setTimeout(r, 100));
+              const reEl = liveSlides().find((s) => sidOf(s) === reSid) || null;
+              const reBlocks = reSid ? (slideStoreBySid(reSid).blocks || []) : [];
+              const rb1 = reBlocks.find((b) => b && b.bg === '#3366CC' && tbgEq(b.bgGeom, { prst: 'ellipse' })) || {};
+              const rb7 = reBlocks.find((b) => b && b.bg === '#F57C00' && b.bgGeom && b.bgGeom.prst === 'custom') || {};
+              const rb9 = reBlocks.find((b) => b && b.bg === tbgCG && b.bgGeom && b.bgGeom.prst === 'custom') || {};
+              const rb12 = reBlocks.find((b) => b && b.bg === '#7C3AED' && b.bgGeom && b.bgGeom.prst === 'triangle') || {};
+              const rb4 = reBlocks.find((b) => b && (b.content || '').includes('矩形实色对照')) || {};
+              let domOk = false;
+              if (reEl) {
+                const be = (b) => (b && b.id) ? reEl.querySelector(`.edit-block[data-bid="${b.id}"]`) : null;
+                const lay = (b) => { const x = be(b); const l = x && x.querySelector(':scope > .eb-bgshape'); return l ? l.firstElementChild : null; };
+                const l1 = lay(rb1), l7 = lay(rb7), l9 = lay(rb9), l12 = lay(rb12), b4e = be(rb4);
+                const body1 = be(rb1) && be(rb1).querySelector('.eb-body');
+                const b4body = b4e && b4e.querySelector('.eb-body'), b4in = b4body && b4body.querySelector('div');
+                domOk = !!l1 && getComputedStyle(l1).borderTopLeftRadius === '50%'
+                  && !!l7 && /^polygon\(/.test(getComputedStyle(l7).clipPath || '')
+                  && !!l9 && /^polygon\(/.test(getComputedStyle(l9).clipPath || '') && /rgba\(46, 125, 50, 0\.75\)/.test(l9.getAttribute('style') || '')
+                  && !!l12 && /^polygon\(/.test(getComputedStyle(l12).clipPath || '')
+                  && !!b4e && !b4e.querySelector(':scope > .eb-bgshape') && /background:#EEEEEE;/.test((b4in && b4in.getAttribute('style')) || '')
+                  && !!body1 && getComputedStyle(body1).clipPath === 'none' && body1.innerText.trim() === '椭圆实色'
+                  && !/NaN/.test(reEl.innerHTML);
+              }
+              tbgSlideReOk = !!reSid && liveSlides().length === nBefore + 1 && reBlocks.length === 17
+                && !!rb1.id && !!rb7.id && !!rb9.id && !!rb12.id && domOk && !/NaN/.test(JSON.stringify(reBlocks));
+              undo(); await new Promise((r) => setTimeout(r, 60));
+              const after1 = liveSlides().length === nBefore;
+              undo(); await new Promise((r) => setTimeout(r, 60));
+              const after2 = liveSlides().length === tbgN0;
+              tbgSlideReOk = tbgSlideReOk && after1 && after2;
+              tbgSlideReDbg = { re: !!reSid, n: reBlocks.length, rb1: !!rb1.id, dom: domOk, after1, after2 };
+              clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+              showSlide(0);
+            } catch (_) {}
+          }
+          t('clip: text bgGeom whole-slide re-paste — new page keeps 17 models + ellipse/custom gradient/triangle/group layers + legacy rect background; two undos restore baseline pages', tbgSlideReOk, JSON.stringify(tbgSlideReDbg).slice(0, 300));
+
+          let tbgGuard = 0;
+          while (liveSlides().length > tbgN0 && tbgGuard++ < 12) { undo(); await new Promise((r) => setTimeout(r, 50)); }
+          t('clip: text bgGeom paste — undo history removes the pasted fixture page and restores baseline page count', liveSlides().length === tbgN0, `pages=${liveSlides().length} guards=${tbgGuard}`);
+          showSlide(0);
+        } catch (e) { t('clip: text bgGeom fixture selftest block', false, String(e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —
