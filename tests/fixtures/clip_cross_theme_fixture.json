@@ -8,7 +8,7 @@
   "srcW": 960,
   "srcH": 540,
   "pageBgContains": "gradient(",
-  "sourceSlideHtml": "<section class=\"slide thu-slide\" data-title=\"跨主题源页\" style=\"padding:0;background:linear-gradient(120deg, rgba(10, 40, 90, 0.9), rgba(220, 90, 30, 0.7));\"><div class=\"ct-fill\" style=\"position:absolute;left:40px;top:30px;width:180px;height:100px;background:rgba(102, 8, 116, 0.75);border-radius:24px;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);\"></div><div class=\"ct-title\" style=\"position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;font-weight:700;color:rgb(18, 18, 18);\">跨主题标题</div><ul class=\"ct-list\" style=\"position:absolute;left:36px;top:220px;width:420px;margin:0;padding-left:28px;font-size:20px;color:rgb(30, 30, 30);\"><li>列表一</li><li style=\"background:rgba(240, 200, 30, 0.5);\">列表二</li></ul><table class=\"ct-table\" style=\"position:absolute;left:36px;top:310px;width:340px;border-collapse:collapse;font-size:14px;color:#111;\"><tr><th style=\"border:1px solid #333;background:#eef;padding:4px;\">列A</th><th style=\"border:1px solid #333;padding:4px;\">列B</th></tr><tr><td style=\"border:1px solid #333;padding:4px;\">值1</td><td style=\"border:1px solid #333;padding:4px;\">值2</td></tr></table><img class=\"ct-img\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAIUlEQVR42mO4IycHR3KrbOCIAaeEnNsdOPpwQg6OcEoAAEjdKZEalUqOAAAAAElFTkSuQmCC\" style=\"position:absolute;left:420px;top:60px;width:80px;height:50px;object-fit:contain;\"><div class=\"ct-card\" style=\"position:absolute;left:420px;top:240px;width:360px;height:74px;background:linear-gradient(90deg, rgba(10, 120, 120, 0.8), rgba(20, 200, 100, 0.25));border-radius:18px;font-size:22px;color:#fff;padding:8px;\">渐变圆角段落</div><aside class=\"notes\"><div class=\"notes-body\"><p>跨主题备注</p></div></aside></section>",
+  "sourceSlideHtml": "<section class=\"slide thu-slide\" data-title=\"跨主题源页\" style=\"padding:0;background:linear-gradient(120deg, rgba(10, 40, 90, 0.9), rgba(220, 90, 30, 0.7));\"><div class=\"ct-fill\" style=\"position:absolute;left:40px;top:30px;width:180px;height:100px;background:rgba(102, 8, 116, 0.75);border-radius:24px;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);\"></div><div class=\"ct-title\" style=\"position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;line-height:1.2;font-weight:700;color:rgb(18, 18, 18);\">跨主题标题字体保真不得放大换行</div><ul class=\"ct-list\" style=\"position:absolute;left:36px;top:220px;width:420px;margin:0;padding-left:28px;font-size:20px;color:rgb(30, 30, 30);\"><li>列表一</li><li style=\"background:rgba(240, 200, 30, 0.5);\">列表二</li></ul><table class=\"ct-table\" style=\"position:absolute;left:36px;top:310px;width:340px;border-collapse:collapse;font-size:14px;color:#111;\"><tr><th style=\"border:1px solid #333;background:#eef;padding:4px;\">列A</th><th style=\"border:1px solid #333;padding:4px;\">列B</th></tr><tr><td style=\"border:1px solid #333;padding:4px;\">值1</td><td style=\"border:1px solid #333;padding:4px;\">值2</td></tr></table><img class=\"ct-img\" src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAIUlEQVR42mO4IycHR3KrbOCIAaeEnNsdOPpwQg6OcEoAAEjdKZEalUqOAAAAAElFTkSuQmCC\" style=\"position:absolute;left:420px;top:60px;width:80px;height:50px;object-fit:contain;\"><div class=\"ct-card\" style=\"position:absolute;left:420px;top:240px;width:360px;height:74px;background:linear-gradient(90deg, rgba(10, 120, 120, 0.8), rgba(20, 200, 100, 0.25));border-radius:18px;font-size:22px;color:#fff;padding:8px;\">渐变圆角段落</div><aside class=\"notes\"><div class=\"notes-body\"><p>跨主题备注</p></div></aside></section>",
   "freeBlocks": [
     {
       "key": "geom",
@@ -70,10 +70,27 @@
       "tableUsesTable": true,
       "imageDataUrl": true,
       "fillHasCssGeom": true,
+      "fillRadiusPercentOfLocalBox": "13.333% / 24%",
       "gradientCardHasCssRadius": true,
       "freeGeomHasBgGeomAndRot": true,
       "freeImgHasFlipH": true,
       "freeImgFillHasRoundRectImgFill": true
+    },
+    "fontContracts": {
+      "titleText": "跨主题标题字体保真不得放大换行",
+      "titleLineHeight": 1.2,
+      "screenFontRatioTolerance": 0.15,
+      "lineHeightRatioTolerance": 0.08,
+      "titleMustStaySingleLine": true,
+      "checks": [
+        "fixed->flow",
+        "flow->fixed",
+        "normalized recopy"
+      ]
+    },
+    "geometryContracts": {
+      "fillBorderRadiusUsesLocalBox": true,
+      "recopyFillBorderRadius": "13.333% / 24%"
     },
     "flowTarget": {
       "notFixedStage": true,

@@ -59,7 +59,7 @@ def build_fixture():
         'background:rgba(102, 8, 116, 0.75);border-radius:24px;'
         'clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);"></div>'
         '<div class="ct-title" style="position:absolute;left:30px;top:150px;width:600px;height:52px;'
-        'font-size:36px;font-weight:700;color:rgb(18, 18, 18);">跨主题标题</div>'
+        'font-size:36px;line-height:1.2;font-weight:700;color:rgb(18, 18, 18);">跨主题标题字体保真不得放大换行</div>'
         '<ul class="ct-list" style="position:absolute;left:36px;top:220px;width:420px;margin:0;'
         'padding-left:28px;font-size:20px;color:rgb(30, 30, 30);">'
         '<li>列表一</li><li style="background:rgba(240, 200, 30, 0.5);">列表二</li></ul>'
@@ -118,10 +118,23 @@ def build_fixture():
                 'tableUsesTable': True,
                 'imageDataUrl': True,
                 'fillHasCssGeom': True,
+                'fillRadiusPercentOfLocalBox': '13.333% / 24%',
                 'gradientCardHasCssRadius': True,
                 'freeGeomHasBgGeomAndRot': True,
                 'freeImgHasFlipH': True,
                 'freeImgFillHasRoundRectImgFill': True,
+            },
+            'fontContracts': {
+                'titleText': '跨主题标题字体保真不得放大换行',
+                'titleLineHeight': 1.2,
+                'screenFontRatioTolerance': 0.15,
+                'lineHeightRatioTolerance': 0.08,
+                'titleMustStaySingleLine': True,
+                'checks': ['fixed->flow', 'flow->fixed', 'normalized recopy'],
+            },
+            'geometryContracts': {
+                'fillBorderRadiusUsesLocalBox': True,
+                'recopyFillBorderRadius': '13.333% / 24%',
             },
             'flowTarget': {
                 'notFixedStage': True,

@@ -193,7 +193,14 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   imgFill、rot/flipH/flipV、固定 h）均生成源主题无关 shapes（`fixedH:true`；计算样式经
   `lcPortableSerializeElement` 内联并相对 `em`/比例化；剥离 class/编辑器 chrome；SVG/KaTeX 保留 raw；
   样式 clip/radius 存 `bgGeom:{prst:'css',css}`，`lcGeomCss` 支持该分支）；notes 从 `noteEl`/`noteHtml`
-  抓取。`lcSafeInlineBackground` 允许 `<color> <gradient>` 组合串。`pasteSlidePayloadAsNewSlide` 仅当
+  抓取。字体/行高按屏幕字号换算：原生原子/表格 `fsPt = fsLocalPx × atomScale × kx`（`atomScale` 优先
+  `r.w/offsetWidth`，内联/旋转/坏盒回退 `canvasScale = cr.w/canvasEl.offsetWidth`），局部 `fsPx` 仍用于 em
+  序列化；自由块基准优先内容实际元素（单/首个非 IMG/SVG/CANVAS 子节点）的 computed font/line-height，
+  `fsPt = fsPx × slideLocalScale(slide) × kx`，`lineHeight = lhRaw/fsPx`（不用 `.eb-body` 默认 25px/1.5）；
+  `lcPortableGeomFromEl` 的 `w/h` 传元素局部 `offsetWidth/offsetHeight`，`lcPortableBorderRadiusCss` 解析
+  computed 长语法的 horizontal/vertical 两值，使 border-radius 百分比不随主题/缩放漂移；重拷贝后校验
+  target screen font ±15%、line-height ratio ±0.08 且单行标题不换行。`lcSafeInlineBackground` 允许
+  `<color> <gradient>` 组合串。`pasteSlidePayloadAsNewSlide` 仅当
   payload 显式带字符串 `theme`、`payload.theme !== 当前 dataset.theme` 且 `portable.shapes` 为数组时走
   `pastePortableSlideAsNewSlide` → `pasteShapeListAsNewSlide(shapes,{title,srcW:960,srcH:540,bg,originX:0,
   originY:0,kind:'lc-slide',reason:'portable-cross-theme',portable:true,fromTheme})`（`pasteShapeListAsNewSlide`
@@ -208,7 +215,8 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `text/html` marker、自定义 MIME、Office HTML 均保持；无 `theme` 的 legacy payload 或同主题 payload 走
   旧 HTML 精确路径且忽略 `portable`，旧输出/旧 toast/旧 `lastClipPaste` 不变。夹具
   `tests/fixtures/clip_cross_theme_fixture.json`（`python3 tests/make_cross_theme_clip_fixture.py` 生成）；
-  探针 `tools/cross_theme_clip_probe.json`。
+  探针 `tools/cross_theme_clip_probe.json`；真实双 deck 探针 `tools/cross_theme_font_probe.mjs <mtUrl> <exUrl>`
+  （fixed→flow / flow→fixed / normalized re-copy 三链路的屏幕字号 ±15%、line-height、换行断言）。
 - **粘回自家整页**：识别 marker → 直接贴成新页（重排块 id、保留 title/layout/knobs/notes/自由块、
   文字可编辑），一次撤销。导出/交付物不依赖剪贴板。
 - **粘外部整页**（PowerPoint/WPS 幻灯片 HTML，或 WPS 实机的 960×540 整页 PNG）：

@@ -5826,7 +5826,7 @@ function lcPortableGeomCssSafe(css) {
 function lcPortableBorderRadiusCss(cs, w, h) {
   const keys = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'];
   const conv = (raw, basis) => {
-    const t = String(raw || '0').trim().split(/\s+/)[0] || '0';
+    const t = String(raw || '0').trim() || '0';
     if (t === '0' || t === '0px') return '0%';
     if (/%$/.test(t)) return t;
     if (/^-?[\d.]+px$/.test(t)) {
@@ -5835,7 +5835,13 @@ function lcPortableBorderRadiusCss(cs, w, h) {
     }
     return '0%';
   };
-  const pairs = keys.map((k) => [conv(cs[k], w), conv(cs[k], h)]);
+  // Computed border-*-radius longhands are "horizontal vertical" when elliptical
+  // (including percent/slash forms); use the second token for the vertical basis.
+  const pairs = keys.map((k) => {
+    const parts = String(cs[k] || '0').trim().split(/\s+/).filter(Boolean);
+    const rx = parts[0] || '0', ry = parts[1] || rx;
+    return [conv(rx, w), conv(ry, h)];
+  });
   if (pairs.every((p) => p[0] === '0%' && p[1] === '0%')) return '';
   const xs = new Set(pairs.map((p) => p[0])), ys = new Set(pairs.map((p) => p[1]));
   if (xs.size === 1 && ys.size === 1) {
@@ -5875,6 +5881,27 @@ function lcPortableGeomFromEl(el, cs, w, h) {
   css += lcPortableBorderRadiusCss(cs, w, h);
   const safe = lcPortableGeomCssSafe(css);
   return safe ? { prst: 'css', css: safe } : null;
+}
+// Screen px per local CSS px for an atom element. Prefer the element's own
+// screenRect/offsetWidth ratio (handles element-level scale), falling back to
+// the page/canvas scale for inline elements, rotated/sheared transforms, or bad boxes.
+function lcPortableElementScale(el, r, fallbackScale) {
+  const fb = (isFinite(fallbackScale) && fallbackScale > 0.05 && fallbackScale < 20) ? fallbackScale : 1;
+  try {
+    const ow = el && el.offsetWidth, oh = el && el.offsetHeight;
+    if (!(ow > 0) || !(oh > 0) || !(r && r.w > 0.5 && r.h > 0.5)) return fb;
+    const tf = getComputedStyle(el).transform || 'none';
+    if (tf && tf !== 'none') {
+      const m = /^matrix\(([^)]+)\)$/.exec(tf);
+      if (!m) return fb;
+      const v = m[1].split(',').map(parseFloat);
+      if (v.length !== 6 || !v.every(isFinite)) return fb;
+      if (Math.abs(v[1]) > 1e-4 || Math.abs(v[2]) > 1e-4) return fb; // rotated / sheared: AABB is not box scale
+    }
+    const sx = r.w / ow, sy = r.h / oh;
+    if (isFinite(sx) && sx > 0.05 && sx < 20 && isFinite(sy) && sy > 0.05 && sy < 20) return (sx + sy) / 2;
+  } catch (_) {}
+  return fb;
 }
 function lcPortableCtxFor(el, cs, parentFs) {
   const fs = parseFloat(cs && cs.fontSize) || parentFs || 16;
@@ -6141,6 +6168,14 @@ function buildPortableSlideSnapshot(slide) {
   try { bg = lcPortableBgFromStyle(getComputedStyle(canvasEl)); } catch (_) {}
   if (!bg) { try { bg = lcPortableBgFromStyle(getComputedStyle(slide)); } catch (_) {} }
   const kx = LC_PORTABLE_W / cr.w, ky = LC_PORTABLE_H / cr.h;
+  let canvasScale = 1;
+  try {
+    const cw = canvasEl && canvasEl.offsetWidth;
+    const sw = slide && slide.offsetWidth;
+    if (cw > 4) canvasScale = cr.w / cw;
+    else if (sw > 4) canvasScale = cr.w / sw;
+  } catch (_) {}
+  if (!(isFinite(canvasScale) && canvasScale > 0.05 && canvasScale < 20)) canvasScale = 1;
   const normScreenRect = (r) => ({
     x: +( (r.x - cr.x) * kx ).toFixed(2),
     y: +( (r.y - cr.y) * ky ).toFixed(2),
@@ -6166,10 +6201,15 @@ function buildPortableSlideSnapshot(slide) {
     const tag = el.tagName;
     const nr = normScreenRect(r);
     if (!(nr.w >= 1) || !(nr.h >= 1)) return;
+    // Local CSS px box (border box) for geometry percentages/radius; screen rect
+    // is only for normalized page coordinates. Scale recovers local box for inline atoms.
+    const atomScale = lcPortableElementScale(el, r, canvasScale);
+    const localW = (el.offsetWidth > 0.5) ? el.offsetWidth : (r.w / (atomScale || 1));
+    const localH = (el.offsetHeight > 0.5) ? el.offsetHeight : (r.h / (atomScale || 1));
     if (tag === 'IMG') {
       const src = el.currentSrc || el.src || el.getAttribute('src') || '';
       if (!src) return;
-      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      const geom = lcPortableGeomFromEl(el, cs, localW, localH);
       const sh = { kind: 'img', ...nr, src, fixedH: true };
       if (geom) sh.geom = geom;
       shapes.push(sh);
@@ -6188,7 +6228,7 @@ function buildPortableSlideSnapshot(slide) {
       const sh = {
         kind: 'table', ...nr, html: lcPortableTableHtml(el, fsPx),
         text: (el.innerText || el.textContent || '').trim(),
-        fsPt: +(fsPx * kx).toFixed(2), fontFamily: cssFontFamily(cs.fontFamily || ''),
+        fsPt: +(fsPx * atomScale * kx).toFixed(2), fontFamily: cssFontFamily(cs.fontFamily || ''),
         lineHeight: +lcPortableNum(lh, 3), fixedH: true,
       };
       shapes.push(sh);
@@ -6209,7 +6249,7 @@ function buildPortableSlideSnapshot(slide) {
       return;
     }
     if (!txt && bgCss) {
-      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      const geom = lcPortableGeomFromEl(el, cs, localW, localH);
       const sh = { kind: 'fill', ...nr, bg: bgCss, fixedH: true };
       if (geom) sh.geom = geom;
       shapes.push(sh);
@@ -6235,7 +6275,7 @@ function buildPortableSlideSnapshot(slide) {
     if (!html && !txt) return;
     const sh = {
       kind: 'text', ...nr, html: html || escapeHtml(txt), text: txt,
-      fsPt: +(fsPx * kx).toFixed(2), color: cs.color || '',
+      fsPt: +(fsPx * atomScale * kx).toFixed(2), color: cs.color || '',
       bold: isFinite(wt) && wt >= 600, italic: cs.fontStyle === 'italic', align,
       fontFamily: cssFontFamily(cs.fontFamily || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
     };
@@ -6243,7 +6283,7 @@ function buildPortableSlideSnapshot(slide) {
     if (/^(?:pre|pre-wrap|pre-line|nowrap)$/.test(ws)) sh.whiteSpace = ws;
     if (bgCss) {
       sh.bg = bgCss;
-      const geom = lcPortableGeomFromEl(el, cs, r.w, r.h);
+      const geom = lcPortableGeomFromEl(el, cs, localW, localH);
       if (geom) sh.bgGeom = geom;
     } else {
       // A non-rect visual clip without bg is not meaningful; keep no bg.
@@ -6300,26 +6340,41 @@ function buildPortableSlideSnapshot(slide) {
         }
       }
     }
+    // Free-block content base: prefer the actual content element (single/first element
+    // child) over `.eb-body`'s editor-default 25px/1.5 wrapper so payload fsPt/lineHeight
+    // reflect the rendered text; serialize against that base so children stay relative em.
     const bcs = body ? getComputedStyle(body) : null;
-    const fsPx = bcs ? (parseFloat(bcs.fontSize) || 20) : 20;
-    const lhRaw = bcs ? parseFloat(bcs.lineHeight) : NaN;
+    let baseEl = body, baseCs = bcs;
+    if (body) {
+      const directText = Array.from(body.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || '').trim());
+      if (!directText) {
+        const kids = Array.from(body.children || []);
+        const cand = kids.find((k) => !/^(?:IMG|SVG|CANVAS)$/i.test(k.tagName)) || kids[0];
+        if (cand) {
+          try { const ccs = getComputedStyle(cand); if (ccs) { baseEl = cand; baseCs = ccs; } } catch (_) {}
+        }
+      }
+    }
+    const fsPx = baseCs ? (parseFloat(baseCs.fontSize) || 20) : 20;
+    const lhRaw = baseCs ? parseFloat(baseCs.lineHeight) : NaN;
     const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fsPx : 1.3;
+    const blockScale = slideLocalScale(slide) || 1;
     const align = (m.align && /^(left|center|right|justify)$/.test(m.align)) ? m.align :
-      (bcs && /^(left|center|right|justify)$/.test(bcs.textAlign || '') ? bcs.textAlign : 'left');
+      (baseCs && /^(left|center|right|justify)$/.test(baseCs.textAlign || '') ? baseCs.textAlign : 'left');
     let html = '';
-    if (body) html = lcPortableSerializeChildren(body, lcPortableCtxFor(body, bcs, fsPx));
+    if (body) html = lcPortableSerializeChildren(body, lcPortableCtxFor(baseEl, baseCs, fsPx));
     if (!html) {
       const raw = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || '');
       html = raw ? cleanInlineCssHtml(raw, false, true) : '';
     }
-    const wt = bcs ? parseInt(bcs.fontWeight, 10) : 400;
+    const wt = baseCs ? parseInt(baseCs.fontWeight, 10) : 400;
     const sh = {
       kind: 'text', ...nr, ...tf, html: html || (bTxt ? escapeHtml(bTxt) : ''), text: bTxt,
-      fsPt: +(fsPx * kx).toFixed(2), color: bcs ? (bcs.color || '') : (m.color || ''),
-      bold: isFinite(wt) && wt >= 600, italic: !!(bcs && bcs.fontStyle === 'italic'), align,
-      fontFamily: cssFontFamily((bcs && bcs.fontFamily) || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
+      fsPt: +(fsPx * blockScale * kx).toFixed(2), color: baseCs ? (baseCs.color || '') : (m.color || ''),
+      bold: isFinite(wt) && wt >= 600, italic: !!(baseCs && baseCs.fontStyle === 'italic'), align,
+      fontFamily: cssFontFamily((baseCs && baseCs.fontFamily) || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
     };
-    if (bcs && /^(?:pre|pre-wrap|pre-line|nowrap)$/.test(bcs.whiteSpace || '')) sh.whiteSpace = bcs.whiteSpace;
+    if (baseCs && /^(?:pre|pre-wrap|pre-line|nowrap)$/.test(baseCs.whiteSpace || '')) sh.whiteSpace = baseCs.whiteSpace;
     if (m.imgFill && typeof m.imgFill === 'object') {
       try { sh.imgFill = JSON.parse(JSON.stringify(m.imgFill)); } catch (_) {}
     } else if (m.bg && m.bgGeom && typeof m.bgGeom === 'object') {
@@ -11278,6 +11333,37 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const ctPrevClipModel = clipboardModel;
           const ctPrevLastCopy = lastClipCopy;
           const ctTick = (ms) => new Promise((r) => setTimeout(r, ms || 60));
+          const ctLineCount = (root) => {
+            if (!root) return 0;
+            try {
+              const range = document.createRange(); range.selectNodeContents(root);
+              const rects = Array.from(range.getClientRects()).filter((x) => x.width > 0.5 && x.height > 0.5).sort((a, b) => a.top - b.top);
+              let lines = 0, curBottom = -Infinity;
+              rects.forEach((x) => {
+                if (x.top >= curBottom - 1) { lines++; curBottom = x.bottom; }
+                else curBottom = Math.max(curBottom, x.bottom);
+              });
+              return Math.max(1, lines);
+            } catch (_) { return 0; }
+          };
+          const ctTextMetric = (root) => {
+            if (!root) return { fs: 0, lh: 0, lines: 0 };
+            try {
+              const cs = getComputedStyle(root);
+              const r = root.getBoundingClientRect();
+              const sc = (root.offsetWidth > 0.5 && r.width > 0.5) ? (r.width / root.offsetWidth) : 1;
+              const fs = parseFloat(cs.fontSize) || 0;
+              const lhRaw = parseFloat(cs.lineHeight);
+              let topsDbg = [];
+              try { const rr = document.createRange(); rr.selectNodeContents(root); topsDbg = Array.from(rr.getClientRects()).filter((x) => x.width > 0.5 && x.height > 0.5).map((x) => [Math.round(x.left), Math.round(x.top), Math.round(x.width), Math.round(x.height)]); } catch (_) {}
+              return { fs: fs * sc, lh: (fs > 0 && isFinite(lhRaw) && lhRaw > 0) ? (lhRaw / fs) : 0, lines: ctLineCount(root), rw: +r.width.toFixed(1), ow: root.offsetWidth, cw: root.clientWidth, sw: root.scrollWidth, tops: topsDbg };
+            } catch (_) { return { fs: 0, lh: 0, lines: 0 }; }
+          };
+          const ctBlockTextRoot = (slide, block) => {
+            const el = slide && block && block.id ? slide.querySelector(`.edit-block[data-bid="${CSS.escape(block.id)}"]`) : null;
+            const body = el ? el.querySelector(':scope > .eb-body') : null;
+            return body ? (body.firstElementChild || body) : (el || null);
+          };
           const ctCv = document.createElement('canvas'); ctCv.width = 8; ctCv.height = 4;
           const ctCx = ctCv.getContext('2d');
           ctCx.fillStyle = '#DC1E1E'; ctCx.fillRect(0, 0, 4, 2);
@@ -11288,7 +11374,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const ctSrcSid = '__ct_src_slide';
           const ctSrcHtml = `<section class="slide" data-sid="${ctSrcSid}" data-title="跨主题源页" style="padding:0;background:linear-gradient(120deg, rgba(10, 40, 90, 0.9), rgba(220, 90, 30, 0.7));">`
             + `<div class="ct-fill" style="position:absolute;left:40px;top:30px;width:180px;height:100px;background:rgba(102, 8, 116, 0.75);border-radius:24px;clip-path:polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);"></div>`
-            + `<div class="ct-title" style="position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;font-weight:700;color:rgb(18, 18, 18);">跨主题标题</div>`
+            + `<div class="ct-title" style="position:absolute;left:30px;top:150px;width:600px;height:52px;font-size:36px;line-height:1.2;font-weight:700;color:rgb(18, 18, 18);">跨主题标题字体保真不得放大换行</div>`
             + `<ul class="ct-list" style="position:absolute;left:36px;top:220px;width:420px;margin:0;padding-left:28px;font-size:20px;color:rgb(30, 30, 30);"><li>列表一</li><li style="background:rgba(240, 200, 30, 0.5);">列表二</li></ul>`
             + `<table class="ct-table" style="position:absolute;left:36px;top:310px;width:340px;border-collapse:collapse;font-size:14px;color:#111;"><tr><th style="border:1px solid #333;background:#eef;padding:4px;">列A</th><th style="border:1px solid #333;padding:4px;">列B</th></tr><tr><td style="border:1px solid #333;padding:4px;">值1</td><td style="border:1px solid #333;padding:4px;">值2</td></tr></table>`
             + `<img class="ct-img" src="${ctPng}" style="position:absolute;left:420px;top:60px;width:80px;height:50px;object-fit:contain;">`
@@ -11308,6 +11394,12 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const ctBFill = ctMk({ id: nextId(), type: 'html', content: '<p>图片底自由块</p>', x: 460, y: 420, w: 220, h: 70, imgFill: { src: ctPng, geom: { prst: 'roundRect', adj: 25000 } }, imgFillW: 220, imgFillH: 70 });
           showSlide(liveSlides().indexOf(ctSrcNode));
           await ctTick(80);
+          const ctSrcTitleMetric = ctTextMetric(ctSrcNode.querySelector('.ct-title'));
+          const ctSrcListMetric = ctTextMetric(ctSrcNode.querySelector('.ct-list'));
+          const ctSrcFillEl = ctSrcNode.querySelector('.ct-fill');
+          const ctSrcCardEl = ctSrcNode.querySelector('.ct-card');
+          const ctFillGeomExp = lcPortableGeomFromEl(ctSrcFillEl, getComputedStyle(ctSrcFillEl), ctSrcFillEl.offsetWidth, ctSrcFillEl.offsetHeight) || {};
+          const ctCardGeomExp = lcPortableGeomFromEl(ctSrcCardEl, getComputedStyle(ctSrcCardEl), ctSrcCardEl.offsetWidth, ctSrcCardEl.offsetHeight) || {};
           const ctPayload = buildCopiedSlidePayload(liveSlides().indexOf(ctSrcNode));
           const ctPs = (ctPayload && ctPayload.portable) || {};
           const ctShapes = Array.isArray(ctPs.shapes) ? ctPs.shapes : [];
@@ -11329,7 +11421,9 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             && !!ctTitleS.html && !!ctListS.html && /<ul/i.test(ctListS.html) && /<li/i.test(ctListS.html)
             && !!ctTableS.html && /<table/i.test(ctTableS.html) && /列A/.test(ctTableS.html) && /值2/.test(ctTableS.html)
             && !!ctImgS.src && !!ctFillS.bg && !!ctFillS.geom && ctFillS.geom.prst === 'css' && /(?:clip-path|border-radius)/.test(ctFillS.geom.css || '')
-            && /gradient\(/.test(ctCardS.bg || '') && !!ctCardS.bgGeom && ctCardS.bgGeom.prst === 'css' && /border-radius/.test(ctCardS.bgGeom.css || '')
+            && !!ctFillGeomExp.css && ctFillS.geom.css === ctFillGeomExp.css && /border-radius:13\.333% \/ 24%/.test(ctFillGeomExp.css || '')
+            && /gradient\(/.test(ctCardS.bg || '') && !!ctCardS.bgGeom && ctCardS.bgGeom.prst === 'css'
+            && !!ctCardGeomExp.css && ctCardS.bgGeom.css === ctCardGeomExp.css && /border-radius:/.test(ctCardGeomExp.css || '')
             && /跨主题备注/.test(ctPs.notes || '') && ctShapes.length >= 6 && ctShapes.every((s) => s.fixedH === true)
             && !/NaN/.test(JSON.stringify(ctPs)) && !/eb-handle|data-editor-chrome/.test(JSON.stringify(ctPs));
           t('clip: cross-theme snapshot — payload records source theme + 960×540 computed portable shapes (title/list/table/img/fill/gradient/bg/notes/fixed h, no NaN/editor chrome)',
@@ -11464,6 +11558,19 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: cross-theme paste — preserves title/notes, text/list/table/img/fill/gradient clipping layers, free-block bgGeom/imgFill/rot/flip/fixed h; metadata never leaks into innerText; all blocks editable',
             ctContentOk, JSON.stringify({ n: ctBlocks.length, exp: ctShapes.length, title: ctTitleOk, notes: ctNotesOk, bg: !!ctNBgGeom.id, img: !!ctNImg.id, imgFill: !!ctNImgFill.id, fill: !!ctNFill.id, card: !!ctNCard.id, cardBg: ctCardBgOk, editable: ctNewSlide && ctNewSlide.querySelectorAll('.edit-block').length }).slice(0, 300));
 
+          const ctNList = ctBlocks.find((b) => (b.content || '').includes('列表一')) || {};
+          const ctTgtTitleMetric = ctTextMetric(ctBlockTextRoot(ctNewSlide, ctNTitle));
+          const ctTgtListMetric = ctTextMetric(ctBlockTextRoot(ctNewSlide, ctNList));
+          const ctTitleFontRatio = ctSrcTitleMetric.fs > 0 ? (ctTgtTitleMetric.fs / ctSrcTitleMetric.fs) : 0;
+          const ctListFontRatio = ctSrcListMetric.fs > 0 ? (ctTgtListMetric.fs / ctSrcListMetric.fs) : 0;
+          const ctFontOk = !!ctNTitle.id && !!ctNList.id && ctSrcTitleMetric.fs > 4 && ctSrcListMetric.fs > 4
+            && ctTgtTitleMetric.fs > 4 && ctTgtListMetric.fs > 4
+            && Math.abs(ctTitleFontRatio - 1) <= 0.15 && Math.abs(ctListFontRatio - 1) <= 0.15
+            && Math.abs(ctTgtTitleMetric.lh - ctSrcTitleMetric.lh) <= 0.08
+            && ctTgtTitleMetric.lines === ctSrcTitleMetric.lines && ctTgtTitleMetric.lines === 1;
+          t('clip: cross-theme paste — target screen font-size within ±15% (title/list), title line-height ratio preserved; single-line title does not wrap',
+            ctFontOk, JSON.stringify({ srcTitle: ctSrcTitleMetric, tgtTitle: ctTgtTitleMetric, titleRatio: +ctTitleFontRatio.toFixed(3), srcList: ctSrcListMetric, tgtList: ctTgtListMetric, listRatio: +ctListFontRatio.toFixed(3), fixed: ctTargetFixed }).slice(0, 330));
+
           const ctMetaOk = ctNewSlide && ((ctLayoutSupported && ctNewSlide.classList.contains('layout-two-cols') && ctStNew.layout === 'two-cols')
               || (!ctLayoutSupported && !ctNewSlide.classList.contains('layout-two-cols') && !ctStNew.layout))
             && ((ctKnobsSupported && ctStNew.knobs && ctStNew.knobs.accent === '#123456') || (!ctKnobsSupported && !ctStNew.knobs));
@@ -11487,6 +11594,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
 
           // Portable page re-copy: snapshot the normalized target page and paste across themes again.
           let ctRecopyOk = false, ctRecopyDbg = {};
+          let ctRecFontOk = false, ctRecFontDbg = {};
           try {
             const ctRecIdx = liveSlides().findIndex((s) => sidOf(s) === ctNewSid);
             const ctP2 = ctRecIdx >= 0 ? buildCopiedSlidePayload(ctRecIdx) : null;
@@ -11501,19 +11609,35 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             const ctImgFill2 = ctB2.find((b) => b.imgFill && b.imgFill.geom && b.imgFill.geom.prst === 'roundRect') || {};
             const ctFlip2 = ctB2.find((b) => b.flipH === true) || {};
             const ctFill2 = ctB2.find((b) => (b.content || '').includes('102, 8, 116') && /polygon|clip-path/.test(b.content || '')) || {};
+            const ctP2FillS = ctP2Shapes.find((s) => s.kind === 'fill' && /102, 8, 116/.test(s.bg || '')) || {};
+            const ctTitle2 = ctB2.find((b) => (b.content || '').includes('跨主题标题')) || {};
+            const ctList2 = ctB2.find((b) => (b.content || '').includes('列表一')) || {};
+            const ctRecTitleMetric = ctTextMetric(ctBlockTextRoot(ctSl2, ctTitle2));
+            const ctRecListMetric = ctTextMetric(ctBlockTextRoot(ctSl2, ctList2));
+            const ctRecTitleRatio = ctTgtTitleMetric.fs > 0 ? (ctRecTitleMetric.fs / ctTgtTitleMetric.fs) : 0;
+            const ctRecSrcRatio = ctSrcTitleMetric.fs > 0 ? (ctRecTitleMetric.fs / ctSrcTitleMetric.fs) : 0;
+            const ctRecListRatio = ctTgtListMetric.fs > 0 ? (ctRecListMetric.fs / ctTgtListMetric.fs) : 0;
+            ctRecFontOk = !!ctTitle2.id && !!ctList2.id && ctTgtTitleMetric.fs > 4 && ctRecTitleMetric.fs > 4
+              && Math.abs(ctRecTitleRatio - 1) <= 0.15 && Math.abs(ctRecSrcRatio - 1) <= 0.15 && Math.abs(ctRecListRatio - 1) <= 0.15
+              && Math.abs(ctRecTitleMetric.lh - ctTgtTitleMetric.lh) <= 0.08
+              && ctRecTitleMetric.lines === ctTgtTitleMetric.lines && ctRecTitleMetric.lines === 1;
+            ctRecFontDbg = { srcTitle: ctSrcTitleMetric, tgtTitle: ctTgtTitleMetric, recTitle: ctRecTitleMetric, recRatio: +ctRecTitleRatio.toFixed(3), recSrcRatio: +ctRecSrcRatio.toFixed(3), recListRatio: +ctRecListRatio.toFixed(3), recHtml: String(ctTitle2.content || '').slice(0, 520) };
             const ctNotes2 = ctSid2 && slideStoreBySid(ctSid2).notes && String(slideStoreBySid(ctSid2).notes.text || '').includes('跨主题备注');
             ctRecopyOk = !!ctSid2 && liveSlides().length === ctBaseN + 2 && !!ctSl2
               && ctB2.length === ctBlocks.length && ctP2Shapes.length === ctBlocks.length
               && ctP2Shapes.some((s) => s.kind === 'fill' && /102, 8, 116/.test(s.bg || ''))
+              && !!ctP2FillS.geom && /13\.333%/.test(ctP2FillS.geom.css || '') && /24%/.test(ctP2FillS.geom.css || '')
               && !!ctGeom2.id && ctGeom2.rot === 15 && !!ctImgFill2.id && !!ctFlip2.id && !!ctFill2.id && ctNotes2
               && ctSl2.dataset.lcPageFit === '1' && !/NaN/.test(ctSl2.innerHTML || '');
-            ctRecopyDbg = { sid: !!ctSid2, pages: liveSlides().length - ctBaseN, blocks: ctB2.length, expBlocks: ctBlocks.length, shapes: ctP2Shapes.length, fill: !!ctFill2.id, geom: !!ctGeom2.id, rot: ctGeom2.rot, imgFill: !!ctImgFill2.id, flip: !!ctFlip2.id, notes: ctNotes2, fit: ctSl2 && ctSl2.dataset.lcPageFit, nan: ctSl2 && /NaN/.test(ctSl2.innerHTML || '') };
+            ctRecopyDbg = { sid: !!ctSid2, pages: liveSlides().length - ctBaseN, blocks: ctB2.length, expBlocks: ctBlocks.length, shapes: ctP2Shapes.length, fill: !!ctFill2.id, fillGeom: ctP2FillS.geom && ctP2FillS.geom.css, geom: !!ctGeom2.id, rot: ctGeom2.rot, imgFill: !!ctImgFill2.id, flip: !!ctFlip2.id, notes: ctNotes2, fit: ctSl2 && ctSl2.dataset.lcPageFit, nan: ctSl2 && /NaN/.test(ctSl2.innerHTML || '') };
             undo(); await ctTick(80);
             undo(); await ctTick(80);
             ctRecopyOk = ctRecopyOk && liveSlides().length === ctBaseN;
           } catch (e) { ctRecopyDbg = { err: String(e && e.message || e) }; }
           t('clip: cross-theme portable page re-copy — normalized page snapshots its free blocks, pastes again across themes with bgGeom/imgFill/flip/notes intact; two undos restore baseline',
             ctRecopyOk, JSON.stringify(ctRecopyDbg).slice(0, 260));
+          t('clip: cross-theme portable page re-copy — screen font-size/line-height/wrap stay within ±15% of the first normalized page and original source (title/list), title remains one line',
+            ctRecFontOk, JSON.stringify(ctRecFontDbg).slice(0, 1000));
 
           // Legacy payload (no theme field) and same-theme payload must keep the exact old HTML path,
           // ignoring portable even if a portable block would otherwise render.
