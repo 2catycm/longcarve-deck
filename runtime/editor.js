@@ -14327,7 +14327,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             + '<span class="cite" id="or-cite">[引用来源]</span> <a id="or-a" href="https://example.com/a?x=1&amp;y=2" title="示例链接">链接文字</a> '
             + '<a id="or-bad-a" href="javascript:alert(1)">坏链</a> <img id="or-img" src="' + orPng + '" alt="点图" style="width:18px;height:12px;vertical-align:middle;border-radius:3px;"> '
             + '<span id="or-box" style="font-size:14px;line-height:1.6;letter-spacing:1px;text-transform:capitalize;color:rgb(150, 30, 20);text-decoration:underline dotted rgb(200, 0, 0);text-decoration-thickness:2px;text-underline-offset:3px;background:linear-gradient(rgb(200, 0, 0), rgb(0, 0, 255));border:1px solid rgb(10, 20, 30);border-radius:4px;padding:2px 4px;">样式盒</span> '
-            + '<span id="or-hidden" style="display:none">隐藏词</span><script>window.__orBad=1;</script>';
+            + '<span id="or-hidden" style="display:none">隐藏词</span>\x3cscript>window.__orBad=1;\x3c/script>';
           orRichHost.appendChild(orTmp);
           let orRichOk = false, orRichDbg = {};
           try {
@@ -15378,6 +15378,12 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
     t('suite ran without throwing', false, String(err && err.message || err));
   }
   try { localStorage.removeItem(LS_KEY); } catch (_) {}   // never leave test edits behind
+  // Leave the editor on a page that actually has knobs so the Studio inspector's
+  // knob rows are observable after the suite (the title page usually has none).
+  try {
+    const knobIdx = liveSlides().findIndex((s) => parseKnobs(s).length > 0);
+    if (knobIdx >= 0) showSlide(knobIdx);
+  } catch (_) {}
   const bad = results.filter((r) => r.startsWith('FAIL'));
   const out = document.createElement('pre');
   out.id = 'lcdeck-selftest';

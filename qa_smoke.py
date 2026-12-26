@@ -172,8 +172,17 @@ def main() -> int:
     # Second pass with ?selftest=1: editor.js runs its own in-page suite for the
     # interaction-only behaviour (snapping / align / nudge / lock / knob console)
     # that --dump-dom cannot reach, and prints the verdict into #lcdeck-selftest.
-    st_dom, st_err = render(chrome, index, "?selftest=1")
-    body = read_verdict(st_dom, "lcdeck-selftest")
+    # Use the projector viewport (not headless 800x600): some geometry assertions
+    # compare text/resize behaviour that depends on the stage fitting the viewport.
+    # Retry with a growing virtual-time budget so the dump never races the async suite.
+    st_dom = st_err = ""
+    body = None
+    for budget in (12000, 30000, 60000):
+        st_dom, st_err = render(chrome, index, "?selftest=1", window=a.viewport,
+                                budget=budget)
+        body = read_verdict(st_dom, "lcdeck-selftest")
+        if body is not None:
+            break
     if body is None:
         result.append(("editor selftest reported", False))
     else:

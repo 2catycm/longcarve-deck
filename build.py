@@ -602,9 +602,14 @@ def build(deck_dir: Path, *, pages_url: str | None = None, release: str | None =
     deck_id = cfg["id"]
 
     css = read(RUNTIME / "theme.css")
-    js = read(RUNTIME / "deck.js")
-    editor = read(RUNTIME / "editor.js")
-    studio = read(RUNTIME / "studio.js")
+    # A literal "</script" anywhere in an inlined module would close its
+    # <script> element early and spill the rest of the JS into the DOM as
+    # body text.  "<\/script" is the same token inside JS strings/regexes.
+    def inline_js(text: str) -> str:
+        return text.replace("</script", "<\\/script").replace("<script", "\\x3cscript")
+    js = inline_js(read(RUNTIME / "deck.js"))
+    editor = inline_js(read(RUNTIME / "editor.js"))
+    studio = inline_js(read(RUNTIME / "studio.js"))
     # LCDemo must be a CLASSIC script inlined BEFORE the sections: slide-local
     # <script> blocks run at parse time, long before the deferred runtime modules,
     # so a demo's LCDemo(...) call has to find the component already defined.
