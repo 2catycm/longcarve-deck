@@ -4918,6 +4918,117 @@ function lcClipDecorationCss(cs, pcs, k, force) {
   else if (offRaw === 'auto' && force) parts.push('text-underline-offset:auto');
   return parts.join(';');
 }
+// Scale every computed px length inside a CSS value while leaving colors/angles/ratios untouched.
+function lcClipScalePxTokens(v, k) {
+  return String(v == null ? '' : v).replace(/(^|[^0-9A-Za-z_.])([+-]?(?:\d+\.?\d*|\.\d+))px\b/g, (m, pre, n) => `${pre}${lcClipNum(parseFloat(n) * k, 2)}px`);
+}
+function lcClipSafeFilterCss(raw, k) {
+  const s = String(raw || '').trim();
+  if (!s || s === 'none') return '';
+  if (/url\s*\(|expression\s*\(|javascript:/i.test(s)) return '';
+  const allowed = /^(?:blur|brightness|contrast|drop-shadow|grayscale|hue-rotate|invert|opacity|saturate|sepia|rgb|rgba|hsl|hsla|calc)$/i;
+  const fnRe = /([A-Za-z][A-Za-z0-9-]*)\s*\(/g;
+  let m, any = false;
+  while ((m = fnRe.exec(s))) {
+    any = true;
+    if (!allowed.test(m[1])) return '';
+  }
+  if (!any) return '';
+  return lcClipScalePxTokens(s, k);
+}
+function lcClipTransformCss(raw, k) {
+  const s = String(raw || '').trim();
+  if (!s || s === 'none') return '';
+  if (/url\s*\(|expression\s*\(|javascript:/i.test(s)) return '';
+  const scaleMatrixArgs = (args, idxs) => {
+    const parts = args.split(',').map((x) => x.trim());
+    if (!parts.length) return '';
+    idxs.forEach((i) => {
+      if (i < parts.length) {
+        const n = parseFloat(parts[i]);
+        if (isFinite(n)) parts[i] = lcClipNum(n * k, 2);
+      }
+    });
+    return parts.join(', ');
+  };
+  let m = /^matrix\(([^()]*)\)$/.exec(s);
+  if (m) {
+    const parts = m[1].split(',').map((x) => x.trim());
+    if (parts.length !== 6) return '';
+    return `matrix(${scaleMatrixArgs(m[1], [4, 5])})`;
+  }
+  m = /^matrix3d\(([^()]*)\)$/.exec(s);
+  if (m) {
+    const parts = m[1].split(',').map((x) => x.trim());
+    if (parts.length !== 16) return '';
+    return `matrix3d(${scaleMatrixArgs(m[1], [12, 13, 14])})`;
+  }
+  const fnRe = /([A-Za-z][A-Za-z0-9-]*)\s*\(([^()]*)\)/g;
+  const out = [];
+  let last = 0, mm;
+  while ((mm = fnRe.exec(s))) {
+    if (s.slice(last, mm.index).trim()) return '';
+    last = fnRe.lastIndex;
+    const name = mm[1].toLowerCase(), args = mm[2];
+    if (name === 'matrix' || name === 'matrix3d') return '';
+    if (/^(?:translate|translatex|translatey|translatez|translate3d|perspective)$/.test(name)) out.push(`${mm[1]}(${lcClipScalePxTokens(args, k)})`);
+    else if (/^(?:rotate|rotatex|rotatey|rotatez|rotate3d|skew|skewx|skewy|scale|scalex|scaley|scalez|scale3d)$/.test(name)) out.push(`${mm[1]}(${args})`);
+    else return '';
+  }
+  if (s.slice(last).trim() || !out.length) return '';
+  return out.join(' ');
+}
+function lcClipEffectsCss(cs, pcs, k) {
+  const out = [];
+  const ts = String(cs.textShadow || '').trim();
+  if (ts && ts !== 'none' && (!pcs || ts !== pcs.textShadow)) out.push(`text-shadow:${lcClipScalePxTokens(ts, k)}`);
+  if (pcs === cs) return out; // root list inner serializer: outer wrapper already carries the list's own non-inherited effects
+  const bs = String(cs.boxShadow || '').trim();
+  if (bs && bs !== 'none') out.push(`box-shadow:${lcClipScalePxTokens(bs, k)}`);
+  const fl = String(cs.filter || '').trim();
+  if (fl && fl !== 'none') {
+    const sf = lcClipSafeFilterCss(fl, k);
+    if (sf) out.push(`filter:${sf}`);
+  }
+  const tr = String(cs.transform || '').trim();
+  if (tr && tr !== 'none') {
+    const st = lcClipTransformCss(tr, k);
+    if (st) {
+      out.push(`transform:${st}`);
+      const org = String(cs.transformOrigin || '').trim();
+      if (org) out.push(`transform-origin:${lcClipScalePxTokens(org, k)}`);
+    }
+  }
+  return out;
+}
+function lcClipCssUnescapeString(raw) {
+  return String(raw || '').replace(/\\\r?\n/g, '').replace(/\\([0-9a-fA-F]{1,6})\s?/g, (m, h) => {
+    const cp = parseInt(h, 16);
+    if (!isFinite(cp) || cp <= 0 || cp > 0x10FFFF) return '';
+    try { return String.fromCodePoint(cp); } catch (_) { return ''; }
+  }).replace(/\\(.)/g, '$1');
+}
+function lcClipParseStringContent(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === 'none' || s === 'normal') return null;
+  if (/url\s*\(|expression\s*\(|javascript:/i.test(s)) return null;
+  const rest = s.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '').trim();
+  if (rest) return null; // counters/attr()/url()/mixed tokens: do not synthesize
+  let out = '';
+  const re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g;
+  let m;
+  while ((m = re.exec(s))) out += lcClipCssUnescapeString(m[1] != null ? m[1] : m[2]);
+  return out ? out : null;
+}
+function lcClipPseudoContent(pcs, raw) {
+  const tag = String(raw || '').trim();
+  if (!tag) return '';
+  const pos = String(pcs.position || 'static').trim();
+  if (pos !== 'static' && pos !== 'relative') return ''; // absolute/fixed/sticky decorations are skipped (no forced re-layout)
+  if (pcs.display === 'none' || pcs.visibility === 'hidden' || pcs.visibility === 'collapse' || (parseFloat(pcs.opacity) || 1) === 0) return '';
+  const text = lcClipParseStringContent(tag);
+  return text == null ? '' : text;
+}
 function lcClipBoxExtras(cs, k, skipPadding) {
   const out = [];
   const bg = cs.backgroundColor || '';
@@ -4946,6 +5057,7 @@ function lcClipRootExtras(cs, k, skipBox) {
   if (ow && ow !== 'normal') out.push(`overflow-wrap:${ow}`);
   const wb = cs.wordBreak || '';
   if (wb && wb !== 'normal') out.push(`word-break:${wb}`);
+  out.push(...lcClipEffectsCss(cs, null, k));
   // Lists keep their own box (padding/border/background/radius) on the inner <ul>/<ol>.
   // Putting the same box on the outer wrapper too would double indentation/borders.
   if (!skipBox) out.push(...lcClipBoxExtras(cs, k));
@@ -4978,6 +5090,7 @@ function lcClipRichStyle(el, cs, pcs, k, opts) {
     if (ow && ow !== 'normal' && ow !== pow) out.push(`overflow-wrap:${ow}`);
     const wb = cs.wordBreak || '', pwb = pcs.wordBreak || 'normal';
     if (wb && wb !== 'normal' && wb !== pwb) out.push(`word-break:${wb}`);
+    out.push(...lcClipEffectsCss(cs, pcs, k));
   }
   out.push(...lcClipBoxExtras(cs, k, !!(opts && opts.skipPadding)));
   if (!opts || !opts.skipMargin) {
@@ -5021,13 +5134,25 @@ function nativeRichInlineHtml(rootEl, slide, k) {
   if (!rootEl) return '';
   const rootCs = getComputedStyle(rootEl);
   const K = (isFinite(k) && k > 0) ? k : 1;
+  const serializePseudo = (el, which, parentCs) => {
+    const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+    if (/^(SCRIPT|STYLE|META|LINK|NOSCRIPT|TEMPLATE|SVG|CANVAS|VIDEO|AUDIO|IFRAME|OBJECT|SELECT|TEXTAREA|INPUT|BUTTON|BR|IMG)$/.test(tag)) return '';
+    let pcs;
+    try { pcs = getComputedStyle(el, which); } catch (_) { return ''; }
+    if (!pcs) return '';
+    const txt = lcClipPseudoContent(pcs, pcs.content);
+    if (!txt) return '';
+    const st = lcClipRichStyle(null, pcs, parentCs, K, {});
+    return `<span${st ? ` style="${lcClipEscAttr(st)}"` : ''}>${escapeHtml(txt)}</span>`;
+  };
   const serializeChildren = (parentEl, parentCs) => {
-    let out = '';
+    let out = serializePseudo(parentEl, '::before', parentCs);
     Array.from(parentEl.childNodes).forEach((node) => {
       if (node.nodeType === 3) { out += escapeHtml(node.textContent || ''); return; }
       if (node.nodeType !== 1) return;
       out += serializeEl(node, parentCs);
     });
+    out += serializePseudo(parentEl, '::after', parentCs);
     return out;
   };
   const serializeEl = (el, pcs) => {
@@ -5216,6 +5341,8 @@ function nativeTableToClipboardHtml(tbl, slide) {
         return `${lcClipNum(bw * ck, 2)}px ${bs} ${bc}`;
       };
       st += `border-top:${borderCss('Top')};border-right:${borderCss('Right')};border-bottom:${borderCss('Bottom')};border-left:${borderCss('Left')};`;
+      const cellEff = lcClipEffectsCss(ccs, null, ck);
+      if (cellEff.length) st += cellEff.join(';') + ';';
       const span = parseInt(liveTd.getAttribute('colspan') || '1', 10) || 1;
       const rspan = parseInt(liveTd.getAttribute('rowspan') || '1', 10) || 1;
       const attrs = `${span > 1 ? ` colspan="${span}"` : ''}${rspan > 1 ? ` rowspan="${rspan}"` : ''}`;
@@ -14050,6 +14177,161 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           try { showSlide(scPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
           await scSleep(160);
         } catch (e) { t('clip: selection chrome strip selftest block', false, String(e && e.stack || e)); }
+
+        // --- clipboard-only pseudo content + text/box shadow/filter/transform fidelity ---
+        try {
+          const exSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const exPrevIdx = editIdx;
+          const exIdx = liveSlides().length > 1 ? 1 : 0;
+          showSlide(exIdx); await exSleep(420);
+          const exSlide = liveSlides()[exIdx];
+          const exHost = exSlide.querySelector('.stage-canvas') || exSlide;
+          const exStyleMap = (st) => {
+            const o = {};
+            String(st || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); });
+            return o;
+          };
+          const exNum = (v, dp) => { const n = Number(v); if (!isFinite(n)) return '0'; const p = Math.pow(10, dp == null ? 2 : dp); return String(Math.round(n * p) / p); };
+          const exScalePx = (v, k) => String(v || '').replace(/(^|[^0-9A-Za-z_.])([+-]?(?:\d+\.?\d*|\.\d+))px\b/g, (m, pre, n) => `${pre}${exNum(parseFloat(n) * k, 2)}px`);
+          const exNear = (a, b, tol) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol;
+          const exSid = sidOf(exSlide);
+          const exStyleEl = document.createElement('style');
+          exStyleEl.textContent = '.slide .orp-quote::before{content:"\\201C";color:rgb(160, 40, 20);font-size:1.2em;margin-right:.1em;}'
+            + '.slide .orp-quote::after{content:"\\201D";position:absolute;left:0;}'
+            + '.slide .orp-abs::before{content:"!!";position:absolute;left:0;top:0;}'
+            + '.slide .orp-danger::before{content:"<b>&";}';
+          document.head.appendChild(exStyleEl);
+          const exRoot = document.createElement('div');
+          exRoot.dataset.eid = exSid + ':exclip90';
+          exRoot.style.cssText = 'position:absolute;left:24px;top:24px;width:560px;font-size:20px;line-height:1.4;color:rgb(20, 30, 40);'
+            + 'text-shadow:1px 2px 3px rgb(200, 10, 20);box-shadow:2px 4px 6px 1px rgba(0, 0, 0, 0.3);'
+            + 'filter:blur(2px) drop-shadow(1px 2px 3px rgb(0, 0, 0));transform:translate(10px, 20px);transform-origin:4px 6px;';
+          exRoot.innerHTML = '<span class="cite-evid">证据引文</span> <span class="orp-quote">引语</span> <span class="orp-abs">绝对装饰</span> '
+            + '<span class="orp-danger">危险</span> <span class="q">问题</span> '
+            + '<span class="orp-fx" style="display:inline-block;text-shadow:1px 1px 2px rgb(10, 20, 30);transform:rotate(12deg) translate(3px, 4px);transform-origin:2px 2px;">子效果</span> '
+            + '<span class="orp-badfilter" style="filter:url(#bad) drop-shadow(1px 2px 3px rgb(0, 0, 0));">坏滤镜文字</span>';
+          exHost.appendChild(exRoot);
+          await exSleep(80);
+          const exPrevClipModel = clipboardModel;
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(exRoot);
+            const exK = lcClipOverlayScale(exSlide, exRoot);
+            const exPay = collectSelectionClipboardPayload();
+            const exIt = exPay && exPay.items && exPay.items[0];
+            const exHtml = String((exIt && exIt.html) || '');
+            const exDoc = new DOMParser().parseFromString(exHtml, 'text/html');
+            const exPayRoot = exDoc.body.firstElementChild;
+            const exRootSt = exStyleMap(exPayRoot && exPayRoot.getAttribute('style'));
+            const exFindSpan = (pred) => Array.from(exPayRoot ? exPayRoot.querySelectorAll('span') : []).find(pred) || null;
+            const exCiteLive = exRoot.querySelector('.cite-evid'), exCiteAcs = getComputedStyle(exCiteLive, '::after');
+            const exCitePseudo = exFindSpan((e) => e.textContent === '¶');
+            const exCitePseudoSt = exStyleMap(exCitePseudo && exCitePseudo.getAttribute('style'));
+            const exCiteMarginPx = String(exCitePseudoSt['margin'] || '').split(/\s+/).map((x) => parseFloat(x) || 0);
+            const exCiteOk = String(exCiteAcs.content).includes('¶') && exCiteAcs.position === 'static' && !!exCitePseudo
+              && exCitePseudoSt['font-size'] === exNum(parseFloat(exCiteAcs.fontSize) * exK, 2) + 'px'
+              && exNear(parseFloat(exCitePseudoSt['opacity'] || '1'), parseFloat(exCiteAcs.opacity), 0.002)
+              && exCiteMarginPx.length === 4 && exNear(exCiteMarginPx[3], (parseFloat(exCiteAcs.marginLeft) || 0) * exK, 0.02);
+            const exQuoteLive = exRoot.querySelector('.orp-quote'), exQuoteBcs = getComputedStyle(exQuoteLive, '::before');
+            const exQuotePseudo = exFindSpan((e) => e.textContent === '“');
+            const exQuoteSt = exStyleMap(exQuotePseudo && exQuotePseudo.getAttribute('style'));
+            const exQuoteMarginPx = String(exQuoteSt['margin'] || '').split(/\s+/).map((x) => parseFloat(x) || 0);
+            const exQuoteOk = String(exQuoteBcs.content).includes('“') && exQuoteBcs.position === 'static' && !!exQuotePseudo
+              && exQuoteSt['color'] === exQuoteBcs.color
+              && exQuoteSt['font-size'] === exNum(parseFloat(exQuoteBcs.fontSize) * exK, 2) + 'px'
+              && exQuoteMarginPx.length === 4 && exNear(exQuoteMarginPx[1], (parseFloat(exQuoteBcs.marginRight) || 0) * exK, 0.02);
+            const exDangerPseudo = exFindSpan((e) => e.textContent === '<b>&');
+            const exDangerOk = !!exDangerPseudo && exHtml.includes('&lt;b&gt;&amp;') && !exDoc.querySelector('b');
+            t('clip: static/relative string pseudo-elements synthesize scaled text (cite-evid ¶ + inline quote + escaped content)',
+              exCiteOk && exQuoteOk && exDangerOk,
+              JSON.stringify({ k: +exK.toFixed(3), citeContent: exCiteAcs.content, citeStyle: exCitePseudoSt, quoteStyle: exQuoteSt, danger: !!exDangerPseudo }).slice(0, 520));
+            // absolute/fixed pseudo decorations must be skipped (h2 underline / .q❓ / .orp-abs !! / .orp-quote::after ”)
+            const exAbsLive = exRoot.querySelector('.orp-abs'), exAbsBcs = getComputedStyle(exAbsLive, '::before');
+            const exQLive = exRoot.querySelector('.q'), exQBcs = getComputedStyle(exQLive, '::before');
+            const exAbsOk = String(exAbsBcs.position) === 'absolute' && !exHtml.includes('!!')
+              && String(exQBcs.position) === 'absolute' && !exHtml.includes('❓') && exHtml.includes('问题')
+              && !exHtml.includes('”');
+            t('clip: absolute/fixed pseudo decorations are skipped (no forced re-layout or stray punctuation)',
+              exAbsOk, JSON.stringify({ absPos: exAbsBcs.position, qPos: exQBcs.position, hasBang: exHtml.includes('!!'), hasQ: exHtml.includes('❓'), hasCloseQuote: exHtml.includes('”') }).slice(0, 260));
+            // root effects: shadows/filter/transform/origin serialized; lengths × k, colors/rotation/scale untouched
+            const exRootCs = getComputedStyle(exRoot);
+            const exTsWant = exScalePx(exRootCs.textShadow, exK), exBsWant = exScalePx(exRootCs.boxShadow, exK), exFlWant = exScalePx(exRootCs.filter, exK);
+            const exToWant = exScalePx(exRootCs.transformOrigin, exK);
+            const exSrcM = /^matrix\(([^)]*)\)$/.exec(String(exRootCs.transform || ''));
+            const exGotM = /^matrix\(([^)]*)\)$/.exec(String(exRootSt['transform'] || ''));
+            const exSrcVals = exSrcM ? exSrcM[1].split(',').map((x) => parseFloat(x)) : [];
+            const exGotVals = exGotM ? exGotM[1].split(',').map((x) => parseFloat(x)) : [];
+            const exTrOk = !!exGotM && exSrcVals.length === 6 && exGotVals.length === 6
+              && exSrcVals.slice(0, 4).every((v, i) => exNear(v, exGotVals[i], 0.0005))
+              && exNear(exSrcVals[4] * exK, exGotVals[4], 0.03) && exNear(exSrcVals[5] * exK, exGotVals[5], 0.03);
+            const exRootFxOk = exRootSt['text-shadow'] === exTsWant && exRootSt['text-shadow'].includes('rgb(200, 10, 20)')
+              && exRootSt['box-shadow'] === exBsWant && exRootSt['box-shadow'].includes('rgba(0, 0, 0, 0.3)')
+              && exRootSt['filter'] === exFlWant && exRootSt['filter'].includes(exNum(2 * exK, 2) + 'px')
+              && exRootSt['transform-origin'] === exToWant && exTrOk;
+            t('clip: text-shadow/box-shadow/filter/transform/transform-origin serialize with px lengths scaled by k and colors/angles/scale unchanged',
+              exRootFxOk, JSON.stringify({ k: +exK.toFixed(3), ts: exRootSt['text-shadow'], bs: exRootSt['box-shadow'], fl: exRootSt['filter'], tr: exRootSt['transform'], to: exRootSt['transform-origin'], trOk: exTrOk }).slice(0, 560));
+            // child effects + unsafe url() filter dropped
+            const exChildLive = exRoot.querySelector('.orp-fx'), exChildCs = getComputedStyle(exChildLive);
+            const exChildSpan = exFindSpan((e) => e.textContent === '子效果');
+            const exChildSt = exStyleMap(exChildSpan && exChildSpan.getAttribute('style'));
+            const exChildSrcM = /^matrix\(([^)]*)\)$/.exec(String(exChildCs.transform || ''));
+            const exChildM = /^matrix\(([^)]*)\)$/.exec(String(exChildSt['transform'] || ''));
+            const exChildSrcVals = exChildSrcM ? exChildSrcM[1].split(',').map((x) => parseFloat(x)) : [];
+            const exChildVals = exChildM ? exChildM[1].split(',').map((x) => parseFloat(x)) : [];
+            const exChildOk = !!exChildSpan && exChildSt['text-shadow'] === exScalePx(exChildCs.textShadow, exK)
+              && exChildSt['transform-origin'] === exScalePx(exChildCs.transformOrigin, exK)
+              && exChildM && exChildSrcVals.length === 6 && exChildVals.length === 6
+              && exChildSrcVals.slice(0, 4).every((v, i) => exNear(v, exChildVals[i], 0.0005))
+              && exNear(exChildSrcVals[4] * exK, exChildVals[4], 0.03) && exNear(exChildSrcVals[5] * exK, exChildVals[5], 0.03)
+              && Math.abs(exChildSrcVals[0] - 1) > 0.01; // rotated child: non-translation matrix entries preserved
+            const exBadFilterLive = exRoot.querySelector('.orp-badfilter');
+            const exBadFilterSpan = exFindSpan((e) => e.textContent === '坏滤镜文字');
+            const exBadSt = exStyleMap(exBadFilterSpan && exBadFilterSpan.getAttribute('style'));
+            const exBadFilterOk = !!exBadFilterSpan && !exBadSt['filter'] && !/url\s*\(/i.test(exHtml) && !/url\s*\(/i.test(String((exIt && exIt.style) || ''));
+            t('clip: child effects scale too and filters containing url() are dropped entirely',
+              exChildOk && exBadFilterOk,
+              JSON.stringify({ childTs: exChildSt['text-shadow'], childTr: exChildSt['transform'], childTo: exChildSt['transform-origin'], badStyle: exBadSt, hasUrl: /url\s*\(/i.test(exHtml) }).slice(0, 420));
+            // same-deck paste + single undo
+            const exStr = copyPayloadStrings(exPay);
+            const exB0 = ((slideStoreBySid(exSid) || {}).blocks || []).length;
+            const exAdded = await doPasteParts({ html: exStr.html, plain: exStr.plain, payload: exPay });
+            await exSleep(180);
+            const exBs = (slideStoreBySid(exSid) || {}).blocks || [];
+            const exM = exBs[exBs.length - 1];
+            const exEl = exM ? exSlide.querySelector(`.edit-block[data-bid="${exM.id}"]`) : null;
+            const exPRoot = exEl ? (exEl.querySelector(':scope > .eb-body')?.firstElementChild || exEl.querySelector(':scope > .eb-body')) : null;
+            const exPRootSt = exStyleMap(exPRoot && exPRoot.getAttribute('style'));
+            const exPText = exPRoot ? exPRoot.textContent : '';
+            const exPImgHtml = exPRoot ? exPRoot.innerHTML : '';
+            const exPasteOk = !!exPRoot && exAdded === 1 && exPText.includes('¶') && exPText.includes('“') && exPText.includes('问题')
+              && !exPText.includes('❓') && !exPText.includes('!!') && !exPText.includes('”')
+              && exPRootSt['text-shadow'] && exPRootSt['box-shadow'] && exPRootSt['filter'] && exPRootSt['transform'] && !/url\s*\(/i.test(exPImgHtml);
+            t('clip: same-deck paste preserves synthesized pseudo text + effects and single undo removes the pasted block',
+              exPasteOk, JSON.stringify({ added: exAdded, hasPilcrow: exPText.includes('¶'), hasQuote: exPText.includes('“'), hasQ: exPText.includes('❓'), styleKeys: Object.keys(exPRootSt) }).slice(0, 340));
+            undo(); await exSleep(120);
+            t('clip: pseudo/effects paste single undo restores block count',
+              ((slideStoreBySid(exSid) || {}).blocks || []).length === exB0, `b0=${exB0}`);
+            // legacy export path unchanged: default table td styles, no pseudo/new effect props
+            const exLegacyTbl = document.createElement('table');
+            exLegacyTbl.innerHTML = '<tbody><tr><td style="padding:4px 8px"><span class="cite-evid">旧引文</span><span style="text-shadow:1px 2px 3px rgb(1, 2, 3);box-shadow:1px 2px 3px rgb(0, 0, 0);filter:blur(2px);transform:translate(10px, 20px);">旧效果</span></td></tr></tbody>';
+            const exLegacyHtml = nativeTableToCleanHtml(exLegacyTbl);
+            const exLegacyDoc = new DOMParser().parseFromString(exLegacyHtml, 'text/html');
+            const exLegacySt = exStyleMap(exLegacyDoc.querySelector('td') && exLegacyDoc.querySelector('td').getAttribute('style'));
+            const exLegacyClean = cleanInlineCssHtml(exLegacyTbl.querySelector('td').innerHTML, true, false, 1.25);
+            const exLegacyOk = exLegacySt['border'] === '1px solid #c2c8d0' && exLegacySt['padding'] === '5px 9px' && exLegacySt['line-height'] === '1.3'
+              && !/¶|text-shadow|box-shadow|filter\s*:|transform\s*:/.test(exLegacyHtml)
+              && !/text-shadow|box-shadow|filter\s*:|transform\s*:/.test(exLegacyClean);
+            t('clip: legacy nativeTableToCleanHtml / cleanInlineCssHtml keep old output (no pseudo content or shadow/filter/transform)',
+              exLegacyOk, JSON.stringify({ legacySt: exLegacySt, legacyClean: exLegacyClean.slice(0, 180), legacy: exLegacyHtml.slice(0, 240) }).slice(0, 440));
+            clipboardModel = exPrevClipModel;
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (exRoot.parentNode) exRoot.remove();
+            if (exStyleEl.parentNode) exStyleEl.remove();
+          }
+          try { showSlide(exPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+          await exSleep(160);
+        } catch (e) { t('clip: pseudo/effects selftest block', false, String(e && e.stack || e)); }
 
         // --- chooser keyboard / anti-stacking (DOM level, normal + PPTX paths) ---
         {
