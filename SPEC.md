@@ -198,6 +198,38 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   插入全部 N 页（单次历史，整批一次撤销）/ 取消」，失败在框内红色诊断 + toast；
   `pasteClipboard()` 读 pptx 文件口味并走同一链路。`__lcDeckEditor.parsePptxBytes` /
   `pastePptxSlideAsNewSlide` / `pastePptxSlidesAsNewSlides` 为调试/验收入口。
+- **Finder / 文件 URL `.pptx` 兜底（`pptx-uri`）**：Finder/Safari 或异步 Clipboard API 可能只暴露
+  `.pptx` 文件 URL、无文件本体；不可把文件名/URL 当普通文字粘贴或静默失败。
+  - **双通道 URI 口味**：同步 `readClipboardPartsSync(dt)`（`document paste`）与异步 `pasteClipboard()`
+    （`navigator.clipboard.read()`）都识别 `text/uri-list`、`public.file-url`、`text/x-moz-url`，优先序同左。
+    `text/uri-list` 与 `public.file-url` 按行 trim，跳过空行与 `#` 注释行；`text/x-moz-url` 只取首行作为 URL
+    （不扫描第二行标题）。每条候选经 `lcSafeDecodeUri`（`decodeURIComponent`，非法 `%` 序列 catch 后保留原串）
+    解码；`lcPptxUriParts` 只接受 `^file:`：先剥离 `?query`/`#hash`（`file://` 用 `new URL(...).pathname`，否则取
+    `file:` 后路径），`\` 归一为 `/`，仅当解码后路径匹配 `/\.pptx$/i` 命中；`uri` 为原始 trim 字符串，
+    `name` 为解码后 basename（空回退 `演示文稿.pptx`）。非 `file:` URI（`http:`/`https:`/`//host`/`smb:` 等）与
+    非 `.pptx` 扩展名不识别；query/hash 不影响扩展名判断，支持中文/空格 percent-encoding。
+  - **文件项扫描与优先级**：`lcPickPptxFile(items, files)` 先扫描 `dt.items` 中 `kind === 'file'` 且
+    `typeof getAsFile === 'function'` 的项（`try getAsFile()`；空 MIME 时按文件名 `.pptx` 识别），再扫描
+    `dt.files`；`lcIsPptxFile` 先判文件名 `/\.pptx$/i`，否则保留旧 `/presentation|powerpoint|\.pptx?$/i`
+    对 `${type} ${name}` 的兼容；返回首个命中 File。真实 File 永远优先于 URI：`classifyClipboardParts` 先返回
+    `pptx-file`，仅当 `parts.pptxFile` 缺失才看 `pptxUri`。
+  - **分类与降级**：`classifyClipboardParts` 顺序为 `lc-slide` → `lc-objects` → `pptx-file` → `pptx-uri` →
+    `ext-slide`/`html` → `rtf` → `plain-text` → `image`；`pptx-uri` 仅在没有 `html`、没有 `imgBlob`、没有内存
+    `clipboardSlidePayload`/`clipboardModel` 时返回 `{kind:'pptx-uri', uri, name}`（有效 longcarve payload /
+    slide payload 已在前序返回，优先于 URI）。URI-only 时 `doPasteParts` 不建页/块、不进粘贴选择器，写入
+    `lastClipPaste = {kind:'pptx-uri', at, reason:'pptx-uri', uri, name}` 并 toast：
+    `检测到「<name>」的 PPTX 文件链接，但浏览器没拿到文件本体，无法直接读取本地路径；请从 Finder 重新复制 PPTX 文件本身，再在编辑器直接按 ⌘V 粘贴。`
+    （无 `name` 文案为 `检测到 PPTX 文件链接，但浏览器没拿到文件本体，无法直接读取本地路径；请从 Finder 重新复制 PPTX 文件本身，再在编辑器直接按 ⌘V 粘贴。`），
+    然后返回 0。同步 `document paste` 拦截 guard 增加 `!parts.pptxUri`（纯 URI 无 plain 也会被 `preventDefault`
+    并诊断）；异步 `pasteClipboard()` 将 `pptxUri` 计入非空条件，返回 `false`，且 `lastClipPaste.kind === 'pptx-uri'`
+    时不再叠加通用空内容 toast。`window.__lcDeckEditor.readClipboardPartsSync` 暴露供探针直接调用。
+  - **旧路径不变**：同时有 `html` / 真实 File / 有效 payload / slide payload / 图片 / 内存模型时走旧优先级，
+    不触发 `pptx-uri`；`http(s)` 链接与普通文字仍走 `plain-text`；粘贴选择器打开时的 busy 保护（直接
+    `preventDefault` + busy 提示，不改 `lastClipPaste`）与编辑态（`textEditEl` / `contenteditable` / input /
+    textarea）原生粘贴保护（不拦截）均先于 URI 读取，行为不变。
+  - **未做/边界**：浏览器安全模型下无法从 `file:` URI 读取本地文件本体或路径（仅诊断 + toast，仍需从 Finder
+    复制文件本体后在编辑器按 ⌘V）；非 `file:` URI、非 `.pptx` 扩展名、`public.file-url` 缺失或被浏览器隐藏时
+    无法诊断；Finder 未提供 URI 口味而只有文件名文字时仍按普通文字处理。
 - 新页统一带 `.lc-imported-slide`；thu-ppt 固定舞台保持 16:9 1280×720 舞台坐标系（页背景写
   `.stage-canvas`），流式主题整页图片/形状铺满整页（清 padding，不触发 fit-zoom）；
   归一化整页导入（`pasteShapeListAsNewSlide` 的 shapes+`srcW/srcH` 分支、`pasteImageAsSlide` 整页图片）
@@ -373,7 +405,7 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   「请先处理当前粘贴选择器（Enter / Esc）」）。
 - 回归：`?selftest=1` 含 `clip:` 断言（payload 标记往返、Office HTML 无 NaN/属性不被引号破坏、
   外部整页嗅探、贴新页 + 一次撤销、页面内 stored-ZIP PPTX 解析/分类/贴页/整批撤销/坏文件报错、
-  对象级复制 HTML 的 font-family 断言、RTF 解析/优先/兜底/undo/空输入、`eligiblePromote` 静态装饰）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
+  对象级复制 HTML 的 font-family 断言、RTF 解析/优先/兜底/undo/空输入、Finder/文件 URL `.pptx` 双通道识别与降级（`text/uri-list` 多行/`#` 注释/非 file/其它扩展名、`public.file-url`、`text/x-moz-url` 首行、percent-decode 中文/空格/非法 `%`、query/hash、`dt.items` 空 MIME + `dt.files` + 真实 File 优先、URI-only sync/async 无页块 + `lastClipPaste` + toast + 无通用空 toast、html 优先、普通 https plain、busy/typing 保护）、`eligiblePromote` 静态装饰）；`tools/clip_probe.json`（整页剪贴板 + 对象级复制）；
   `tools/pptx_probe.json`（`tests/fixtures/clip_fixture.pptx` deflate 夹具：解析→chooser→
   贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
   焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；

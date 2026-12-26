@@ -2008,7 +2008,7 @@ document.addEventListener('paste', (e) => {
   if (!dt) return;
   const parts = readClipboardPartsSync(dt);
   // Only intercept when there is something meaningful on the clipboard (or internal model fallback).
-  if (!parts.html && !parts.plain.trim() && !rtfParsedOf(parts) && !parts.imgBlob && !parts.payload && !parts.slidePayload && !parts.pptxFile && !clipboardModel && !clipboardSlidePayload) return;
+  if (!parts.html && !parts.plain.trim() && !rtfParsedOf(parts) && !parts.imgBlob && !parts.payload && !parts.slidePayload && !parts.pptxFile && !parts.pptxUri && !clipboardModel && !clipboardSlidePayload) return;
   e.preventDefault();
   e.stopPropagation();
   doPasteParts(parts);
@@ -5519,9 +5519,83 @@ function rtfParsedOf(parts) {
   parts._rtfParsed = (parsed && parsed.plain && parsed.plain.trim()) ? parsed : null;
   return parts._rtfParsed;
 }
+// --- Finder / file-URL .pptx fallback -------------------------------------------------
+// Browsers sometimes expose a copied .pptx only as a file URL (text/uri-list / public.file-url /
+// text/x-moz-url) without a File/Blob body. Decode safely, accept only file: .pptx targets
+// (query/hash ignored), and keep real Files / html / longcarve payloads / images higher priority.
+function lcSafeDecodeUri(s) {
+  const raw = String(s == null ? '' : s);
+  try { return decodeURIComponent(raw); } catch (_) { return raw; }
+}
+function lcPptxUriParts(uri) {
+  const raw = String(uri || '').trim();
+  if (!/^file:/i.test(raw)) return null;
+  let pathPart = '';
+  try {
+    if (/^file:\/\//i.test(raw)) {
+      const noFrag = raw.replace(/[?#].*$/, '');
+      const u = new URL(noFrag);
+      pathPart = u.pathname || '';
+      if (!pathPart) pathPart = noFrag.replace(/^file:\/\//i, '');
+    } else {
+      pathPart = raw.replace(/^file:/i, '').replace(/[?#].*$/, '');
+    }
+  } catch (_) {
+    pathPart = raw.replace(/^file:/i, '').replace(/[?#].*$/, '').replace(/^\/\//, '');
+  }
+  const decoded = lcSafeDecodeUri(pathPart).replace(/\\/g, '/');
+  if (!/\.pptx$/i.test(decoded)) return null;
+  const base = decoded.slice(decoded.lastIndexOf('/') + 1);
+  return { uri: raw, name: base || '演示文稿.pptx' };
+}
+function lcPptxUriFromFlavor(text, mode) {
+  const raw = String(text || '');
+  if (!raw) return null;
+  const lines = mode === 'moz' ? [raw.split(/\r?\n/)[0]] : raw.split(/\r?\n/);
+  for (const line of lines) {
+    const s = String(line || '').trim();
+    if (!s) continue;
+    if (mode !== 'moz' && s.charAt(0) === '#') continue;
+    const hit = lcPptxUriParts(s);
+    if (hit) return hit;
+  }
+  return null;
+}
+function lcPptxUriFromFlavors(uriList, publicFileUrl, mozUrl) {
+  return lcPptxUriFromFlavor(uriList, 'uri-list')
+    || lcPptxUriFromFlavor(publicFileUrl, 'single')
+    || lcPptxUriFromFlavor(mozUrl, 'moz');
+}
+function lcIsPptxFile(f) {
+  if (!f) return false;
+  const name = String(f.name || '');
+  const type = String(f.type || '');
+  if (/\.pptx$/i.test(name)) return true;
+  return /presentation|powerpoint|\.pptx?$/i.test((type || '') + ' ' + name);
+}
+function lcPickPptxFile(items, files) {
+  for (const it of Array.from(items || [])) {
+    if (!it || it.kind !== 'file' || typeof it.getAsFile !== 'function') continue;
+    let f = null;
+    try { f = it.getAsFile(); } catch (_) {}
+    if (lcIsPptxFile(f)) return f;
+  }
+  for (const f of Array.from(files || [])) {
+    if (lcIsPptxFile(f)) return f;
+  }
+  return null;
+}
+function lcClipDtGet(dt, type) {
+  try { return dt.getData(type) || ''; } catch (_) { return ''; }
+}
+function lcPptxUriToastText(name) {
+  return name
+    ? `检测到「${name}」的 PPTX 文件链接，但浏览器没拿到文件本体，无法直接读取本地路径；请从 Finder 重新复制 PPTX 文件本身，再在编辑器直接按 ⌘V 粘贴。`
+    : `检测到 PPTX 文件链接，但浏览器没拿到文件本体，无法直接读取本地路径；请从 Finder 重新复制 PPTX 文件本身，再在编辑器直接按 ⌘V 粘贴。`;
+}
 function readClipboardPartsSync(dt) {
-  const html = dt.getData('text/html') || '';
-  const plain = dt.getData('text/plain') || '';
+  const html = lcClipDtGet(dt, 'text/html');
+  const plain = lcClipDtGet(dt, 'text/plain');
   let rtf = '';
   try { rtf = dt.getData('text/rtf') || ''; } catch (_) {}
   let mimePayload = null, mimeSlide = null;
@@ -5543,12 +5617,13 @@ function readClipboardPartsSync(dt) {
   }
   let types = [];
   try { types = Array.from(dt.types || []); } catch (_) {}
-  let pptxFile = null;
-  try {
-    const f = Array.from(dt.files || []).find((x) => /presentation|powerpoint|\.pptx?$/i.test((x.type || '') + ' ' + (x.name || '')));
-    if (f) pptxFile = f;
-  } catch (_) {}
-  return { html, plain, rtf, imgBlob, types, payload: mimePayload || undefined, slidePayload: mimeSlide || undefined, pptxFile };
+  const pptxFile = lcPickPptxFile(items, dt.files);
+  const pptxUri = lcPptxUriFromFlavors(
+    lcClipDtGet(dt, 'text/uri-list'),
+    lcClipDtGet(dt, 'public.file-url'),
+    lcClipDtGet(dt, 'text/x-moz-url')
+  );
+  return { html, plain, rtf, imgBlob, types, payload: mimePayload || undefined, slidePayload: mimeSlide || undefined, pptxFile, pptxUri: pptxUri || undefined };
 }
 // Menu / toolbar paste: reads real system clipboard asynchronously (user gesture on menu click).
 async function pasteClipboard() {
@@ -5558,14 +5633,24 @@ async function pasteClipboard() {
     try {
       const citems = await navigator.clipboard.read();
       let html = '', plain = '', rtf = '', imgBlob = null, payloadObj, slidePayloadObj, pptxFile = null, typesAll = [];
+      const uriTexts = { 'text/uri-list': '', 'public.file-url': '', 'text/x-moz-url': '' };
       for (const ci of citems) {
-        const types = ci.types || [];
+        const types = Array.from(ci.types || []);
         typesAll = typesAll.concat(types);
-        if (types.includes('text/html') && !html) html = await (await ci.getType('text/html')).text();
-        if (types.includes('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
-        if (types.includes('text/rtf') && !rtf) { try { rtf = await (await ci.getType('text/rtf')).text(); } catch (_) {} }
-        if (types.includes(LC_CLIP_MIME_OBJECTS) && !payloadObj) { try { payloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_OBJECTS)).text()); } catch (_) {} }
-        if (types.includes(LC_CLIP_MIME_SLIDE) && !slidePayloadObj) { try { slidePayloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_SLIDE)).text()); } catch (_) {} }
+        const hasType = (t) => types.some((x) => String(x || '').toLowerCase() === t);
+        if (hasType('text/html') && !html) html = await (await ci.getType('text/html')).text();
+        if (hasType('text/plain') && !plain) plain = await (await ci.getType('text/plain')).text();
+        if (hasType('text/rtf') && !rtf) { try { rtf = await (await ci.getType('text/rtf')).text(); } catch (_) {} }
+        if (hasType(LC_CLIP_MIME_OBJECTS) && !payloadObj) { try { payloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_OBJECTS)).text()); } catch (_) {} }
+        if (hasType(LC_CLIP_MIME_SLIDE) && !slidePayloadObj) { try { slidePayloadObj = JSON.parse(await (await ci.getType(LC_CLIP_MIME_SLIDE)).text()); } catch (_) {} }
+        for (const ut of Object.keys(uriTexts)) {
+          if (!uriTexts[ut] && hasType(ut)) {
+            try {
+              const b = await ci.getType(ut);
+              if (b && typeof b.text === 'function') uriTexts[ut] = await b.text();
+            } catch (_) {}
+          }
+        }
         const pptxT = types.find((t) => /presentationml|powerpoint|pptx/i.test(t) && !/^image\//i.test(t) && t !== 'text/html' && t !== 'text/plain');
         if (pptxT && !pptxFile) {
           try {
@@ -5576,12 +5661,14 @@ async function pasteClipboard() {
         const pngT = types.find((t) => t.startsWith('image/'));
         if (pngT && !imgBlob) imgBlob = await ci.getType(pngT);
       }
-      if (html || (plain && plain.trim()) || (rtf && rtf.trim()) || imgBlob || payloadObj || slidePayloadObj || pptxFile) {
-        const n = await doPasteParts({ html, plain, rtf, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, pptxFile, types: typesAll });
+      const pptxUri = lcPptxUriFromFlavors(uriTexts['text/uri-list'], uriTexts['public.file-url'], uriTexts['text/x-moz-url']);
+      if (html || (plain && plain.trim()) || (rtf && rtf.trim()) || imgBlob || payloadObj || slidePayloadObj || pptxFile || pptxUri) {
+        const n = await doPasteParts({ html, plain, rtf, imgBlob, payload: payloadObj, slidePayload: slidePayloadObj, pptxFile, pptxUri: pptxUri || undefined, types: typesAll });
         // doPasteParts returns 0 both for "nothing usable" and when it opened the
-        // paste chooser (waiting for a user decision). Only the former is an error.
+        // paste chooser / showed the file-URI diagnostic (no generic empty toast on top).
         const chooserPending = !!(document.getElementById('lc-paste-chooser') || pendingPasteChooser);
-        if (!n && !chooserPending && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板里没有可粘贴的内容');
+        const uriDiagnosed = !!(lastClipPaste && lastClipPaste.kind === 'pptx-uri');
+        if (!n && !chooserPending && !uriDiagnosed && window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast('剪贴板里没有可粘贴的内容');
         return n > 0 || chooserPending;
       }
     } catch (_) {
@@ -7414,6 +7501,14 @@ function classifyClipboardParts(parts) {
   const op = (parts.payload && Array.isArray(parts.payload.items) && parts.payload) || parseLcClipMarker(html);
   if (op && op.items && op.items.length) return { kind: 'lc-objects', payload: op };
   if (parts.pptxFile) return { kind: 'pptx-file', file: parts.pptxFile, ext: { reason: 'pptx-file', name: parts.pptxFile.name || '演示文稿.pptx' } };
+  if (parts.pptxUri) {
+    const hasHigher = !!(html || parts.imgBlob || clipboardSlidePayload || clipboardModel);
+    if (!hasHigher) {
+      const uri = String(parts.pptxUri.uri || '').trim();
+      const name = String(parts.pptxUri.name || '').trim() || '演示文稿.pptx';
+      return { kind: 'pptx-uri', uri, name };
+    }
+  }
   if (html) {
     const ext = detectExternalSlide(parts);
     if (ext.isSlide) return { kind: 'ext-slide', ext };
@@ -7717,6 +7812,13 @@ async function doPasteParts(parts) {
     } catch (_) {}
   }
   lastClipPaste = { kind, at: Date.now(), reason: cls.ext ? cls.ext.reason : '' };
+  if (kind === 'pptx-uri') {
+    lastClipPaste.uri = cls.uri || '';
+    lastClipPaste.name = cls.name || '';
+    lastClipPaste.reason = 'pptx-uri';
+    if (window.__lcDeckStudio?.toast) window.__lcDeckStudio.toast(lcPptxUriToastText(cls.name || ''));
+    return 0;
+  }
   if (kind === 'lc-slide') {
     const sid = pasteSlidePayloadAsNewSlide(cls.payload);
     return sid ? 1 : 0;
@@ -8084,7 +8186,7 @@ window.__lcDeckEditor = {
   refreshNoteChips, pasteParts: doPasteParts,
   promoteElement, promoteAllOnSlide, eligiblePromote, demoteBlock,
   copySlideToClipboard, copySlideAsImage, buildCopiedSlidePayload, buildOfficeSlideHtml, rasterizeSlideToPng,
-  classifyClipboardParts, detectExternalSlide, pasteSlidePayloadAsNewSlide, pasteExternalSlideAsNewSlide, pasteImageAsSlide,
+  readClipboardPartsSync, classifyClipboardParts, detectExternalSlide, pasteSlidePayloadAsNewSlide, pasteExternalSlideAsNewSlide, pasteImageAsSlide,
   parsePptxBytes, pastePptxSlideAsNewSlide, pastePptxSlidesAsNewSlides, parseRtfToHtml,
   openPasteChooser, openPptxChooser, closePasteChooser,
   get lastPptxParsed() { return lastPptxParsed; },
@@ -10339,6 +10441,218 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
         } finally {
           try { fakePn.remove(); fakeStatic.remove(); fakeNormal.remove(); } catch (_) {}
           try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+        }
+      }
+
+      // --- Finder/file-URL .pptx fallback (URI-list / public.file-url / text/x-moz-url) ---
+      {
+        const fakeClipDt = (data, items, files) => ({
+          types: Object.keys(data || {}),
+          getData: (t) => (Object.prototype.hasOwnProperty.call(data || {}, t) ? data[t] : ''),
+          items: items || [],
+          files: files || []
+        });
+
+        const uList = '# file:///tmp/comment.pptx\r\n\r\nhttps://example.com/web.pptx\r\nfile:///tmp/not.pptx.pdf\r\nfile:///Users/me/%E7%AD%94%E8%BE%A9%20%E7%A8%BF.pptx?rev=7#page=2\r\n';
+        const partsUL = readClipboardPartsSync(fakeClipDt({ 'text/uri-list': uList, 'text/plain': '答辩 稿.pptx' }));
+        const clsUL = classifyClipboardParts(partsUL);
+        t('clip: sync text/uri-list finds file: .pptx (skips # comments/non-file), percent-decodes name, ignores query/hash',
+          !!partsUL.pptxUri && partsUL.pptxUri.name === '答辩 稿.pptx'
+            && partsUL.pptxUri.uri === 'file:///Users/me/%E7%AD%94%E8%BE%A9%20%E7%A8%BF.pptx?rev=7#page=2'
+            && clsUL.kind === 'pptx-uri' && clsUL.name === '答辩 稿.pptx',
+          JSON.stringify({ uri: partsUL.pptxUri && partsUL.pptxUri.uri, name: partsUL.pptxUri && partsUL.pptxUri.name, kind: clsUL.kind }));
+
+        const partsPub = readClipboardPartsSync(fakeClipDt({ 'public.file-url': 'file:///tmp/My%20Deck.PPTX?x=1#y' }));
+        const partsMoz = readClipboardPartsSync(fakeClipDt({ 'text/x-moz-url': 'file:///tmp/firefox%20deck.pptx\nFirefox title\nfile:///tmp/second.pptx' }));
+        const partsMozBadFirst = readClipboardPartsSync(fakeClipDt({ 'text/x-moz-url': 'https://example.com/a.pptx\nfile:///tmp/real.pptx' }));
+        t('clip: sync public.file-url and text/x-moz-url first-line .pptx recognized; moz second line ignored',
+          !!partsPub.pptxUri && partsPub.pptxUri.name === 'My Deck.PPTX'
+            && !!partsMoz.pptxUri && partsMoz.pptxUri.name === 'firefox deck.pptx'
+            && !partsMozBadFirst.pptxUri,
+          JSON.stringify({ pub: partsPub.pptxUri && partsPub.pptxUri.name, moz: partsMoz.pptxUri && partsMoz.pptxUri.name, badFirst: !!partsMozBadFirst.pptxUri }));
+
+        const partsNo = readClipboardPartsSync(fakeClipDt({ 'text/uri-list': '# file:///tmp/commented.pptx\nhttps://example.com/a.pptx\nfile:///tmp/b.pdf\n//host/c.pptx\n' }));
+        const badPct = readClipboardPartsSync(fakeClipDt({ 'text/uri-list': 'file:///tmp/bad%ZZ.pptx' }));
+        const clsPlainLink = classifyClipboardParts({ plain: 'https://example.com/a.pptx' });
+        t('clip: non-file URLs / other extensions / commented-only not hijacked; bad %-encoding decodes safely',
+          !partsNo.pptxUri && clsPlainLink.kind === 'plain-text'
+            && !!badPct.pptxUri && badPct.pptxUri.name === 'bad%ZZ.pptx'
+            && classifyClipboardParts(badPct).kind === 'pptx-uri',
+          JSON.stringify({ no: !!partsNo.pptxUri, plainKind: clsPlainLink.kind, bad: badPct.pptxUri && badPct.pptxUri.name }));
+
+        const fReal = new File([new Uint8Array([1, 2, 3, 4])], '真实 空MIME.PPTX', { type: '' });
+        const itemHit = { kind: 'file', type: '', getAsFile: () => fReal };
+        const itemString = { kind: 'string', type: '', getAsFile: () => fReal };
+        const fsReal = new File([new Uint8Array([1, 2, 3])], 'files 兜底.pptx', { type: 'application/octet-stream' });
+        const partsItem = readClipboardPartsSync(fakeClipDt({ 'text/uri-list': 'file:///tmp/uri-fallback.pptx' }, [itemHit], []));
+        const partsStringItem = readClipboardPartsSync(fakeClipDt({}, [itemString], []));
+        const partsFiles = readClipboardPartsSync(fakeClipDt({}, [], [fsReal]));
+        const clsItem = classifyClipboardParts(partsItem);
+        const clsFiles = classifyClipboardParts(partsFiles);
+        t('clip: .pptx File found via dt.items (empty MIME by name) or dt.files; real File wins over URI; string item ignored',
+          partsItem.pptxFile === fReal && !!partsItem.pptxUri && clsItem.kind === 'pptx-file' && clsItem.file === fReal
+            && !partsStringItem.pptxFile && partsFiles.pptxFile === fsReal && clsFiles.kind === 'pptx-file',
+          JSON.stringify({ kindItem: clsItem.kind, itemUri: partsItem.pptxUri && partsItem.pptxUri.name, kindFiles: clsFiles.kind, stringHit: !!partsStringItem.pptxFile }));
+
+        const uriObj = { uri: 'file:///tmp/uri.pptx', name: 'uri.pptx' };
+        const clsHtml = classifyClipboardParts({ html: '<p>H</p>', pptxUri: uriObj });
+        const clsImg = classifyClipboardParts({ imgBlob: new Blob(['x'], { type: 'image/png' }), pptxUri: uriObj });
+        const clsPayload = classifyClipboardParts({ payload: { items: [{ type: 'html', html: '<p>P</p>' }] }, pptxUri: uriObj });
+        const clsSlide = classifyClipboardParts({ slidePayload: { kind: 'slide', html: '<section class="slide"></section>' }, pptxUri: uriObj });
+        t('clip: html/image/valid longcarve payload/slide payload still outrank pptx-uri',
+          clsHtml.kind === 'html' && clsImg.kind === 'image' && clsPayload.kind === 'lc-objects' && clsSlide.kind === 'lc-slide',
+          [clsHtml.kind, clsImg.kind, clsPayload.kind, clsSlide.kind].join(','));
+
+        // real sync paste event with only a Finder-style .pptx URI (+ plain filename)
+        showSlide(0);
+        const sU = liveSlides()[0];
+        const sidU = sidOf(sU);
+        const pagesU0 = liveSlides().length;
+        const blocksU0 = (slideStoreBySid(sidU).blocks || []).length;
+        try { closePasteChooser(false); } catch (_) {}
+        const dtU = new DataTransfer();
+        dtU.setData('text/uri-list', 'file:///Users/me/%E7%AD%94%E8%BE%A9%20%E7%A8%BF.pptx?rev=3#p=1');
+        dtU.setData('text/plain', '答辩 稿.pptx');
+        const evU = new ClipboardEvent('paste', { clipboardData: dtU, bubbles: true, cancelable: true });
+        if (!evU.clipboardData || !evU.clipboardData.getData('text/uri-list')) { try { Object.defineProperty(evU, 'clipboardData', { value: dtU }); } catch (_) {} }
+        document.body.dispatchEvent(evU);
+        const toastU = (document.getElementById('lc-studio-toast') && document.getElementById('lc-studio-toast').textContent) || '';
+        t('clip: sync paste with only .pptx file URI shows actionable toast (PPTX + ⌘V), does not paste filename/URL or add page/block',
+          evU.defaultPrevented === true && liveSlides().length === pagesU0 && (slideStoreBySid(sidU).blocks || []).length === blocksU0
+            && lastClipPaste && lastClipPaste.kind === 'pptx-uri' && lastClipPaste.name === '答辩 稿.pptx'
+            && lastClipPaste.uri === 'file:///Users/me/%E7%AD%94%E8%BE%A9%20%E7%A8%BF.pptx?rev=3#p=1'
+            && /PPTX/.test(toastU) && /⌘V/.test(toastU) && /(文件本体|本地路径)/.test(toastU) && /Finder/.test(toastU) && !/(拖拽|拖放)/.test(toastU),
+          JSON.stringify({ prev: evU.defaultPrevented, kind: lastClipPaste && lastClipPaste.kind, name: lastClipPaste && lastClipPaste.name, toast: toastU }));
+
+        // URI-only (no plain) must still be intercepted and diagnosed
+        const dtU2 = new DataTransfer();
+        dtU2.setData('text/uri-list', 'file:///tmp/only%20uri.pptx');
+        const evU2 = new ClipboardEvent('paste', { clipboardData: dtU2, bubbles: true, cancelable: true });
+        if (!evU2.clipboardData || !evU2.clipboardData.getData('text/uri-list')) { try { Object.defineProperty(evU2, 'clipboardData', { value: dtU2 }); } catch (_) {} }
+        document.body.dispatchEvent(evU2);
+        t('clip: URI-only paste event (no plain fallback) is still intercepted + diagnosed without adding page/block',
+          evU2.defaultPrevented === true && liveSlides().length === pagesU0 && (slideStoreBySid(sidU).blocks || []).length === blocksU0
+            && lastClipPaste && lastClipPaste.kind === 'pptx-uri' && lastClipPaste.name === 'only uri.pptx',
+          JSON.stringify({ prev: evU2.defaultPrevented, kind: lastClipPaste && lastClipPaste.kind, name: lastClipPaste && lastClipPaste.name }));
+
+        // busy paste-chooser protection still blocks URI paste without overwriting lastClipPaste
+        const prevBusyPaste = lastClipPaste;
+        const boxB = openPasteChooser({ kind: 'ext-slide', ext: { reason: 'selftest-uri-busy' } }, { html: '<p>busy</p>', plain: 'busy' });
+        const dtBusy = new DataTransfer();
+        dtBusy.setData('text/uri-list', 'file:///tmp/busy.pptx');
+        const evBusy = new ClipboardEvent('paste', { clipboardData: dtBusy, bubbles: true, cancelable: true });
+        if (!evBusy.clipboardData || !evBusy.clipboardData.getData('text/uri-list')) { try { Object.defineProperty(evBusy, 'clipboardData', { value: dtBusy }); } catch (_) {} }
+        document.body.dispatchEvent(evBusy);
+        const busyStillOpen = !!document.getElementById('lc-paste-chooser');
+        t('clip: open paste chooser still guards URI paste (preventDefault + no lastClipPaste overwrite)',
+          evBusy.defaultPrevented === true && busyStillOpen && lastClipPaste === prevBusyPaste,
+          JSON.stringify({ prev: evBusy.defaultPrevented, open: busyStillOpen, same: lastClipPaste === prevBusyPaste }));
+        closePasteChooser(false);
+
+        // inline editing keeps native paste untouched for URI clipboard
+        const edTy = document.createElement('div');
+        edTy.contentEditable = 'true'; edTy.textContent = 'native edit';
+        document.body.appendChild(edTy);
+        const prevTypingPaste = lastClipPaste;
+        const dtTy = new DataTransfer();
+        dtTy.setData('text/uri-list', 'file:///tmp/typing.pptx');
+        dtTy.setData('text/plain', 'typing.pptx');
+        const evTy = new ClipboardEvent('paste', { clipboardData: dtTy, bubbles: true, cancelable: true });
+        if (!evTy.clipboardData || !evTy.clipboardData.getData('text/uri-list')) { try { Object.defineProperty(evTy, 'clipboardData', { value: dtTy }); } catch (_) {} }
+        edTy.dispatchEvent(evTy);
+        t('clip: inline text editing leaves URI paste to native browser behavior (not intercepted)',
+          evTy.defaultPrevented === false && lastClipPaste === prevTypingPaste,
+          JSON.stringify({ prev: evTy.defaultPrevented, same: lastClipPaste === prevTypingPaste }));
+        try { edTy.remove(); } catch (_) {}
+
+        // ordinary https link still goes through plain-text paste path
+        const nPlainLink = await doPasteParts({ plain: 'https://example.com/web.pptx' });
+        const blkPlainLink = (slideStoreBySid(sidU).blocks || []);
+        const lastPlainLink = blkPlainLink[blkPlainLink.length - 1] || {};
+        t('clip: ordinary https .pptx link pastes as plain text, not pptx-uri diagnostic',
+          nPlainLink === 1 && blkPlainLink.length === blocksU0 + 1 && lastClipPaste && lastClipPaste.kind === 'plain-text'
+            && /https:\/\/example\.com\/web\.pptx/.test(lastPlainLink.content || ''),
+          JSON.stringify({ n: nPlainLink, kind: lastClipPaste && lastClipPaste.kind }));
+        undo();
+
+        // html alongside URI keeps old html paste precedence
+        const nHtmlUri = await doPasteParts({ html: '<p>URI_HTML_PRIORITY</p>', plain: 'x', pptxUri: uriObj });
+        const blkHtmlUri = (slideStoreBySid(sidU).blocks || []);
+        const lastHtmlUri = blkHtmlUri[blkHtmlUri.length - 1] || {};
+        t('clip: html alongside .pptx URI keeps html paste precedence (no URI diagnostic)',
+          nHtmlUri === 1 && blkHtmlUri.length === blocksU0 + 1 && lastClipPaste && lastClipPaste.kind === 'html'
+            && /URI_HTML_PRIORITY/.test(lastHtmlUri.content || ''),
+          JSON.stringify({ n: nHtmlUri, kind: lastClipPaste && lastClipPaste.kind }));
+        undo();
+
+        // async navigator.clipboard.read() URI flavors
+        const withMockClipboard = async (flavors, fn) => {
+          const hadOwn = Object.prototype.hasOwnProperty.call(navigator, 'clipboard');
+          const orig = navigator.clipboard;
+          const keys = Object.keys(flavors);
+          const fakeItem = {
+            types: keys,
+            getType: async (t) => {
+              const k = keys.find((x) => x.toLowerCase() === String(t).toLowerCase());
+              const val = k == null ? '' : String(flavors[k]);
+              return { size: val.length, text: async () => val };
+            }
+          };
+          let installed = false;
+          try {
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { read: async () => [fakeItem] } });
+            installed = true;
+            return await fn();
+          } finally {
+            if (installed) {
+              try {
+                if (hadOwn) Object.defineProperty(navigator, 'clipboard', { configurable: true, value: orig });
+                else delete navigator.clipboard;
+              } catch (_) {
+                try { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: orig }); } catch (_) {}
+              }
+            }
+          }
+        };
+        try {
+          showSlide(0);
+          const sidA = sidOf(liveSlides()[0]);
+          const pagesA = liveSlides().length;
+          const blocksA0 = (slideStoreBySid(sidA).blocks || []).length;
+          const asyncCases = [
+            ['text/uri-list', '# comment\r\nfile:///tmp/Async%20URI%20%E7%A8%BF.pptx?x=1#h\r\n', 'Async URI 稿.pptx'],
+            ['public.file-url', 'file:///tmp/Async%20Public.pptx?y=2#z', 'Async Public.pptx'],
+            ['text/x-moz-url', 'file:///tmp/Moz%20Deck.pptx\nMoz title', 'Moz Deck.pptx']
+          ];
+          for (const [flavor, val, expName] of asyncCases) {
+            let retA = null;
+            try {
+              await withMockClipboard({ [flavor]: val, 'text/plain': expName }, async () => { retA = await pasteClipboard(); });
+              const toastA = (document.getElementById('lc-studio-toast') && document.getElementById('lc-studio-toast').textContent) || '';
+              t(`clip: async clipboard.read ${flavor} .pptx URI diagnosed with actionable toast, no page/block`,
+                retA === false && liveSlides().length === pagesA && (slideStoreBySid(sidA).blocks || []).length === blocksA0
+                  && lastClipPaste && lastClipPaste.kind === 'pptx-uri' && lastClipPaste.name === expName
+                  && /PPTX/.test(toastA) && /⌘V/.test(toastA) && /(文件本体|本地路径)/.test(toastA),
+                JSON.stringify({ ret: retA, kind: lastClipPaste && lastClipPaste.kind, name: lastClipPaste && lastClipPaste.name, toast: toastA }));
+            } catch (e) {
+              t(`clip: async clipboard.read ${flavor} .pptx URI path`, false, String(e));
+            }
+          }
+          // async html alongside URI keeps html precedence
+          let retAH = null;
+          await withMockClipboard(
+            { 'text/html': '<p>ASYNC_HTML_URI_PRIORITY</p>', 'text/plain': 'x', 'text/uri-list': 'file:///tmp/ignored-async.pptx' },
+            async () => { retAH = await pasteClipboard(); }
+          );
+          const blkAH = (slideStoreBySid(sidA).blocks || []);
+          const lastAH = blkAH[blkAH.length - 1] || {};
+          t('clip: async html alongside .pptx URI keeps html paste precedence (no URI diagnostic)',
+            retAH === true && blkAH.length === blocksA0 + 1 && lastClipPaste && lastClipPaste.kind === 'html'
+              && /ASYNC_HTML_URI_PRIORITY/.test(lastAH.content || ''),
+            JSON.stringify({ ret: retAH, kind: lastClipPaste && lastClipPaste.kind, delta: blkAH.length - blocksA0 }));
+          undo();
+        } catch (e) {
+          t('clip: async clipboard.read URI mock path', false, String(e));
         }
       }
     }
