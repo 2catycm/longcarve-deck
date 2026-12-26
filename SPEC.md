@@ -193,7 +193,7 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
 - **粘 PPTX 文件**（剪贴板里的 `.pptx` 文件 / `pptxFile`）：纯浏览器解析（不引第三方库）：
   ZIP 手读 EOCD+中央目录+本地头，method 0 直取、method 8 `DecompressionStream('deflate-raw')`；
   按 `p:sldIdLst` + `presentation.xml.rels` 顺序读页；`p:sp`/`p:pic`/`p:graphicFrame`(a:tbl)/
-  `p:grpSp`(按 chOff/chExt 展平) 转纯 JSON shape（pt 坐标、文字/表格/图片 data URL/填充块），
+  `p:grpSp`(按 `a:xfrm` off/ext/chOff/chExt/rot 复合变换：子坐标缩放→平移→绕组中心顺时针旋转，嵌套递归复合；子形状中心映射、有效 rot=自身+祖先组 rot、宽高按累计轴因子缩放) 转纯 JSON shape（pt 坐标、文字/表格/图片 data URL/填充块），
   `p:cxnSp`/图表计入 skipped；`p:bg` 作页背景。选择器内完成「解析中 → 页选择 + 贴成新页 /
   插入全部 N 页（单次历史，整批一次撤销）/ 取消」，失败在框内红色诊断 + toast；
   `pasteClipboard()` 读 pptx 文件口味并走同一链路。`__lcDeckEditor.parsePptxBytes` /
@@ -259,7 +259,17 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   **`a:xfrm@rot` 形状旋转**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针）→ `lcNormRotDeg`（`%360` 到
   `[0,360)`，round2，非法/缺省/0/整圈 → 0）；`p:sp`（text / img 含 tile / fill）、`p:pic`、
   `p:graphicFrame`(table) payload 仅 `rot>0` 时带 `rot:<deg>`（未旋转不带该键、旧 markup 不变）；
-  `grpSp` 自身旋转不处理（不传播、不重算子形状位置）。`pasteShapeListAsNewSlide` 把 `rot` 写入 free
+  `grpSp` 组旋转传播：`lcPptxGroupTransform(tf, gxf)` 合成子坐标→slide EMU 仿射：
+  `sx=w/chW, sy=h/chH, kx=tf.kx*sx, ky=tf.ky*sy, tx=x−chX*sx, ty=y−chY*sy`，再绕组中心
+  `(x+w/2, y+h/2)` 顺时针旋转组 `rot`（屏幕 y 向下：`(dx,dy)→(dx cosθ−dy sinθ, dx sinθ+dy cosθ)`）；
+  祖先组缩放/平移/旋转继续复合，嵌套 `p:grpSp` 递归（内组 off/ext 在外组子坐标空间）。仅当整条祖先链
+  无旋转（`tf.pure`）且组 `rot` 为 0 时走旧平移/缩放公式（逐字节一致，不能用归一化后 rot=0 判定）。
+  `lcPptxPlaceXfrm(xf, tf)` 把子形状中心经完整链映射到 slide EMU，有效 `rot=lcNormRotDeg(tf.rot+xf.rot)`
+  （仅非 0 写 payload `rot`），`w=(xf.w*kx)/12700, h=(xf.h*ky)/12700`，payload `x,y`=映射中心−未旋转半宽高
+  （round2）；`p:sp` text/fill/img+tile、`p:pic`、`p:graphicFrame` table 共用。边界：祖先组非等比缩放且
+  子形状自身带旋转时精确仿射会剪切为平行四边形，block 模型无法表示，按轴因子缩放宽高 + 角度相加近似
+  （不实现剪切）；组自身 `flipH/flipV` 本轮不实现（忽略），组内子形状自身 flip 照旧；组 `a:xfrm` 无效
+  （w/h/chW/chH 非正或缺 chOff/chExt）照旧跳过子形状。`pasteShapeListAsNewSlide` 把 `rot` 写入 free
   block model（可选 `rot`，度，顺时针） → 所有 `.edit-block` transform 写点（`renderBlock` / `attachDrag` /
   `attachResize` / `paintArranged` / `applyMoveBaseScreen` / `placeModelAtScreen` / `setBlockGeom` / 贴图）
   统一走 `lcApplyBlockTransform`：`translate(xpx, ypx) rotate(<rot>deg)`（无 rot 时与旧字符串逐字节一致），
@@ -273,7 +283,7 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   在 pointerdown 时临时挂到 `window`（capture，按 pointerId 过滤，end 时移除；`setPointerCapture`
   仅 best-effort）：capture 失败或中途丢失时 resize 仍跟随指针，且不重复触发/保存。`buildOfficeSlideHtml` free block 带 `rot`：按未旋转布局尺寸
   （`offsetWidth*slideLocalScale`）+ AABB 中心输出绝对盒，带 `transform:rotate(<deg>deg);
-  transform-origin:50% 50%;`，字号系数用 `slideLocalScale`；未旋转块输出旧格式不变。未做：`grpSp` 组旋转、
+  transform-origin:50% 50%;`，字号系数用 `slideLocalScale`；未旋转块输出旧格式不变。未做：`grpSp` 组自身 flipH/flipV（忽略）、祖先组非等比缩放+子形状自身旋转的剪切（按轴因子缩放宽高+角度相加近似）、
   旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
@@ -315,10 +325,15 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   非等比 sx/sy、tile 胜过 solidFill、非法属性默认值、pattern id 唯一、DOM 计算样式（display/opacity/transform/clipPath）、
   画布内、单步 undo）；
   `tools/pptx_rot_probe.json`（`tests/fixtures/clip_rot_fixture.pptx`，由 `tests/make_pptx_rot_fixture.py` 生成：
-  rot 正/负/超 360°/0/非法/小数 120.5°、text/fill/img/tile/table payload 透传、grpSp 旋转不继承、model rot 与几何、
+  rot 正/负/超 360°/0/非法/小数 120.5°、text/fill/img/tile/table payload 透传、grpSp 30° 全页组子 pic 继承 rot=30 并绕组中心重算位置、model rot 与几何、
   inline/computed transform 与 transform-origin、无 rot 块旧 transform、`.eb-handle` 反旋转、8 个 `.eb-rs`、
   Office HTML 的 `transform:rotate` 盒与布局宽、旋转拖拽 slideLocalScale 位移、旋转缩放局部轴投影 + 锚点不动、
   setBlockGeom 保 rot、undo/redo、画布内、撤销贴页）；
+  `tools/pptx_grp_probe.json`（`tests/fixtures/clip_grp_fixture.pptx`，由 `tests/make_pptx_grp_fixture.py` 生成：
+  90° 组 text/fill/img、0.5× 缩放+270° 组 fill/tile、嵌套两级组 30°+60°（子自带 45°）、非等比轴缩放+子自带旋转、
+  rot=0 组 text/table 对照（旧公式逐字节）、组 flipH 忽略、非法 chExt 跳过、组外对照的解析坐标/rot/宽高，
+  paste 后 model rot 与 x/y/w/h、inline/computed transform 与 handle 反旋转、Office HTML rotate 计数、
+  90° 读块拖动、画布内、撤销贴页）；
   `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
   透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、

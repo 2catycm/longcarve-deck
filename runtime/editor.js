@@ -6376,6 +6376,69 @@ function lcPptxXfrmOf(containerEl) {
   return lcPptxXfrmParse(xf);
 }
 function lcPptxR2(v) { return Math.round(v * 100) / 100; }
+// ---- p:grpSp group transform & child placement ----------------------------------------
+// A walk transform maps the current child coordinate space (group-local EMU) → slide EMU:
+//   x_slide = a*x + c*y + e ,  y_slide = b*x + d*y + f    (screen coords, y down; +rot = clockwise)
+// plus cumulative group scale factors kx/ky (unrotated size) and `rot` = accumulated ancestor
+// group rotation (degrees, normalised) used for a child's effective rotation. `pure` marks a
+// chain with no rotation anywhere; pure chains keep the legacy `dx + x*kx` geometry so a
+// rot=0 group yields payloads byte-identical to the pre-rotation implementation.
+const LC_PPTX_TF_IDENTITY = { kx: 1, ky: 1, dx: 0, dy: 0, rot: 0, pure: true, a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+// p:grpSpPr/a:xfrm semantics: child coords are scaled by (w/chW, h/chH), translated by
+// (x - chX*sx, y - chY*sy), then rotated clockwise by the group rot about the group centre
+// (x+w/2, y+h/2). Nested groups compose (an inner group's off/ext live in the outer group's
+// child coordinate space): new = ancestor ∘ group.
+// Boundaries: (1) an ancestor group's NON-UNIFORM scale combined with a rotated descendant
+// shears into a parallelogram in exact affine math; the free-block model has no shear, so we
+// approximate with cumulative axis scale factors (kx/ky) + summed rotation angles (see
+// lcPptxPlaceXfrm). (2) The group's own flipH/flipV is ignored (legacy behaviour); child flips
+// still apply to the child itself.
+function lcPptxGroupTransform(tf, gxf) {
+  const sx = gxf.w / gxf.chW, sy = gxf.h / gxf.chH;
+  const kx = tf.kx * sx, ky = tf.ky * sy;
+  const tx = gxf.x - gxf.chX * sx, ty = gxf.y - gxf.chY * sy;
+  if (tf.pure && !gxf.rot) {
+    const dx = tf.dx + tf.kx * tx, dy = tf.dy + tf.ky * ty;
+    return { kx, ky, dx, dy, rot: 0, pure: true, a: kx, b: 0, c: 0, d: ky, e: dx, f: dy };
+  }
+  const rot = lcNormRotDeg(tf.rot + gxf.rot);
+  const th = gxf.rot * Math.PI / 180, co = Math.cos(th), si = Math.sin(th);
+  const cx = gxf.x + gxf.w / 2, cy = gxf.y + gxf.h / 2;
+  // G (child → parent): q = Rg*(Sg*p + Tg) + (C - Rg*C)
+  const ga = co * sx, gb = si * sx, gc = -si * sy, gd = co * sy;
+  const ge = co * tx - si * ty + (cx - (co * cx - si * cy));
+  const gf = si * tx + co * ty + (cy - (si * cx + co * cy));
+  // A = tf (parent → slide): M = A ∘ G
+  return {
+    kx, ky, dx: 0, dy: 0, rot, pure: false,
+    a: tf.a * ga + tf.c * gb, b: tf.b * ga + tf.d * gb,
+    c: tf.a * gc + tf.c * gd, d: tf.b * gc + tf.d * gd,
+    e: tf.a * ge + tf.c * gf + tf.e, f: tf.b * ge + tf.d * gf + tf.f,
+  };
+}
+// Child a:xfrm (x,y,w,h + own rot) → slide payload geometry (pt, round2) + effective rot.
+// Centre (x+w/2, y+h/2) maps through tf; x,y = mapped centre − unrotated half size (the DOM
+// box translates to its unrotated top-left and rotates about 50% 50% onto the mapped centre);
+// w/h scale by cumulative group axis factors kx/ky; effective rotation = own rot + all
+// ancestor group rots (normalised, only written when non-zero). Pure chains (no rotation
+// anywhere in the ancestor groups) keep the exact legacy dx + x*kx expression.
+function lcPptxPlaceXfrm(xf, tf) {
+  const wEmu = xf.w * tf.kx, hEmu = xf.h * tf.ky;
+  const rot = lcNormRotDeg(tf.rot + xf.rot);
+  let xEmu, yEmu;
+  if (tf.pure) {
+    xEmu = tf.dx + xf.x * tf.kx;
+    yEmu = tf.dy + xf.y * tf.ky;
+  } else {
+    const lx = xf.x + xf.w / 2, ly = xf.y + xf.h / 2;
+    xEmu = (tf.a * lx + tf.c * ly + tf.e) - wEmu / 2;
+    yEmu = (tf.b * lx + tf.d * ly + tf.f) - hEmu / 2;
+  }
+  return {
+    x: lcPptxR2(xEmu / LC_PPTX_EMU_PER_PT), y: lcPptxR2(yEmu / LC_PPTX_EMU_PER_PT),
+    w: lcPptxR2(wEmu / LC_PPTX_EMU_PER_PT), h: lcPptxR2(hEmu / LC_PPTX_EMU_PER_PT), rot,
+  };
+}
 // Common OOXML preset geometries approximated with clip-path polygons (default proportions).
 // flowChartDecision maps to diamond; flowChartTerminator maps to a stadium (roundRect adj 0.5).
 const LC_PPTX_CLIP_PRESETS = [
@@ -6543,12 +6606,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       let ctf = tf;
       if (gxf) {
         if (!(gxf.w > 0 && gxf.h > 0 && gxf.chW > 0 && gxf.chH > 0 && gxf.hasChild)) { out.skipped++; continue; }
-        const sx = gxf.w / gxf.chW, sy = gxf.h / gxf.chH;
-        ctf = {
-          kx: tf.kx * sx, ky: tf.ky * sy,
-          dx: tf.dx + tf.kx * (gxf.x - gxf.chX * sx),
-          dy: tf.dy + tf.ky * (gxf.y - gxf.chY * sy),
-        };
+        ctf = lcPptxGroupTransform(tf, gxf);
       }
       await lcPptxWalkSpTree(el, ctf, ctx, out);
       continue;
@@ -6558,10 +6616,8 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const spPr = Array.from(el.children || []).find((c) => c.localName === 'spPr');
       const xf = lcPptxXfrmOf(spPr);
       if (!xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; }
-      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
-      const wEmu = xf.w * tf.kx, hEmu = xf.h * tf.ky;
-      const w = wEmu / LC_PPTX_EMU_PER_PT, h = hEmu / LC_PPTX_EMU_PER_PT;
-      if (w < 0.5 || h < 0.5) continue;
+      const pg = lcPptxPlaceXfrm(xf, tf);
+      if (pg.w < 0.5 || pg.h < 0.5) continue;
       const sf = spPr ? Array.from(spPr.children || []).find((c) => c.localName === 'solidFill') : null;
       const fillCol = lcPptxColorFromFill(sf, ctx.theme);
       // a:gradFill (linear): used as text background when there is no solidFill, or as the fill of a
@@ -6583,11 +6639,11 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       if (txt) {
         const textBg = fillCol || gradBgOf();
         out.shapes.push({
-          kind: 'text', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h),
+          kind: 'text', x: pg.x, y: pg.y, w: pg.w, h: pg.h,
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
           font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
-          ...(xf.rot ? { rot: xf.rot } : {}),
+          ...(pg.rot ? { rot: pg.rot } : {}),
         });
       } else {
         // p:sp picture fill (a:blipFill stretch or tile-only) when the shape has no text; an unsupported
@@ -6597,16 +6653,16 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
         const geom = lcPptxGeomParse(spPr);
         if (spBf && spBf.src) {
           out.shapes.push({
-            kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: spBf.src,
+            kind: 'img', x: pg.x, y: pg.y, w: pg.w, h: pg.h, src: spBf.src,
             ...(spBf.crop ? { crop: spBf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
             ...(spBf.opacity < 0.999 ? { opacity: spBf.opacity } : {}), ...(geom ? { geom } : {}),
-            ...(spBf.tile ? { tile: spBf.tile } : {}), ...(xf.rot ? { rot: xf.rot } : {}),
+            ...(spBf.tile ? { tile: spBf.tile } : {}), ...(pg.rot ? { rot: pg.rot } : {}),
           });
         } else if (fillCol) {
-          out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: fillCol, ...(geom ? { geom } : {}), ...(xf.rot ? { rot: xf.rot } : {}) });
+          out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: fillCol, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}) });
         } else {
           const gb = gradBgOf();
-          if (gb) out.shapes.push({ kind: 'fill', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), bg: gb, ...(geom ? { geom } : {}), ...(xf.rot ? { rot: xf.rot } : {}) });
+          if (gb) out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: gb, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}) });
         }
       }
       // empty shape (no text, no visible fill) → no block
@@ -6619,15 +6675,14 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const blipFill = Array.from(el.children || []).find((c) => c.localName === 'blipFill');
       const bf = await lcPptxBlipFillParse(blipFill, ctx);
       if (!bf || bf.unsupported || !bf.src) { out.skipped++; continue; } // unsupported tile / undecodable media
-      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
-      const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
-      if (w < 0.5 || h < 0.5) continue;
+      const pg = lcPptxPlaceXfrm(xf, tf);
+      if (pg.w < 0.5 || pg.h < 0.5) continue;
       const geom = lcPptxGeomParse(spPr);
       out.shapes.push({
-        kind: 'img', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), src: bf.src,
+        kind: 'img', x: pg.x, y: pg.y, w: pg.w, h: pg.h, src: bf.src,
         ...(bf.crop ? { crop: bf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
         ...(bf.opacity < 0.999 ? { opacity: bf.opacity } : {}), ...(geom ? { geom } : {}),
-        ...(bf.tile ? { tile: bf.tile } : {}), ...(xf.rot ? { rot: xf.rot } : {}),
+        ...(bf.tile ? { tile: bf.tile } : {}), ...(pg.rot ? { rot: pg.rot } : {}),
       });
       continue;
     }
@@ -6638,9 +6693,8 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       if (!tbl || !xf || !(xf.w > 0) || !(xf.h > 0)) { out.skipped++; continue; } // chart / SmartArt / OLE
       const info = lcPptxTableHtml(tbl, ctx.theme);
       if (!info.html) { out.skipped++; continue; }
-      const x = tf.dx + xf.x * tf.kx, y = tf.dy + xf.y * tf.ky;
-      const w = (xf.w * tf.kx) / LC_PPTX_EMU_PER_PT, h = (xf.h * tf.ky) / LC_PPTX_EMU_PER_PT;
-      out.shapes.push({ kind: 'table', x: lcPptxR2(x / LC_PPTX_EMU_PER_PT), y: lcPptxR2(y / LC_PPTX_EMU_PER_PT), w: lcPptxR2(w), h: lcPptxR2(h), html: info.html, text: info.text, fsPt: info.fsPt, ...(xf.rot ? { rot: xf.rot } : {}) });
+      const pg = lcPptxPlaceXfrm(xf, tf);
+      out.shapes.push({ kind: 'table', x: pg.x, y: pg.y, w: pg.w, h: pg.h, html: info.html, text: info.text, fsPt: info.fsPt, ...(pg.rot ? { rot: pg.rot } : {}) });
       continue;
     }
   }
@@ -6672,7 +6726,7 @@ async function lcPptxParseSlide(sdoc, ctx) {
   }
   const spTree = sdoc.getElementsByTagNameNS('*', 'spTree')[0];
   if (!spTree) throw new Error('slide 缺少 p:spTree');
-  await lcPptxWalkSpTree(spTree, { kx: 1, ky: 1, dx: 0, dy: 0 }, ctx, out);
+  await lcPptxWalkSpTree(spTree, LC_PPTX_TF_IDENTITY, ctx, out);
   return out;
 }
 
@@ -8726,17 +8780,26 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const rRotOf = (x) => (x && 'rot' in x ? x.rot : null);
           const rT1 = rTx.find((x) => /旋转文本/.test(x.text || '')) || {};
           const rT2 = rTx.find((x) => /旋转对照/.test(x.text || '')) || {};
+          // GrpRot: full-slide group (sx=sy=1) rotated 30° clockwise about the slide centre
+          // (480,270); its child pic 680,320,200×120 (centre 780,380) must land at the rotated
+          // centre − half size, keep w/h, and inherit rot=30 (own rot 0 + ancestor 30).
+          const rGTh = 30 * Math.PI / 180;
+          const rGex = 480 + 300 * Math.cos(rGTh) - 110 * Math.sin(rGTh) - 100;
+          const rGey = 270 + 300 * Math.sin(rGTh) + 110 * Math.cos(rGTh) - 60;
           t('clip: a:xfrm@rot parses — positive 30°, negative -90°→270°, >360° 450°→90°, zero/invalid → no rot field',
             rS0.skipped === 0 && rSl.length === 12 && rI.length === 8 && rF.length === 1 && rTx.length === 2 && rTb.length === 1
               && rRotOf(rI[0]) === 30 && rRotOf(rI[1]) === 270 && rRotOf(rI[2]) === 90 && rRotOf(rI[3]) === null && rRotOf(rI[4]) === null
               && !('rot' in rI[3]) && !('rot' in rI[4]),
             JSON.stringify(rSl.map((x) => ({ k: x.kind, r: rRotOf(x) }))).slice(0, 300));
-          t('clip: a:xfrm@rot — text/fill/img/tile/table payloads carry rot; fractional 120.5° rounds to 2 decimals; group rot not propagated',
+          t('clip: a:xfrm@rot — text/fill/img/tile/table payloads carry rot; fractional 120.5° → 2 decimals; grpSp rot propagates to the child (rot summed, centre rotated about group centre)',
             rRotOf(rT1) === 45 && !!rT1.html && rRotOf(rT2) === null
               && rRotOf(rF[0]) === 90
               && rRotOf(rI[5]) === 120.5 && rRotOf(rI[6]) === 60 && !!rI[6].tile && rI[6].tile.w === 120 && rI[6].tile.h === 67.5
-              && rRotOf(rTb[0]) === 60 && rRotOf(rI[7]) === null && !('rot' in rI[7]),
-            JSON.stringify({ t1: rRotOf(rT1), f: rRotOf(rF[0]), i5: rRotOf(rI[5]), i6: rRotOf(rI[6]), tb: rRotOf(rTb[0]), g: rRotOf(rI[7]) }).slice(0, 240));
+              && rRotOf(rTb[0]) === 60
+              && rRotOf(rI[7]) === 30 && Math.abs(rI[7].x - rGex) <= 0.011 && Math.abs(rI[7].y - rGey) <= 0.011
+              && rI[7].w === 200 && rI[7].h === 120,
+            JSON.stringify({ t1: rRotOf(rT1), f: rRotOf(rF[0]), i5: rRotOf(rI[5]), i6: rRotOf(rI[6]), tb: rRotOf(rTb[0]),
+              g: { rot: rRotOf(rI[7]), x: rI[7].x, y: rI[7].y, w: rI[7].w, h: rI[7].h, ex: +rGex.toFixed(2), ey: +rGey.toFixed(2) } }).slice(0, 300));
           const npR = liveSlides().length;
           const sidR = await pastePptxSlideAsNewSlide(rParsed, 0);
           const rBlocks = sidR ? (slideStoreBySid(sidR).blocks || []) : [];
@@ -8761,7 +8824,10 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && rBlocks[3].h === Math.round(120 * rK)
               && rBlocks[1].rot === 270 && rBlocks[2].rot === 90 && !('rot' in rBlocks[3]) && !('rot' in rBlocks[4])
               && rBlocks[5].rot === 45 && rBlocks[6].rot === 90 && rBlocks[7].rot === 120.5 && rBlocks[8].rot === 60 && rBlocks[9].rot === 60
-              && !('rot' in rBlocks[10]) && !('rot' in rBlocks[11])
+              && !('rot' in rBlocks[10]) && rBlocks[11].rot === 30
+              && Math.abs(rBlocks[11].x - Math.round((rGex + 100) * rK - 100 * rK)) <= 1
+              && Math.abs(rBlocks[11].y - Math.round((rGey + 60) * rK - 60 * rK)) <= 1
+              && Math.abs(rBlocks[11].w - rBlocks[3].w) <= 1 && Math.abs(rBlocks[11].h - rBlocks[3].h) <= 1
               && rEl0.style.transform === `translate(${rBlocks[0].x}px, ${rBlocks[0].y}px) rotate(30deg)`
               && rEl0.style.transformOrigin === '50% 50%'
               && /^matrix\(0\.866025, 0\.5, -0\.5, 0\.866025, /.test(getComputedStyle(rEl0).transform)
@@ -8779,7 +8845,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             const rOv = rElSlide.querySelector('.edit-overlay');
             const rSc = (rOv && rOv.offsetWidth) ? (rOv.getBoundingClientRect().width / rOv.offsetWidth) : 1;
             const rWPt = ((rEl0.offsetWidth || 0) * rSc * rPtPerPx).toFixed(1), rHPt = ((rEl0.offsetHeight || 0) * rSc * rPtPerPx).toFixed(1);
-            rOfficeOk = (rOffice.match(/transform:rotate\(/g) || []).length === 8
+            rOfficeOk = (rOffice.match(/transform:rotate\(/g) || []).length === 9
               && !/rotate\(0deg\)/.test(rOffice)
               && rOffice.includes(`width:${rWPt}pt;height:${rHPt}pt;transform:rotate(30deg);transform-origin:50% 50%;`)
               && rOffice.includes('transform:rotate(270deg);')
@@ -8996,6 +9062,141 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: undo rolls back the pasted rotation fixture page and its rot history entries', liveSlides().length === npR, `pages=${liveSlides().length}`);
           showSlide(0);
         } catch (e) { t('clip: rot fixture selftest block', false, String(e)); }
+
+        // — PPTX p:grpSp group rotation propagation: a group's a:xfrm (off/ext/chOff/chExt/rot)
+        //   maps child coords by scale (sx=w/chW, sy=h/chH) → translate (x−chX*sx, y−chY*sy) →
+        //   clockwise rotate about the group centre (x+w/2, y+h/2); nested groups compose; child
+        //   centres map through the full chain, effective rot = norm(own + ancestors), w/h scale
+        //   by cumulative axis factors (kx, ky). Covers 90° group, 0.5× scale + 270°, nested
+        //   two-level rotation, child own rot summed (75°), rot=0 legacy-exact control, group
+        //   flipH ignored, invalid chExt skipped, plus paste DOM / Office HTML rotate count —
+        try {
+          const gCv = document.createElement('canvas'); gCv.width = 160; gCv.height = 90;
+          const gCx = gCv.getContext('2d');
+          gCx.fillStyle = '#DC1E1E'; gCx.fillRect(0, 0, 80, 45);
+          gCx.fillStyle = '#1EAA3C'; gCx.fillRect(80, 0, 80, 45);
+          gCx.fillStyle = '#1E46DC'; gCx.fillRect(0, 45, 80, 45);
+          gCx.fillStyle = '#F0C81E'; gCx.fillRect(80, 45, 80, 45);
+          const gPng = Uint8Array.from(atob(gCv.toDataURL('image/png').split(',')[1]), (c) => c.charCodeAt(0));
+          const gE = (v) => Math.round(v * 12700);
+          const gXf = (x, y, w, h, rot) => `<a:xfrm${rot == null ? '' : ` rot="${rot}"`}><a:off x="${gE(x)}" y="${gE(y)}"/><a:ext cx="${gE(w)}" cy="${gE(h)}"/></a:xfrm>`;
+          const gGeom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>';
+          const gBlip = '<a:blip r:embed="rId2"/>';
+          const gStr = '<a:stretch><a:fillRect/></a:stretch>';
+          const gPic = (id, name, x, y, w, h, rot) => `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${name}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${gBlip}${gStr}</p:blipFill><p:spPr>${gXf(x, y, w, h, rot)}${gGeom}</p:spPr></p:pic>`;
+          const gSp = (id, name, x, y, w, h, fill, txt, rot) => `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr${txt ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr><p:spPr>${gXf(x, y, w, h, rot)}${gGeom}${fill || ''}</p:spPr>${txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr><a:t>${txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          const gCell = (t) => `<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:rPr><a:t>${t}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`;
+          const gTbl = (id, name, x, y, w, h) => `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${id}" name="${name}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>${gXf(x, y, w, h, null)}<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="${gE(w / 2)}"/><a:gridCol w="${gE(w / 2)}"/></a:tblGrid><a:tr h="${gE(h / 2)}">${gCell('表A1')}${gCell('表B1')}</a:tr><a:tr h="${gE(h / 2)}">${gCell('表A2')}${gCell('表B2')}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+          const gGrp = (id, name, ox, oy, ow, oh, chox, choy, chow, choh, rotEmu, extra, child) => `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm${rotEmu == null ? '' : ` rot="${rotEmu}"`}${extra || ''}><a:off x="${gE(ox)}" y="${gE(oy)}"/><a:ext cx="${gE(ow)}" cy="${gE(oh)}"/><a:chOff x="${gE(chox)}" y="${gE(choy)}"/><a:chExt cx="${gE(chow)}" cy="${gE(choh)}"/></a:xfrm></p:grpSpPr>${child}</p:grpSp>`;
+          const gMix90 = gGrp(30, 'GrpMix90', 40, 20, 240, 135, 0, 0, 240, 135, 5400000, '',
+            gPic(31, 'Grp90Pic', 130, 30, 100, 60, null)
+            + gSp(32, 'Grp90Text', 130, 100, 100, 40, '', '组内文本')
+            + gSp(33, 'Grp90Fill', 200, 40, 40, 30, '<a:solidFill><a:srgbClr val="CC6633"/></a:solidFill>', ''));
+          const gScale270 = gGrp(40, 'GrpScale270', 300, 20, 240, 135, 0, 0, 480, 270, 16200000, '',
+            gSp(41, 'GrpScaledFill', 60, 60, 120, 80, '<a:solidFill><a:srgbClr val="2E9E5B"/></a:solidFill>', '')
+            + gSp(42, 'GrpScaledTile', 40, 140, 240, 135, '<a:blipFill>' + gBlip + '<a:tile/></a:blipFill>', ''));
+          const gInner = gGrp(44, 'GrpInner', 100, 80, 160, 100, 0, 0, 160, 100, 3600000, '',
+            gSp(45, 'GrpInnerText', 40, 30, 120, 50, '', '嵌套组'));
+          const gNested = gGrp(43, 'GrpNested', 40, 220, 300, 200, 0, 0, 300, 200, 1800000, '',
+            gInner + gPic(46, 'GrpOuterPic', 20, 20, 100, 60, 2700000));
+          const gZero = gGrp(50, 'GrpRotZero', 380, 220, 240, 120, 0, 0, 480, 240, 0, '',
+            gSp(51, 'GrpZeroText', 40, 40, 200, 80, '', '零旋转对照') + gTbl(52, 'GrpZeroTable', 260, 120, 180, 90));
+          const gOwn = gGrp(60, 'GrpChildOwnRot', 700, 230, 200, 120, 0, 0, 230, 120, 2700000, '',
+            gPic(61, 'GrpOwnRotPic', 20, 20, 160, 80, 1800000));
+          const gFlip = gGrp(70, 'GrpFlip', 700, 20, 200, 120, 0, 0, 200, 120, 0, ' flipH="1"',
+            gSp(71, 'GrpFlipText', 20, 20, 120, 50, '', '组翻转忽略'));
+          const gBad = gGrp(80, 'GrpBadChExt', 700, 420, 200, 100, 0, 0, 0, 100, 1800000, '',
+            gPic(81, 'GrpBadChild', 10, 10, 80, 40, null));
+          const gSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + gMix90 + gScale270 + gNested + gZero + gOwn + gFlip
+            + gSp(90, 'CtrlOutside', 700, 380, 200, 100, '', '旋转对照')
+            + gBad
+            + '</p:spTree></p:cSld></p:sld>';
+          const gPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const gPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
+          const gSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const gPptx = zipStore([
+            ['ppt/presentation.xml', gPres], ['ppt/_rels/presentation.xml.rels', gPresRels],
+            ['ppt/slides/slide1.xml', gSlide], ['ppt/slides/_rels/slide1.xml.rels', gSlideRels],
+            ['ppt/media/quad.png', gPng],
+          ]);
+          const gParsed = await parsePptxBytes(gPptx);
+          const gS0 = gParsed.slides[0] || {};
+          const gS = gS0.shapes || [];
+          const gRotOf = (x) => (x && 'rot' in x ? x.rot : null);
+          // Geometry expectations, hand-derived from the contract transform (pt, rounded to 0.01):
+          // [x, y, w, h, rot|null, kind]
+          const gExp = [
+            [117.5, 117.5, 100, 60, 90, 'img'],       // Grp90Pic: 90° group, centre (180,60) → (167.5,147.5)
+            [57.5, 127.5, 100, 40, 90, 'text'],       // Grp90Text
+            [152.5, 172.5, 40, 30, 90, 'fill'],       // Grp90Fill
+            [372.5, 127.5, 60, 40, 270, 'fill'],      // GrpScaledFill: 0.5× scale + 270° group
+            [396.25, 93.75, 120, 67.5, 270, 'img'],   // GrpScaledTile: tile 120×67.5, scaled 0.5×
+            [135.98, 355.98, 120, 50, 90, 'text'],    // GrpInnerText: nested 60° inside 30° → 90°
+            [95.72, 206.7, 100, 60, 75, 'img'],       // GrpOuterPic: own 45° + outer 30° → 75°
+            [400, 240, 100, 40, null, 'text'],        // GrpZeroText: rot=0 control, legacy formula exact
+            [510, 280, 90, 45, null, 'table'],        // GrpZeroTable: rot=0 control
+            [721.21, 240.78, 139.13, 80, 75, 'img'],  // GrpOwnRotPic: sx=20/23 axis scale + own 30° + group 45°
+            [720, 40, 120, 50, null, 'text'],         // GrpFlipText: group flipH ignored
+            [700, 380, 200, 100, null, 'text'],       // CtrlOutside: group-free control
+          ];
+          const gRowOk = (s, e) => s && s.kind === e[5] && gRotOf(s) === e[4]
+            && Math.abs(s.x - e[0]) <= 0.031 && Math.abs(s.y - e[1]) <= 0.031
+            && Math.abs(s.w - e[2]) <= 0.031 && Math.abs(s.h - e[3]) <= 0.031;
+          const gParseOk = gS.length === 12 && gS0.skipped === 1 && gS.every((s, i) => gRowOk(s, gExp[i]));
+          t('clip: grpSp rotation — group xfrm scale→translate→rotate about group centre; 90°/270°+0.5× scale/nested 30°+60°/own 30°+45°/axis scale kx,ky; tile/table/text/fill/img payloads',
+            gParseOk && /\u7ec4\u5185\u6587\u672c/.test(gS[1] && gS[1].text || '') && /\u5d4c\u5957\u7ec4/.test(gS[5] && gS[5].text || '')
+              && !!gS[4].tile && gS[4].tile.w === 120 && gS[4].tile.h === 67.5 && gS[1].html,
+            JSON.stringify(gS.map((s) => ({ k: s.kind, x: s.x, y: s.y, w: s.w, h: s.h, r: gRotOf(s) }))).slice(0, 340));
+          t('clip: grpSp rotation — rot=0 group (scale 0.5) keeps legacy translation/scale byte-exact, group flipH ignored (no rot), invalid chExt skipped, rot omitted when 0',
+            gS.length === 12 && gS0.skipped === 1
+              && gS[7].x === 400 && gS[7].y === 240 && gS[7].w === 100 && gS[7].h === 40 && !('rot' in gS[7])
+              && gS[8].x === 510 && gS[8].y === 280 && gS[8].w === 90 && gS[8].h === 45 && !('rot' in gS[8])
+              && gS[10].x === 720 && gS[10].y === 40 && gS[10].w === 120 && gS[10].h === 50 && !('rot' in gS[10])
+              && gS[11].x === 700 && gS[11].y === 380 && gS[11].w === 200 && gS[11].h === 100 && !('rot' in gS[11])
+              && !gS.some((s) => 'rot' in s && !(s.rot > 0)),
+            JSON.stringify({ zero: gS[7], tbl: gS[8], flip: gS[10], ctrl: gS[11], skipped: gS0.skipped }).slice(0, 300));
+          const npG = liveSlides().length;
+          const sidG = await pastePptxSlideAsNewSlide(gParsed, 0);
+          const gBlocks = sidG ? (slideStoreBySid(sidG).blocks || []) : [];
+          const gElSlide = liveSlides().find((s) => sidOf(s) === sidG);
+          let gDomOk = false, gOfficeOk = false, gDomDetail = '';
+          if (gElSlide && gBlocks.length === 12) {
+            const gK = gBlocks[11].w / 200;
+            const gExpRot = gExp.map((e) => e[4]);
+            const gRots = gBlocks.map((b) => ('rot' in b ? b.rot : null));
+            const gEl0 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[0].id}"]`);
+            const gEl4 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[4].id}"]`);
+            const gEl8 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[8].id}"]`);
+            // img/fill blocks keep fixed geometry from the payload; text/table blocks auto-measure
+            // their height from rendered content, so only their rot is asserted below.
+            const gBoxIdx = [0, 2, 3, 4, 6, 9];
+            const gBoxOk = gBoxIdx.every((i) => { const b = gBlocks[i]; return !!b
+              && Math.abs(b.x - Math.round(gExp[i][0] * gK)) <= 1
+              && Math.abs(b.y - Math.round(gExp[i][1] * gK)) <= 1
+              && Math.abs(b.w - Math.round(gExp[i][2] * gK)) <= 1
+              && Math.abs(b.h - Math.round(gExp[i][3] * gK)) <= 1; });
+            gDomOk = gRots.every((r, i) => r === gExpRot[i]) && gBoxOk
+              && !!gEl0 && gEl0.style.transform === `translate(${gBlocks[0].x}px, ${gBlocks[0].y}px) rotate(90deg)`
+              && gEl0.style.transformOrigin === '50% 50%'
+              && !!gEl4 && (gEl4.style.transform || '').includes('rotate(270deg)')
+              && !!gEl8 && gEl8.style.transform === `translate(${gBlocks[8].x}px, ${gBlocks[8].y}px)`
+              && gEl8.style.transformOrigin === ''
+              && gEl0.querySelectorAll(':scope > .eb-rs').length === 8;
+            gDomDetail = JSON.stringify({ rots: gRots, boxOk: gBoxOk, t0: gEl0 && gEl0.style.transform }).slice(0, 300);
+            const gOffice = buildOfficeSlideHtml(gElSlide) || '';
+            gOfficeOk = (gOffice.match(/transform:rotate\(/g) || []).length === 8
+              && !/rotate\(0deg\)/.test(gOffice)
+              && gOffice.includes('transform:rotate(90deg);')
+              && gOffice.includes('transform:rotate(270deg);')
+              && gOffice.includes('transform:rotate(75deg);');
+          }
+          t('clip: grpSp rotation paste — block models carry summed rot (90/270/90/75/…), x/y/w/h scaled from mapped centres; inline transform rotate; Office HTML emits 8 rotated boxes', gDomOk && gOfficeOk, gDomDetail);
+          let gGuard = 0;
+          while (liveSlides().length > npG && gGuard++ < 12) undo();
+          t('clip: grpSp rotation — undo rolls back the pasted group fixture page', liveSlides().length === npG, `pages=${liveSlides().length}`);
+          showSlide(0);
+        } catch (e) { t('clip: grp fixture selftest block', false, String(e)); }
 
 
         // object-level copy HTML must keep style attributes intact when the computed font stack has quotes

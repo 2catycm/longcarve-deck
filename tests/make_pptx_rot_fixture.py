@@ -16,8 +16,9 @@ a:xfrm@rot is clockwise in 1/60000 deg → normalised to [0,360), rounded to 2 d
  9.  p:sp  SpTileRot60     blipFill tile() + rot="3600000" (60°)    @20,320  200x120 → tile img rot 60
 10.  p:graphicFrame TableRot60 rot="3600000" (60°) 2x2 table        @240,320 200x120 → table rot 60
 11.  p:sp  TextControl     plain text "旋转对照" (no rot)           @460,320 200x120 → text, no rot
-12.  p:grpSp GrpRot        group xfrm rot="1800000"                 @680,320 200x120 child p:pic
-     → boundary: group rotation is NOT propagated; the child pic parses with no rot field.
+12.  p:grpSp GrpRot        full-slide group xfrm rot="1800000" (30°) @0,0 960x540 child p:pic @680,320 200x120
+     → group rotation IS propagated: child parses with rot 30 and its centre (780,380) is rotated
+       30° clockwise about the group centre (480,270) → payload x≈584.81, y≈455.26, w 200, h 120.
 
 Usage: python3 tests/make_pptx_rot_fixture.py [out_path]
 """
