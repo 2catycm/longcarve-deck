@@ -6375,6 +6375,82 @@ function lcPortablePxToEm(px, fs) {
   if (!fs || !isFinite(fs)) return lcPortableNum(n, 2) + 'px';
   return lcPortableNum(n / fs, 3) + 'em';
 }
+function lcPortablePxTokensToUnit(v, k, unit) {
+  const u = unit || 'px';
+  const g = (n) => lcPortableNum(n * k, u === 'em' ? 3 : 2) + u;
+  return String(v == null ? '' : v).replace(/(^|[^0-9A-Za-z_.])([+-]?(?:\d+\.?\d*|\.\d+))px\b/g, (m, pre, n) => pre + g(parseFloat(n)));
+}
+// Reuse the object-clipboard safe filter whitelist (url()/expression()/javascript()/unknown functions
+// are rejected as a whole), then scale its px lengths into the portable unit (em or page px).
+function lcPortableSafeFilterUnit(raw, k, unit) {
+  const safe = lcClipSafeFilterCss(raw, 1);
+  if (!safe) return '';
+  return lcPortablePxTokensToUnit(safe, k, unit);
+}
+// Shape-root fx: lengths in 960×540 page units; colors/angles/scale untouched; transform intentionally
+// excluded (portable placement already carries shape AABB/rot, so double-applying transform is unsafe).
+function lcPortableRootFx(cs, pageScale) {
+  if (!cs) return null;
+  const fx = {};
+  const op = parseFloat(cs.opacity);
+  if (isFinite(op) && op < 0.999) fx.opacity = +lcPortableNum(op, 3);
+  const ts = String(cs.textShadow || '').trim();
+  if (ts && ts !== 'none') { const v = lcPortablePxTokensToUnit(ts, pageScale, 'px'); if (v) fx.textShadow = v; }
+  const bs = String(cs.boxShadow || '').trim();
+  if (bs && bs !== 'none') { const v = lcPortablePxTokensToUnit(bs, pageScale, 'px'); if (v) fx.boxShadow = v; }
+  const fl = String(cs.filter || '').trim();
+  if (fl && fl !== 'none') { const v = lcPortableSafeFilterUnit(fl, pageScale, 'px'); if (v) fx.filter = v; }
+  return Object.keys(fx).length ? fx : null;
+}
+function lcPortableFxCss(fx, targetScale) {
+  if (!fx || typeof fx !== 'object') return '';
+  const out = [];
+  const op = Number(fx.opacity);
+  if (isFinite(op) && op >= 0 && op < 0.999) out.push('opacity:' + lcPortableNum(op, 3));
+  const ts = String(fx.textShadow || '').trim();
+  if (ts) { const v = lcPortablePxTokensToUnit(ts, targetScale, 'px'); if (v) out.push('text-shadow:' + v); }
+  const bs = String(fx.boxShadow || '').trim();
+  if (bs) { const v = lcPortablePxTokensToUnit(bs, targetScale, 'px'); if (v) out.push('box-shadow:' + v); }
+  const fl = String(fx.filter || '').trim();
+  if (fl) { const v = lcClipSafeFilterCss(fl, targetScale); if (v) out.push('filter:' + v); }
+  return out.length ? out.join(';') + ';' : '';
+}
+// Document-descendant / pseudo / cell effects: px lengths become em relative to that element's
+// computed font-size, so target-theme scale restoration is automatic; inherited text-shadow only
+// emits when it differs from the parent computed style.
+function lcPortableEffectDecls(cs, parentCs, fs, skip) {
+  const out = [];
+  if (!cs || skip) return out;
+  const op = parseFloat(cs.opacity);
+  if (isFinite(op) && op < 0.999) out.push('opacity:' + lcPortableNum(op, 3));
+  const ts = String(cs.textShadow || '').trim();
+  const pts = String((parentCs && parentCs.textShadow) || 'none').trim();
+  if (ts && ts !== 'none' && ts !== pts) out.push('text-shadow:' + lcPortablePxTokensToUnit(ts, 1 / (fs || 16), 'em'));
+  const bs = String(cs.boxShadow || '').trim();
+  if (bs && bs !== 'none') out.push('box-shadow:' + lcPortablePxTokensToUnit(bs, 1 / (fs || 16), 'em'));
+  const fl = String(cs.filter || '').trim();
+  if (fl && fl !== 'none') {
+    const sfm = lcPortableSafeFilterUnit(fl, 1 / (fs || 16), 'em');
+    if (sfm) out.push('filter:' + sfm);
+  }
+  return out;
+}
+function lcPortablePseudoHtml(el, which, cs, ctx, allowRootTable) {
+  const tag = el && el.tagName ? String(el.tagName).toUpperCase() : '';
+  if (!tag || /^(SCRIPT|STYLE|META|LINK|NOSCRIPT|TEMPLATE|SVG|CANVAS|VIDEO|AUDIO|IFRAME|OBJECT|SELECT|TEXTAREA|INPUT|BUTTON|BR|IMG|THEAD|TBODY|TFOOT|TR)$/.test(tag)) return '';
+  if (tag === 'TABLE' && !allowRootTable) return '';
+  let pcs;
+  try { pcs = getComputedStyle(el, which); } catch (_) { return ''; }
+  if (!pcs) return '';
+  const txt = lcClipPseudoContent(pcs, pcs.content);
+  if (!txt) return '';
+  const pctx = lcPortableCtxFor(el, cs, ctx && ctx.parentFs);
+  const decls = lcPortableRelStyle({ tagName: 'DIV' }, pcs, pctx, 'span', false);
+  const disp = pcs.display || '';
+  if (disp && disp !== 'inline' && !decls.some((d) => d.startsWith('display:'))) decls.push('display:' + disp);
+  const st = decls.filter(Boolean).join(';');
+  return `<span${st ? ` style="${lcPortableAttr(st + ';')}"` : ''}>${escapeHtml(txt)}</span>`;
+}
 function lcPortableTransparentColor(c) {
   const s = String(c || '').trim();
   if (!s || s === 'transparent') return true;
@@ -6504,9 +6580,12 @@ function lcPortableCtxFor(el, cs, parentFs) {
     parentLineHeight: lh,
     parentWhiteSpace: (cs && cs.whiteSpace) || 'normal',
     parentTextDecoration: (cs && cs.textDecorationLine) || 'none',
+    parentTextShadow: String((cs && cs.textShadow) || 'none'),
+    parentEl: el || null,
+    parentCs: cs || null,
   };
 }
-function lcPortableRelStyle(el, cs, ctx, outTag) {
+function lcPortableRelStyle(el, cs, ctx, outTag, skipEffects) {
   const fs = parseFloat(cs.fontSize) || ctx.parentFs || 16;
   const ff = cssFontFamily(cs.fontFamily || '');
   const fw = String(cs.fontWeight || '400');
@@ -6565,6 +6644,7 @@ function lcPortableRelStyle(el, cs, ctx, outTag) {
   if (el.tagName === 'UL' || el.tagName === 'OL' || el.tagName === 'LI') {
     if (cs.listStyleType) decls.push('list-style-type:' + cs.listStyleType);
   }
+  decls.push(...lcPortableEffectDecls(cs, ctx && ctx.parentCs, fs, skipEffects));
   return decls;
 }
 function lcPortableAttr(s) {
@@ -6618,7 +6698,7 @@ function lcPortableSerializeElement(el, ctx) {
   let outTag = 'span';
   if (/^(?:UL|OL|LI|TABLE|THEAD|TBODY|TFOOT|TR|TH|TD|SUB|SUP)$/.test(tag)) outTag = tag.toLowerCase();
   else if (/^(?:DIV|P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|FIGCAPTION|PRE|SECTION|ARTICLE|HEADER|FOOTER|FIGURE|DL|DT|DD)$/.test(tag)) outTag = 'div';
-  const decls = lcPortableRelStyle(el, cs, ctx, outTag);
+  const decls = lcPortableRelStyle(el, cs, ctx, outTag, !!(ctx && ctx.rootEl === el));
   if (tag === 'PRE') decls.push('white-space:pre-wrap');
   const childCtx = lcPortableCtxFor(el, cs, ctx.parentFs);
   const inner = lcPortableSerializeChildren(el, childCtx);
@@ -6635,6 +6715,10 @@ function lcPortableSerializeElement(el, ctx) {
 }
 function lcPortableSerializeChildren(parent, ctx) {
   let out = '';
+  const emitParentPseudo = !!(parent && parent.nodeType === 1 && ctx && ctx.parentEl === parent
+    && !/^(?:TABLE|THEAD|TBODY|TFOOT|TR)$/.test(parent.tagName));
+  const parentCs = ctx && ctx.parentCs ? ctx.parentCs : null;
+  if (emitParentPseudo) out += lcPortablePseudoHtml(parent, '::before', parentCs, ctx);
   const nodes = Array.from(parent.childNodes || []);
   nodes.forEach((node) => {
     if (node.nodeType === 3) {
@@ -6645,6 +6729,7 @@ function lcPortableSerializeChildren(parent, ctx) {
       out += lcPortableSerializeElement(node, ctx);
     }
   });
+  if (emitParentPseudo) out += lcPortablePseudoHtml(parent, '::after', parentCs, ctx);
   return out;
 }
 function lcPortableTableHtml(tbl, rootFs) {
@@ -6693,6 +6778,7 @@ function lcPortableTableHtml(tbl, rootFs) {
         const bc = ccs['border' + S + 'Color'] || '';
         if (w > 0 && st && st !== 'none' && st !== 'hidden' && bc) decls.push('border-' + ['top', 'right', 'bottom', 'left'][i] + ':' + lcPortablePxToEm(w, cfs) + ' ' + st + ' ' + bc);
       });
+      decls.push(...lcPortableEffectDecls(ccs, tcs, cfs, false));
       const inner = lcPortableSerializeChildren(cell, lcPortableCtxFor(cell, ccs, cfs)) || '<br>';
       let attrs = '';
       const csn = parseInt(cell.getAttribute('colspan') || '', 10);
@@ -6706,10 +6792,13 @@ function lcPortableTableHtml(tbl, rootFs) {
     if (cells.length) rows.push('<tr>' + cells.join('') + '</tr>');
   });
   if (!rows.length) return '';
-  return `<table style="border-collapse:collapse;width:100%;table-layout:fixed;font-size:1em;line-height:${lcPortableNum(lh, 3)};">${colgroup}${rows.join('')}</table>`;
+  const tableHtml = `<table style="border-collapse:collapse;width:100%;table-layout:fixed;font-size:1em;line-height:${lcPortableNum(lh, 3)};">${colgroup}${rows.join('')}</table>`;
+  const tctx = lcPortableCtxFor(tbl, tcs, tableFs);
+  return lcPortablePseudoHtml(tbl, '::before', tcs, tctx, true) + tableHtml + lcPortablePseudoHtml(tbl, '::after', tcs, tctx, true);
 }
 function lcPortableAtomHtml(el, cs, fsPx) {
   const ctx = lcPortableCtxFor(el, cs, fsPx);
+  ctx.rootEl = el;
   if (el.tagName === 'UL' || el.tagName === 'OL' || el.tagName === 'PRE') return lcPortableSerializeElement(el, ctx);
   return lcPortableSerializeChildren(el, ctx);
 }
@@ -6792,6 +6881,7 @@ function buildPortableSlideSnapshot(slide) {
     // Local CSS px box (border box) for geometry percentages/radius; screen rect
     // is only for normalized page coordinates. Scale recovers local box for inline atoms.
     const atomScale = lcPortableElementScale(el, r, canvasScale);
+    const atomPageScale = atomScale * kx;
     const localW = (el.offsetWidth > 0.5) ? el.offsetWidth : (r.w / (atomScale || 1));
     const localH = (el.offsetHeight > 0.5) ? el.offsetHeight : (r.h / (atomScale || 1));
     if (tag === 'IMG') {
@@ -6800,13 +6890,18 @@ function buildPortableSlideSnapshot(slide) {
       const geom = lcPortableGeomFromEl(el, cs, localW, localH);
       const sh = { kind: 'img', ...nr, src, fixedH: true };
       if (geom) sh.geom = geom;
+      const fx = lcPortableRootFx(cs, atomPageScale);
+      if (fx) sh.fx = fx;
       shapes.push(sh);
       return;
     }
     if (tag === 'SVG' || tag === 'CANVAS') {
       const src = tag === 'SVG' ? lcPortableRawSvgSrc(el) : (() => { try { return el.toDataURL('image/png'); } catch (_) { return ''; } })();
       if (!src) return;
-      shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+      const sh = { kind: 'img', ...nr, src, fixedH: true };
+      const fx = lcPortableRootFx(cs, atomPageScale);
+      if (fx) sh.fx = fx;
+      shapes.push(sh);
       return;
     }
     if (tag === 'TABLE') {
@@ -6819,6 +6914,8 @@ function buildPortableSlideSnapshot(slide) {
         fsPt: +(fsPx * atomScale * kx).toFixed(2), fontFamily: cssFontFamily(cs.fontFamily || ''),
         lineHeight: +lcPortableNum(lh, 3), fixedH: true,
       };
+      const fx = lcPortableRootFx(cs, atomPageScale);
+      if (fx) sh.fx = fx;
       shapes.push(sh);
       return;
     }
@@ -6833,13 +6930,20 @@ function buildPortableSlideSnapshot(slide) {
       if (svg) src = lcPortableRawSvgSrc(svg);
       else if (cv) { try { src = cv.toDataURL('image/png'); } catch (_) {} }
       else if (im) src = im.currentSrc || im.src || im.getAttribute('src') || '';
-      if (src) shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+      if (src) {
+        const sh = { kind: 'img', ...nr, src, fixedH: true };
+        const fx = lcPortableRootFx(cs, atomPageScale);
+        if (fx) sh.fx = fx;
+        shapes.push(sh);
+      }
       return;
     }
     if (!txt && bgCss) {
       const geom = lcPortableGeomFromEl(el, cs, localW, localH);
       const sh = { kind: 'fill', ...nr, bg: bgCss, fixedH: true };
       if (geom) sh.geom = geom;
+      const fx = lcPortableRootFx(cs, atomPageScale);
+      if (fx) sh.fx = fx;
       shapes.push(sh);
       return;
     }
@@ -6850,7 +6954,12 @@ function buildPortableSlideSnapshot(slide) {
         if (svg) src = lcPortableRawSvgSrc(svg);
         else if (cv) { try { src = cv.toDataURL('image/png'); } catch (_) {} }
         else if (im) src = im.currentSrc || im.src || im.getAttribute('src') || '';
-        if (src) shapes.push({ kind: 'img', ...nr, src, fixedH: true });
+        if (src) {
+          const sh = { kind: 'img', ...nr, src, fixedH: true };
+          const fx = lcPortableRootFx(cs, atomPageScale);
+          if (fx) sh.fx = fx;
+          shapes.push(sh);
+        }
       }
       return;
     }
@@ -6869,6 +6978,8 @@ function buildPortableSlideSnapshot(slide) {
     };
     const ws = cs.whiteSpace || '';
     if (/^(?:pre|pre-wrap|pre-line|nowrap)$/.test(ws)) sh.whiteSpace = ws;
+    const fx = lcPortableRootFx(cs, atomPageScale);
+    if (fx) sh.fx = fx;
     if (bgCss) {
       sh.bg = bgCss;
       const geom = lcPortableGeomFromEl(el, cs, localW, localH);
@@ -6901,12 +7012,23 @@ function buildPortableSlideSnapshot(slide) {
     if (rot) tf.rot = rot;
     if (lcBlockFlipH(m)) tf.flipH = true;
     if (lcBlockFlipV(m)) tf.flipV = true;
+    const blockScale = slideLocalScale(slide) || 1;
+    const blockPageScale = blockScale * kx;
     const bImg = body ? body.querySelector('img') : null;
     const bTxt = body ? (body.innerText || body.textContent || '').trim() : '';
     if (m.type === 'image' || (bImg && !bTxt && !m.bgGeom && !m.imgFill)) {
       let src = m.type === 'image' ? (m.src || '') : (bImg ? (bImg.currentSrc || bImg.src || bImg.getAttribute('src') || '') : '');
       if (!/^(data:|https?:|blob:)/i.test(src)) return;
-      shapes.push({ kind: 'img', ...nr, src, fixedH: true, ...tf });
+      const sh = { kind: 'img', ...nr, src, fixedH: true, ...tf };
+      let imgCs = null;
+      try {
+        const wrap = body && body.firstElementChild;
+        if (bImg && wrap && wrap !== bImg && wrap.contains && wrap.contains(bImg)) imgCs = getComputedStyle(wrap);
+        else imgCs = bImg ? getComputedStyle(bImg) : (el ? getComputedStyle(el) : null);
+      } catch (_) {}
+      const fx = lcPortableRootFx(imgCs, blockPageScale);
+      if (fx) sh.fx = fx;
+      shapes.push(sh);
       return;
     }
     // A normalized fill atom (e.g. cross-theme pasteShapeList `kind:'fill'`) is stored as an
@@ -6923,6 +7045,8 @@ function buildPortableSlideSnapshot(slide) {
           const fgeom = lcPortableGeomFromEl(bFillEl, fcs, bw, bh);
           const sh = { kind: 'fill', ...nr, ...tf, bg: fbg, fixedH: true };
           if (fgeom) sh.geom = fgeom;
+          const fx = lcPortableRootFx(fcs, blockPageScale);
+          if (fx) sh.fx = fx;
           shapes.push(sh);
           return;
         }
@@ -6946,11 +7070,14 @@ function buildPortableSlideSnapshot(slide) {
     const fsPx = baseCs ? (parseFloat(baseCs.fontSize) || 20) : 20;
     const lhRaw = baseCs ? parseFloat(baseCs.lineHeight) : NaN;
     const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fsPx : 1.3;
-    const blockScale = slideLocalScale(slide) || 1;
     const align = (m.align && /^(left|center|right|justify)$/.test(m.align)) ? m.align :
       (baseCs && /^(left|center|right|justify)$/.test(baseCs.textAlign || '') ? baseCs.textAlign : 'left');
     let html = '';
-    if (body) html = lcPortableSerializeChildren(body, lcPortableCtxFor(baseEl, baseCs, fsPx));
+    if (body) {
+      const rootCtx = lcPortableCtxFor(baseEl, baseCs, fsPx);
+      rootCtx.rootEl = baseEl;
+      html = lcPortableSerializeChildren(body, rootCtx);
+    }
     if (!html) {
       const raw = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || '');
       html = raw ? cleanInlineCssHtml(raw, false, true) : '';
@@ -6962,6 +7089,8 @@ function buildPortableSlideSnapshot(slide) {
       bold: isFinite(wt) && wt >= 600, italic: !!(baseCs && baseCs.fontStyle === 'italic'), align,
       fontFamily: cssFontFamily((baseCs && baseCs.fontFamily) || ''), lineHeight: +lcPortableNum(lh, 3), fixedH: true,
     };
+    const fx = lcPortableRootFx(baseCs, blockPageScale);
+    if (fx) sh.fx = fx;
     if (baseCs && /^(?:pre|pre-wrap|pre-line|nowrap)$/.test(baseCs.whiteSpace || '')) sh.whiteSpace = baseCs.whiteSpace;
     if (m.imgFill && typeof m.imgFill === 'object') {
       try { sh.imgFill = JSON.parse(JSON.stringify(m.imgFill)); } catch (_) {}
@@ -8769,6 +8898,7 @@ function pasteShapeListAsNewSlide(shapes, opts) {
         if (!(nw >= 0.01) || !(nh >= 0.005)) return;
         const kind = p.kind || 'text';
         let content = '', fixedH = false, imgFill = null, rawBgGeom = null;
+        const fxCss = lcPortableFxCss(p.fx, (sr.w / srcW) / sc);
         if (kind === 'img') {
           const src = p.src || p.imgSrc || '';
           if (/^(data:|https?:|blob:)/i.test(src)) {
@@ -8778,13 +8908,20 @@ function pasteShapeListAsNewSlide(shapes, opts) {
             // mirroring inside lcTileSvgContent is unrelated and stays.
             // a:tile picture fill → inline SVG pattern (invalid tile w/h falls back to the plain img path).
             content = lcImgPayloadContentHtml(p, src);
+            if (fxCss) content = `<div style="width:100%;height:100%;${fxCss}">${content}</div>`;
             fixedH = true;
           } else { skippedImgs++; return; }
         } else if (kind === 'fill') {
           const geomCss = lcGeomCss(p.geom, p.w, p.h);
-          content = geomCss
-            ? `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};${geomCss}"></div>`
-            : `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
+          if (fxCss) {
+            content = geomCss
+              ? `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};${geomCss}${fxCss}"></div>`
+              : `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px;${fxCss}"></div>`;
+          } else {
+            content = geomCss
+              ? `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};${geomCss}"></div>`
+              : `<div style="width:100%;height:100%;background:${escapeHtml(p.bg || '#ffffff')};border-radius:2px"></div>`;
+          }
           fixedH = true;
         } else if (kind === 'table') {
           // Portable table snapshots carry fontFamily/lineHeight and need the same normalized
@@ -8798,7 +8935,7 @@ function pasteShapeListAsNewSlide(shapes, opts) {
           } else {
             tStyle = `font-size:${Math.max(10, Math.round((p.fsPt || 18) * 1.333))}px;line-height:1.3`;
           }
-          content = `<div style="${tStyle}">${p.html || ''}</div>`;
+          content = `<div style="${tStyle}${fxCss}">${p.html || ''}</div>`;
           if (p.fixedH) fixedH = true;
         } else {
           const fsLocal = Math.max(12, Math.round((p.fsPt || 18) * (sr.w / srcW) / sc));
@@ -8813,7 +8950,7 @@ function pasteShapeListAsNewSlide(shapes, opts) {
           const lhCss = p.lineHeight ? 'line-height:' + p.lineHeight + ';' : 'line-height:1.28;';
           const tFamCss = p.fontFamily ? 'font-family:' + cssFontFamily(p.fontFamily) + ';' : '';
           const wsCss = p.whiteSpace ? 'white-space:' + p.whiteSpace + ';' : '';
-          content = `<div style="font-size:${fsLocal}px;${lhCss}${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${tFamCss}${wsCss}${bgCss}text-align:${p.align || 'left'};">${p.html || escapeHtml(p.text || '')}</div>`;
+          content = `<div style="font-size:${fsLocal}px;${lhCss}${p.color ? 'color:' + p.color + ';' : ''}${p.bold ? 'font-weight:700;' : ''}${p.italic ? 'font-style:italic;' : ''}${tFamCss}${wsCss}${bgCss}text-align:${p.align || 'left'};${fxCss}">${p.html || escapeHtml(p.text || '')}</div>`;
           if (imgFill || hasBgGeom || p.fixedH) fixedH = true;
         }
         const wScreen = Math.max(24, nw * sr.w);
@@ -12275,6 +12412,304 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
           showSlide(0);
         } catch (e) { t('clip: cross-theme slide selftest block', false, String(e)); }
+
+        // — Portable cross-theme snapshot: root/descendant/cell/free-block effects + pseudo content —
+        try {
+          const cteTick = (ms) => new Promise((r) => setTimeout(r, ms));
+          const cteCurTheme = document.documentElement.dataset.theme || '';
+          const cteOtherTheme = cteCurTheme + '-other';
+          const cteSm = (st) => { const o = {}; String(st || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); }); return o; };
+          const ctePxNums = (v) => (String(v || '').match(/-?(?:\d+\.?\d*|\.\d+)px/g) || []).map((x) => parseFloat(x));
+          const cteNear = (a, b, tol) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol;
+          const cteRatioOk = (src, tgt, k, tol) => {
+            const a = ctePxNums(src), b = ctePxNums(tgt);
+            if (!a.length || a.length !== b.length) return false;
+            return a.every((v, i) => cteNear(b[i], v * k, Math.max(0.3, Math.abs(v * k) * (tol || 0.22))));
+          };
+          const ctePseudoStyle = document.createElement('style');
+          ctePseudoStyle.textContent = '.slide .cte-root::before{content:"\\201C";color:rgb(160, 40, 20);font-size:1.2em;margin-right:.1em;}'
+            + '.slide .cte-root::after{content:"ABS_SKIP";position:absolute;left:0;}'
+            + '.slide .cte-child::before{content:"<b>&";color:rgb(20, 120, 60);font-weight:700;}'
+            + '.slide .cte-abs::before{content:"ABS_CHILD_SKIP";position:absolute;left:0;}'
+            + '.slide .cte-table::before{content:"TBL";color:rgb(90, 20, 120);font-size:.8em;}'
+            + '.slide .cte-cell::before{content:"[C]";color:rgb(210, 80, 20);font-weight:700;}'
+            + '.slide .cte-cell::after{content:"ABS_CELL_SKIP";position:absolute;left:0;}'
+            + '.slide .cte-free::before{content:"\\201C";color:rgb(30, 90, 210);}'
+            + '.slide .cte-free-child::after{content:"\\2192";color:rgb(180, 30, 60);}'
+            + '.slide .cte-free-abs::before{content:"ABS_FREE_SKIP";position:absolute;left:0;}';
+          document.head.appendChild(ctePseudoStyle);
+          const cteCv = document.createElement('canvas'); cteCv.width = 8; cteCv.height = 4;
+          const cteCx = cteCv.getContext('2d'); cteCx.fillStyle = '#DC1E1E'; cteCx.fillRect(0, 0, 4, 2); cteCx.fillStyle = '#1EAA3C'; cteCx.fillRect(4, 0, 4, 2);
+          const ctePng = cteCv.toDataURL('image/png');
+          const cteSrcSid = '__cte_src_slide';
+          const cteSrcHtml = `<section class="slide" data-sid="${cteSrcSid}" data-title="便携特效源页" style="padding:0;background:rgb(245, 245, 245);">`
+            + `<div class="cte-root" style="position:absolute;left:30px;top:30px;width:520px;font-size:20px;line-height:1.4;color:rgb(20, 30, 40);opacity:.8;text-shadow:1px 2px 3px rgb(200, 10, 20);box-shadow:2px 4px 6px 1px rgba(0, 0, 0, 0.3);filter:blur(2px) drop-shadow(1px 2px 3px rgb(0, 0, 0));">`
+            + `根文字 <span class="cte-child" style="opacity:.6;text-shadow:2px 3px 4px rgb(10, 20, 30);box-shadow:1px 1px 2px rgba(0, 0, 0, 0.4);filter:blur(1px);">子特效</span> <span class="cte-abs">绝对装饰</span></div>`
+            + `<table class="cte-table" style="position:absolute;left:30px;top:150px;width:360px;border-collapse:collapse;font-size:14px;color:rgb(17, 17, 17);opacity:.9;box-shadow:2px 2px 4px rgba(0, 0, 0, 0.35);filter:blur(1px);">`
+            + `<tr><td class="cte-cell" style="border:1px solid rgb(51, 51, 51);padding:4px;background:rgb(240, 230, 210);opacity:.7;text-shadow:1px 2px 3px rgb(5, 10, 15);box-shadow:1px 1px 2px rgba(0, 0, 0, 0.25);filter:blur(0.5px);">单元格甲</td>`
+            + `<td style="border:1px solid rgb(51, 51, 51);padding:4px;">单元格乙</td></tr></table>`
+            + `<div class="cte-fill" style="position:absolute;left:430px;top:30px;width:140px;height:80px;background:rgba(80, 30, 140, 0.8);border-radius:12px;opacity:.85;box-shadow:2px 3px 5px rgba(0, 0, 0, 0.3);filter:blur(1px);"></div>`
+            + `<img class="cte-img" src="${ctePng}" style="position:absolute;left:430px;top:150px;width:100px;height:60px;opacity:.65;box-shadow:2px 2px 4px rgba(0, 0, 0, 0.3);filter:blur(1px);">`
+            + `</section>`;
+          const cteSrcNode = nodeFromHTML(cteSrcHtml);
+          const cteAnchor = slideAnchor();
+          document.body.insertBefore(cteSrcNode, cteAnchor);
+          const cteStSrc = slideStoreBySid(cteSrcSid);
+          cteStSrc.title = '便携特效源页';
+          const cteFreeModel = { id: nextId(), type: 'html',
+            content: '<div class="cte-free" style="opacity:.75;text-shadow:1px 2px 3px rgb(30, 90, 210);box-shadow:1px 2px 3px rgba(0, 0, 0, 0.25);filter:blur(1px);">自由块文字<span class="cte-free-child" style="opacity:.65;text-shadow:2px 1px 2px rgb(180, 40, 20);box-shadow:1px 1px 1px rgba(0, 0, 0, 0.3);">自由块子</span><span class="cte-free-abs">自由块绝对</span></div>',
+            x: 40, y: 360, w: 420, h: 90 };
+          cteStSrc.blocks.push(cteFreeModel); renderBlock(cteSrcNode, cteSrcSid, cteFreeModel);
+          showSlide(liveSlides().indexOf(cteSrcNode));
+          await cteTick(20);
+          const cteSrcRoot = cteSrcNode.querySelector('.cte-root'), cteSrcChild = cteSrcNode.querySelector('.cte-child');
+          const cteSrcTable = cteSrcNode.querySelector('.cte-table'), cteSrcCell = cteSrcNode.querySelector('.cte-cell');
+          const cteSrcFill = cteSrcNode.querySelector('.cte-fill'), cteSrcImg = cteSrcNode.querySelector('.cte-img');
+          const cteSrcFree = cteSrcNode.querySelector('.cte-free'), cteSrcFreeChild = cteSrcNode.querySelector('.cte-free-child');
+          const cteMetric = (el) => {
+            if (!el) return { fs: 0, lh: 0, lines: 0 };
+            try {
+              const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+              const sc = (el.offsetWidth > 0.5 && r.width > 0.5) ? (r.width / el.offsetWidth) : 1;
+              const fs = parseFloat(cs.fontSize) || 0, lhRaw = parseFloat(cs.lineHeight);
+              const range = document.createRange(); range.selectNodeContents(el);
+              const lines = new Set(Array.from(range.getClientRects()).filter((x) => x.width > 0.5 && x.height > 0.5).map((x) => Math.round(x.top))).size || 0;
+              return { fs: fs * sc, rawFs: fs, lh: (fs > 0 && isFinite(lhRaw) && lhRaw > 0) ? lhRaw / fs : 0, lines, op: parseFloat(cs.opacity), ts: cs.textShadow, bs: cs.boxShadow, fl: cs.filter, col: cs.backgroundColor || cs.color };
+            } catch (_) { return { fs: 0, lh: 0, lines: 0 }; }
+          };
+          const cteSrc = { root: cteMetric(cteSrcRoot), child: cteMetric(cteSrcChild), table: cteMetric(cteSrcTable), cell: cteMetric(cteSrcCell),
+            fill: cteMetric(cteSrcFill), img: cteMetric(cteSrcImg), free: cteMetric(cteSrcFree), freeChild: cteMetric(cteSrcFreeChild) };
+          const ctePayload = buildCopiedSlidePayload(liveSlides().indexOf(cteSrcNode));
+          const cteShapes = (ctePayload && ctePayload.portable && ctePayload.portable.shapes) || [];
+          const cteRootS = cteShapes.find((x) => x.kind === 'text' && (x.text || '').includes('根文字')) || {};
+          const cteTableS = cteShapes.find((x) => x.kind === 'table' && (x.html || '').includes('单元格甲')) || {};
+          const cteFillS = cteShapes.find((x) => x.kind === 'fill' && /80,\s*30,\s*140/.test(x.bg || '')) || {};
+          const cteImgS = cteShapes.find((x) => x.kind === 'img' && /^data:image\/png;base64,/.test(x.src || '')) || {};
+          const cteFreeS = cteShapes.find((x) => x.kind === 'text' && (x.text || '').includes('自由块文字')) || {};
+          const cteRootFx = cteRootS.fx || {}, cteTableFx = cteTableS.fx || {}, cteFillFx = cteFillS.fx || {}, cteImgFx = cteImgS.fx || {}, cteFreeFx = cteFreeS.fx || {};
+          const cteRootPageK = (cteRootS.fsPt && cteSrc.root.rawFs) ? (cteRootS.fsPt / cteSrc.root.rawFs) : 1;
+          const cteSnapRootOk = cteNear(cteRootFx.opacity, 0.8, 0.01) && /rgb\(200,\s*10,\s*20\)/.test(cteRootFx.textShadow || '')
+            && cteRatioOk(cteSrc.root.ts, cteRootFx.textShadow, cteRootPageK, 0.06)
+            && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cteRootFx.boxShadow || '') && cteRatioOk(cteSrc.root.bs, cteRootFx.boxShadow, cteRootPageK, 0.06)
+            && /blur\(/.test(cteRootFx.filter || '') && /drop-shadow\(/.test(cteRootFx.filter || '') && cteRatioOk(cteSrc.root.fl, cteRootFx.filter, cteRootPageK, 0.06)
+            && !/url\s*\(/i.test(JSON.stringify(cteRootFx)) && !('transform' in cteRootFx)
+            && cteNear(cteTableFx.opacity, 0.9, 0.01) && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test(cteTableFx.boxShadow || '') && /blur\(/.test(cteTableFx.filter || '')
+            && cteNear(cteFillFx.opacity, 0.85, 0.01) && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cteFillFx.boxShadow || '') && /blur\(/.test(cteFillFx.filter || '')
+            && cteNear(cteImgFx.opacity, 0.65, 0.01) && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cteImgFx.boxShadow || '') && /blur\(/.test(cteImgFx.filter || '')
+            && cteNear(cteFreeFx.opacity, 0.75, 0.01) && /rgb\(30,\s*90,\s*210\)/.test(cteFreeFx.textShadow || '') && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cteFreeFx.boxShadow || '') && /blur\(/.test(cteFreeFx.filter || '');
+          t('clip: portable extras snapshot — root text/table/fill/img/free fx record opacity/colors/safe filter and page-unit shadows; no transform/url/NaN',
+            cteSnapRootOk && !/NaN/.test(JSON.stringify(ctePayload && ctePayload.portable)),
+            JSON.stringify({ rootPageK: +cteRootPageK.toFixed(3), src: cteSrc, rootFx: cteRootFx, tableFx: cteTableFx, fillFx: cteFillFx, imgFx: cteImgFx, freeFx: cteFreeFx }).slice(0, 900));
+          const cteRootDoc = new DOMParser().parseFromString(cteRootS.html || '', 'text/html');
+          const cteTableDoc = new DOMParser().parseFromString(cteTableS.html || '', 'text/html');
+          const cteFreeDoc = new DOMParser().parseFromString(cteFreeS.html || '', 'text/html');
+          const cteSnapRootHtml = String(cteRootS.html || ''), cteSnapFreeHtml = String(cteFreeS.html || '');
+          const ctePChild = Array.from(cteRootDoc.querySelectorAll('span')).find((e) => (e.textContent || '').includes('子特效')) || null;
+          const ctePChildSt = cteSm(ctePChild && ctePChild.getAttribute('style'));
+          const ctePDanger = Array.from(cteRootDoc.querySelectorAll('span')).find((e) => e.textContent === '<b>&') || null;
+          const ctePDangerSt = cteSm(ctePDanger && ctePDanger.getAttribute('style'));
+          const ctePCell = cteTableDoc.querySelector('td.cte-cell, td') || null;
+          const ctePCellSt = cteSm(ctePCell && ctePCell.getAttribute('style'));
+          const cteCteCellSpan = Array.from(cteTableDoc.querySelectorAll('span')).find((e) => (e.textContent || '').includes('单元格甲')) || null;
+          const ctePFreeChild = Array.from(cteFreeDoc.querySelectorAll('span')).find((e) => (e.textContent || '').includes('自由块子')) || null;
+          const ctePFreeChildSt = cteSm(ctePFreeChild && ctePFreeChild.getAttribute('style'));
+          const ctePseudoParts = {
+            rootQuote: cteSnapRootHtml.includes('“'), rootEscape: cteSnapRootHtml.includes('&lt;b&gt;&amp;'), rootNoB: !cteRootDoc.querySelector('b'),
+            pChild: !!ctePChild && ctePChildSt['opacity'] === '0.6' && /em/.test(ctePChildSt['text-shadow'] || '') && /rgba\(0,\s*0,\s*0,\s*0\.4\)/.test(ctePChildSt['box-shadow'] || '') && /blur\(/.test(ctePChildSt['filter'] || ''),
+            pDanger: !!ctePDanger && /rgb\(20,\s*120,\s*60\)/.test(ctePDangerSt['color'] || '') && ctePDangerSt['font-weight'] === '700',
+            rootAbs: !cteSnapRootHtml.includes('ABS_SKIP') && !cteSnapRootHtml.includes('ABS_CHILD_SKIP'), rootNoDup: !cteSnapRootHtml.includes('rgb(200, 10, 20)'),
+            tablePseudo: !!cteTableS.html && cteTableS.html.includes('TBL') && cteTableS.html.includes('[C]') && !cteTableS.html.includes('ABS_CELL_SKIP'),
+            cellBg: ctePCellSt['background-color'] === 'rgb(240, 230, 210)' || ctePCellSt['background'] === 'rgb(240, 230, 210)',
+            cellStyle: /opacity:0\.7\b/.test(ctePCell && ctePCell.getAttribute('style') || '') && /text-shadow:/.test(ctePCell && ctePCell.getAttribute('style') || '')
+              && /box-shadow:/.test(ctePCell && ctePCell.getAttribute('style') || '') && /filter:blur\(/.test(ctePCell && ctePCell.getAttribute('style') || ''),
+            cellText: !!ctePCell && (ctePCell.textContent || '').includes('单元格甲'),
+            freePseudo: cteSnapFreeHtml.includes('“') && cteSnapFreeHtml.includes('→') && !cteSnapFreeHtml.includes('ABS_FREE_SKIP'),
+            freeChild: !!ctePFreeChild && ctePFreeChildSt['opacity'] === '0.65' && /rgb\(180,\s*40,\s*20\)/.test(ctePFreeChildSt['text-shadow'] || ''),
+            freeNoDup: !/text-shadow:[^;"]*rgb\(30,\s*90,\s*210\)/.test(cteSnapFreeHtml),
+            noLeak: !/class=|data-eid/.test(JSON.stringify([cteRootS.html, cteTableS.html, cteFreeS.html])),
+          };
+          const ctePseudoOk = Object.keys(ctePseudoParts).every((k) => ctePseudoParts[k]);
+          t('clip: portable extras snapshot — descendant/cell/free/pseudo effects use relative em, pseudo text is escaped, absolute pseudo skipped, root fx not duplicated, no class/data-eid leak',
+            ctePseudoOk, JSON.stringify({ parts: ctePseudoParts, childSt: ctePChildSt, dangerSt: ctePDangerSt, cellStyle: ctePCell && ctePCell.getAttribute('style'), freeChildSt: ctePFreeChildSt, rootHtml: cteSnapRootHtml.slice(0, 240), tablePseudo: cteTableS.html && cteTableS.html.slice(0, 240), freeHtml: cteSnapFreeHtml.slice(0, 260) }).slice(0, 900));
+
+          // Remove the source page, then cross-theme paste and check target computed styles / pseudo / recopy / undo.
+          cteSrcNode.remove(); delete store.slides[cteSrcSid];
+          showSlide(0); await cteTick(20);
+          const cteBaseN = liveSlides().length;
+          const cteCross = JSON.parse(JSON.stringify(ctePayload));
+          cteCross.theme = cteOtherTheme;
+          const cteNewSid = pasteSlidePayloadAsNewSlide(cteCross);
+          await cteTick(20);
+          const cteNewSlide = liveSlides().find((x) => sidOf(x) === cteNewSid) || null;
+          const cteStNew = cteNewSid ? slideStoreBySid(cteNewSid) : {};
+          const cteBlocks = cteStNew.blocks || [];
+          const cteBlockRoot = (sl, b) => {
+            const el = sl && b && b.id ? sl.querySelector(`.edit-block[data-bid="${CSS.escape(b.id)}"]`) : null;
+            const body = el ? el.querySelector(':scope > .eb-body') : null;
+            return body ? (body.firstElementChild || body) : (el || null);
+          };
+          const cteBlockByText = (txt) => cteBlocks.find((b) => String(b.content || '').includes(txt)) || {};
+          const cteBRoot = cteBlockByText('根文字'), cteBTable = cteBlockByText('单元格甲'), cteBFill = cteBlockByText('80, 30, 140');
+          const cteBImg = cteBlocks.find((b) => String(b.content || '').includes('<img')) || {};
+          const cteBFree = cteBlockByText('自由块文字');
+          const cteTRoot = cteBlockRoot(cteNewSlide, cteBRoot), cteTTableWrap = cteBlockRoot(cteNewSlide, cteBTable);
+          const cteTFill = cteBlockRoot(cteNewSlide, cteBFill), cteTImgWrap = cteBlockRoot(cteNewSlide, cteBImg), cteTFree = cteBlockRoot(cteNewSlide, cteBFree);
+          if (cteTImgWrap && cteTImgWrap.tagName === 'IMG') { /* no wrapper when fx absent */ }
+          const cteRootRatio = cteSrc.root.rawFs > 0 && cteTRoot ? (parseFloat(getComputedStyle(cteTRoot).fontSize) / cteSrc.root.rawFs) : 0;
+          const cteTRootCs = cteTRoot ? getComputedStyle(cteTRoot) : null;
+          const cteTChild = cteTRoot ? Array.from(cteTRoot.querySelectorAll('span')).find((e) => (e.textContent || '').includes('子特效')) : null;
+          const cteTChildCs = cteTChild ? getComputedStyle(cteTChild) : null;
+          const cteChildRatio = cteSrc.child.rawFs > 0 && cteTChildCs ? (parseFloat(cteTChildCs.fontSize) / cteSrc.child.rawFs) : 0;
+          const cteTTable = cteTTableWrap ? cteTTableWrap.querySelector('table') : null;
+          const cteTCell = cteTTable ? Array.from(cteTTable.querySelectorAll('td')).find((e) => (e.textContent || '').includes('单元格甲')) : null;
+          const cteTCellCs = cteTCell ? getComputedStyle(cteTCell) : null;
+          const cteTCellRatio = cteSrc.cell.rawFs > 0 && cteTCellCs ? (parseFloat(cteTCellCs.fontSize) / cteSrc.cell.rawFs) : 0;
+          const cteTFreeCs = cteTFree ? getComputedStyle(cteTFree) : null;
+          const cteTFreeChild = cteTFree ? Array.from(cteTFree.querySelectorAll('span')).find((e) => (e.textContent || '').includes('自由块子')) : null;
+          const cteTFreeChildCs = cteTFreeChild ? getComputedStyle(cteTFreeChild) : null;
+          const cteTPasteOk = !!cteNewSid && liveSlides().length === cteBaseN + 1 && !!cteNewSlide
+            && cteBlocks.length === cteShapes.length
+            && !!cteTRootCs && cteNear(parseFloat(cteTRootCs.opacity), 0.8, 0.03)
+            && /rgb\(200,\s*10,\s*20\)/.test(cteTRootCs.textShadow) && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cteTRootCs.boxShadow)
+            && /blur\(/.test(cteTRootCs.filter) && /drop-shadow\(/.test(cteTRootCs.filter) && cteTRootCs.transform === 'none'
+            && cteRatioOk(cteSrc.root.ts, cteTRootCs.textShadow, cteRootRatio, 0.12)
+            && cteRatioOk(cteSrc.root.bs, cteTRootCs.boxShadow, cteRootRatio, 0.12)
+            && cteRatioOk(cteSrc.root.fl, cteTRootCs.filter, cteRootRatio, 0.12)
+            && (cteTRoot.textContent || '').includes('“') && (cteTRoot.textContent || '').includes('子特效')
+            && (cteTRoot.textContent || '').includes('<b>&') && (cteTRoot.textContent || '').includes('绝对装饰')
+            && !(cteTRoot.textContent || '').includes('ABS_SKIP') && !(cteTRoot.textContent || '').includes('ABS_CHILD_SKIP') && !cteTRoot.querySelector('b')
+            && !!cteTChildCs && cteNear(parseFloat(cteTChildCs.opacity), 0.6, 0.03) && /rgb\(10,\s*20,\s*30\)/.test(cteTChildCs.textShadow)
+            && /rgba\(0,\s*0,\s*0,\s*0\.4\)/.test(cteTChildCs.boxShadow) && /blur\(/.test(cteTChildCs.filter)
+            && cteRatioOk(cteSrc.child.ts, cteTChildCs.textShadow, cteChildRatio, 0.12)
+            && cteRatioOk(cteSrc.child.bs, cteTChildCs.boxShadow, cteChildRatio, 0.12)
+            && !!cteTTableWrap && !!cteTTable && cteNear(parseFloat(getComputedStyle(cteTTableWrap).opacity), 0.9, 0.03)
+            && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test(getComputedStyle(cteTTableWrap).boxShadow) && /blur\(/.test(getComputedStyle(cteTTableWrap).filter)
+            && (cteTTableWrap.textContent || '').includes('TBL') && (cteTTableWrap.textContent || '').includes('[C]')
+            && !(cteTTableWrap.textContent || '').includes('ABS_CELL_SKIP')
+            && !!cteTCellCs && cteNear(parseFloat(cteTCellCs.opacity), 0.7, 0.03) && /rgb\(5,\s*10,\s*15\)/.test(cteTCellCs.textShadow)
+            && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cteTCellCs.boxShadow) && /blur\(/.test(cteTCellCs.filter)
+            && cteRatioOk(cteSrc.cell.bs, cteTCellCs.boxShadow, cteTCellRatio, 0.12)
+            && !!cteTFill && cteNear(parseFloat(getComputedStyle(cteTFill).opacity), 0.85, 0.03)
+            && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(getComputedStyle(cteTFill).boxShadow) && /blur\(/.test(getComputedStyle(cteTFill).filter)
+            && /80,\s*30,\s*140/.test(getComputedStyle(cteTFill).backgroundColor)
+            && !!cteTImgWrap && cteNear(parseFloat(getComputedStyle(cteTImgWrap).opacity), 0.65, 0.03)
+            && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(getComputedStyle(cteTImgWrap).boxShadow) && /blur\(/.test(getComputedStyle(cteTImgWrap).filter)
+            && !!cteTImgWrap.querySelector('img')
+            && !!cteTFreeCs && cteNear(parseFloat(cteTFreeCs.opacity), 0.75, 0.03) && /rgb\(30,\s*90,\s*210\)/.test(cteTFreeCs.textShadow)
+            && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cteTFreeCs.boxShadow) && /blur\(/.test(cteTFreeCs.filter)
+            && (cteTFree.textContent || '').includes('“') && (cteTFree.textContent || '').includes('→') && !(cteTFree.textContent || '').includes('ABS_FREE_SKIP')
+            && !!cteTFreeChildCs && cteNear(parseFloat(cteTFreeChildCs.opacity), 0.65, 0.03) && /rgb\(180,\s*40,\s*20\)/.test(cteTFreeChildCs.textShadow)
+            && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cteTFreeChildCs.boxShadow)
+            && !/NaN/.test(cteNewSlide.innerHTML || '') && !/bgGeom|portable|srcW|fromTheme|fsPt/.test(cteNewSlide.innerText || '')
+            && lastClipPaste && lastClipPaste.kind === 'lc-slide' && lastClipPaste.portable === true;
+          t('clip: portable extras cross-theme paste — root/child/cell/free/img effects scale to target computed styles, escaped pseudo + arrow survive, absolute skipped, metadata not visible, lastClipPaste portable',
+            cteTPasteOk, JSON.stringify({ blocks: cteBlocks.length, exp: cteShapes.length, rootRatio: +cteRootRatio.toFixed(3), src: cteSrc, childRatio: +cteChildRatio.toFixed(3), cellRatio: +cteTCellRatio.toFixed(3), rootTs: cteTRootCs && cteTRootCs.textShadow, rootBs: cteTRootCs && cteTRootCs.boxShadow, rootFl: cteTRootCs && cteTRootCs.filter, childTs: cteTChildCs && cteTChildCs.textShadow, cellBs: cteTCellCs && cteTCellCs.boxShadow, freeTs: cteTFreeCs && cteTFreeCs.textShadow, rootText: cteTRoot && (cteTRoot.textContent || '').slice(0, 100) }).slice(0, 950));
+
+          // Recopy the pasted page and paste across themes again; verify effects + pseudo survive and two undos restore baseline.
+          let cteRecOk = false, cteRecDbg = {};
+          try {
+            const cteRecIdx = liveSlides().findIndex((x) => sidOf(x) === cteNewSid);
+            const cteP2 = cteRecIdx >= 0 ? buildCopiedSlidePayload(cteRecIdx) : null;
+            const cteP2Shapes = cteP2 && cteP2.portable && cteP2.portable.shapes || [];
+            const cteP2Root = cteP2Shapes.find((x) => x.kind === 'text' && (x.text || '').includes('根文字')) || {};
+            const cteP2Table = cteP2Shapes.find((x) => x.kind === 'table' && (x.html || '').includes('单元格甲'))
+              || cteP2Shapes.find((x) => String(x.html || '').includes('单元格甲') || String(x.text || '').includes('单元格甲')) || {};
+            const cteP2Fill = cteP2Shapes.find((x) => x.kind === 'fill' && /80,\s*30,\s*140/.test(x.bg || '')) || {};
+            const cteP2Img = cteP2Shapes.find((x) => x.kind === 'img' && /^data:image\/png;base64,/.test(x.src || '')) || {};
+            const cteP2Free = cteP2Shapes.find((x) => x.kind === 'text' && (x.text || '').includes('自由块文字')) || {};
+            const cteP2e = cteP2 ? JSON.parse(JSON.stringify(cteP2)) : null;
+            if (cteP2e) cteP2e.theme = cteOtherTheme;
+            const cteSid2 = cteP2e ? pasteSlidePayloadAsNewSlide(cteP2e) : null;
+            await cteTick(20);
+            const cteSl2 = liveSlides().find((x) => sidOf(x) === cteSid2) || null;
+            const cteB2 = cteSid2 ? (slideStoreBySid(cteSid2).blocks || []) : [];
+            const cte2Root = cteB2.find((b) => String(b.content || '').includes('根文字')) || {};
+            const cte2Free = cteB2.find((b) => String(b.content || '').includes('自由块文字')) || {};
+            const cte2CellBlock = cteB2.find((b) => String(b.content || '').includes('单元格甲')) || {};
+            const cte2RootEl = cteBlockRoot(cteSl2, cte2Root), cte2FreeEl = cteBlockRoot(cteSl2, cte2Free), cte2TableWrap = cteBlockRoot(cteSl2, cte2CellBlock);
+            const cte2RootCs = cte2RootEl ? getComputedStyle(cte2RootEl) : null;
+            const cte2FreeCs = cte2FreeEl ? getComputedStyle(cte2FreeEl) : null;
+            const cte2Cell = cte2TableWrap ? Array.from(cte2TableWrap.querySelectorAll('td')).find((e) => (e.textContent || '').includes('单元格甲')) : null;
+            const cte2CellCs = cte2Cell ? getComputedStyle(cte2Cell) : null;
+            cteRecOk = !!cteP2 && !!cteSid2 && !!cteSl2 && cteB2.length === cteBlocks.length
+              && !/NaN/.test(JSON.stringify(cteP2.portable || {})) && !/NaN/.test(cteSl2.innerHTML || '')
+              && cteNear(cteP2Root.fx && cteP2Root.fx.opacity, 0.8, 0.04) && /rgb\(200,\s*10,\s*20\)/.test((cteP2Root.fx && cteP2Root.fx.textShadow) || '')
+              && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test((cteP2Root.fx && cteP2Root.fx.boxShadow) || '') && /blur\(/.test((cteP2Root.fx && cteP2Root.fx.filter) || '')
+              && /“|&lt;b&gt;&amp;|\u201c/.test(String(cteP2Root.html || '')) && !String(cteP2Root.html || '').includes('ABS_SKIP')
+              && cteNear(cteP2Table.fx && cteP2Table.fx.opacity, 0.9, 0.04) && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test((cteP2Table.fx && cteP2Table.fx.boxShadow) || '')
+              && /\[C\]/.test(String(cteP2Table.html || '')) && /text-shadow/.test(String(cteP2Table.html || ''))
+              && cteNear(cteP2Fill.fx && cteP2Fill.fx.opacity, 0.85, 0.04) && /blur\(/.test((cteP2Fill.fx && cteP2Fill.fx.filter) || '')
+              && cteNear(cteP2Img.fx && cteP2Img.fx.opacity, 0.65, 0.04) && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test((cteP2Img.fx && cteP2Img.fx.boxShadow) || '')
+              && cteNear(cteP2Free.fx && cteP2Free.fx.opacity, 0.75, 0.04) && /rgb\(30,\s*90,\s*210\)/.test((cteP2Free.fx && cteP2Free.fx.textShadow) || '')
+              && /→/.test(String(cteP2Free.html || '')) && /rgb\(180,\s*40,\s*20\)/.test(String(cteP2Free.html || ''))
+              && !!cte2RootCs && cteNear(parseFloat(cte2RootCs.opacity), 0.8, 0.04) && /rgb\(200,\s*10,\s*20\)/.test(cte2RootCs.textShadow)
+              && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test(cte2RootCs.boxShadow) && /blur\(/.test(cte2RootCs.filter)
+              && (cte2RootEl.textContent || '').includes('<b>&') && (cte2RootEl.textContent || '').includes('“') && !cte2RootEl.querySelector('b')
+              && !!cte2FreeCs && cteNear(parseFloat(cte2FreeCs.opacity), 0.75, 0.04) && /rgb\(30,\s*90,\s*210\)/.test(cte2FreeCs.textShadow)
+              && (cte2FreeEl.textContent || '').includes('→') && !(cte2FreeEl.textContent || '').includes('ABS_FREE_SKIP')
+              && !!cte2CellCs && /rgb\(5,\s*10,\s*15\)/.test(cte2CellCs.textShadow) && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cte2CellCs.boxShadow)
+              && !/bgGeom|portable|srcW|fromTheme|fsPt/.test(cteSl2.innerText || '');
+            cteRecDbg = { sid2: !!cteSid2, blocks: cteB2.length, exp: cteBlocks.length, p2N: cteP2Shapes.length, rootFx: cteP2Root.fx, tableFx: cteP2Table.fx, fillFx: cteP2Fill.fx, imgFx: cteP2Img.fx, freeFx: cteP2Free.fx, rootText: cte2RootEl && (cte2RootEl.textContent || '').slice(0, 80), nan: cteSl2 && /NaN/.test(cteSl2.innerHTML || '') };
+            if (cteSid2) { undo(); await cteTick(20); }
+            undo(); await cteTick(20);
+            cteRecOk = cteRecOk && liveSlides().length === cteBaseN;
+          } catch (e) { cteRecDbg = { err: String(e && e.stack || e) }; }
+          t('clip: portable extras recopy — pasted page snapshots fx/pseudo again, second cross-theme paste preserves computed effects/content, two undos restore baseline',
+            cteRecOk, JSON.stringify(cteRecDbg).slice(0, 950));
+
+          // Old portable payload without fx fields, legacy payload (no theme), same-theme payload: old output paths stay unchanged.
+          let cteOldOk = false, cteOldDbg = {};
+          try {
+            const cteBase2 = liveSlides().length;
+            const cteOldPortable = {
+              __lcDeckClipboard: 2, kind: 'slide', v: 1, title: '旧载荷', theme: cteOtherTheme,
+              layout: '', knobs: null, notes: null,
+              html: '<section class="slide"><div style="position:absolute;left:20px;top:20px">OLD_HTML</div></section>',
+              blocks: [], plain: '旧载荷无特效',
+              portable: { srcW: 960, srcH: 540, originX: 0, originY: 0, bg: '', notes: '',
+                shapes: [{ kind: 'text', x: 20, y: 20, w: 300, h: 40, html: '旧载荷无特效', text: '旧载荷无特效', fsPt: 18, color: 'rgb(10, 10, 10)', bold: false, italic: false, align: 'left', fontFamily: 'sans-serif', lineHeight: 1.3, fixedH: true }] },
+            };
+            const cteSidOld = pasteSlidePayloadAsNewSlide(cteOldPortable); await cteTick(20);
+            const cteSlOld = liveSlides().find((x) => sidOf(x) === cteSidOld) || null;
+            const cteOldB = cteSidOld ? (slideStoreBySid(cteSidOld).blocks || []) : [];
+            const cteOldContent = String(cteOldB[0] && cteOldB[0].content || '');
+            const cteOldOk1 = !!cteSidOld && !!cteSlOld && liveSlides().length === cteBase2 + 1 && cteOldB.length === 1
+              && /^<div style="font-size:\d+px;line-height:1\.3;color:rgb\(10, 10, 10\);font-family:sans-serif;text-align:left;">旧载荷无特效<\/div>$/.test(cteOldContent)
+              && !/text-shadow|box-shadow|filter|opacity/.test(cteOldContent);
+            undo(); await cteTick(20);
+            const cteLegacyPayload = {
+              __lcDeckClipboard: 2, kind: 'slide', v: 1, title: 'legacy页', layout: '', knobs: null, notes: null,
+              html: '<section class="slide lc-legacy-slide" data-title="legacy页"><p class="cte-legacy-marker" style="position:absolute;left:20px;top:20px">legacy_OK</p></section>',
+              blocks: [], plain: 'legacy_OK',
+              portable: { srcW: 960, srcH: 540, shapes: [{ kind: 'text', x: 0, y: 0, w: 100, h: 30, fixedH: true, text: 'NO_PORTABLE', html: 'NO_PORTABLE', fx: { opacity: 0.5, textShadow: 'rgb(1, 2, 3) 1px 1px 1px' } }] },
+            };
+            const cteSidLegacy = pasteSlidePayloadAsNewSlide(cteLegacyPayload); await cteTick(20);
+            const cteSlLegacy = liveSlides().find((x) => sidOf(x) === cteSidLegacy) || null;
+            const cteLegacyOk = !!cteSidLegacy && !!cteSlLegacy && liveSlides().length === cteBase2 + 1
+              && !!cteSlLegacy.querySelector('.cte-legacy-marker') && /legacy_OK/i.test(cteSlLegacy.innerText || '')
+              && !/NO_PORTABLE/.test(cteSlLegacy.innerText || '') && !/text-shadow/.test(cteSlLegacy.innerHTML || '')
+              && lastClipPaste && lastClipPaste.kind === 'lc-slide' && lastClipPaste.portable !== true;
+            undo(); await cteTick(20);
+            const cteSamePayload = JSON.parse(JSON.stringify(cteLegacyPayload));
+            cteSamePayload.theme = cteCurTheme;
+            cteSamePayload.html = '<section class="slide" data-title="same页"><p class="cte-same-marker" style="position:absolute;left:20px;top:20px">same_OK</p></section>';
+            cteSamePayload.plain = 'same_OK';
+            const cteSidSame = pasteSlidePayloadAsNewSlide(cteSamePayload); await cteTick(20);
+            const cteSlSame = liveSlides().find((x) => sidOf(x) === cteSidSame) || null;
+            const cteSameOk = !!cteSidSame && !!cteSlSame && liveSlides().length === cteBase2 + 1
+              && !!cteSlSame.querySelector('.cte-same-marker') && /same_OK/i.test(cteSlSame.innerText || '')
+              && !/NO_PORTABLE/.test(cteSlSame.innerText || '') && !/text-shadow/.test(cteSlSame.innerHTML || '')
+              && lastClipPaste && lastClipPaste.kind === 'lc-slide' && lastClipPaste.portable !== true;
+            undo(); await cteTick(20);
+            cteOldOk = cteOldOk1 && cteLegacyOk && cteSameOk && liveSlides().length === cteBase2;
+            cteOldDbg = { old1: cteOldOk1, legacy: cteLegacyOk, same: cteSameOk, oldContent: cteOldContent.slice(0, 220), pages: liveSlides().length, base: cteBase2 };
+          } catch (e) { cteOldDbg = { err: String(e && e.stack || e) }; }
+          t('clip: portable extras old payload without fx keeps old wrapper, legacy/no-theme and same-theme payloads keep exact old HTML path (portable ignored), single undos restore baseline',
+            cteOldOk, JSON.stringify(cteOldDbg).slice(0, 760));
+          try { clearSelection(true); clearAuthoredSelection(true); clearExtraSel(); showSlide(0); } catch (_) {}
+          if (ctePseudoStyle.parentNode) ctePseudoStyle.remove();
+          await cteTick(20);
+        } catch (e) { t('clip: portable extras selftest block', false, String(e && e.stack || e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —
