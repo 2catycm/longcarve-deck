@@ -793,6 +793,32 @@ function lcSyncBlockHandle(el, model) {
   if (hRot) parts.push(`rotate(${-hRot}deg)`);
   if (parts.length) hdEl.style.transform = parts.join(' '); else hdEl.style.removeProperty('transform');
 }
+// Inline text editing on a flipped block: the outer `.edit-block` linear part is R(rot)·D(f),
+// so the active editing `.eb-body` gets the inverse D(f) (scaleX/scaleY about its centre) while
+// it is textEditEl — the composite is plain R(rot) (no mirroring), keeping text, caret and
+// selection direction readable. Display-only: never written into model.content / exports /
+// Office HTML / copy payload; endTextEdit (or any re-render that leaves edit state) clears it.
+// Non-flipped blocks (including rot-only) never get this style or the data marker.
+function lcBlockEditCounter(model) {
+  const parts = [];
+  if (lcBlockFlipH(model)) parts.push('scaleX(-1)');
+  if (lcBlockFlipV(model)) parts.push('scaleY(-1)');
+  return parts.join(' ');
+}
+function lcApplyBlockEditCounter(body, model) {
+  if (!body) return;
+  const c = lcBlockEditCounter(model);
+  if (!c) { lcClearBlockEditCounter(body); return; }
+  body.style.transform = c;
+  body.style.transformOrigin = '50% 50%';
+  body.dataset.lcEditCounter = '1';
+}
+function lcClearBlockEditCounter(body) {
+  if (!body || body.dataset.lcEditCounter !== '1') return;
+  delete body.dataset.lcEditCounter;
+  body.style.removeProperty('transform');
+  body.style.removeProperty('transform-origin');
+}
 
 function renderBlock(slide, sid, model) {
   const ov = overlayFor(slide);
@@ -824,6 +850,9 @@ function renderBlock(slide, sid, model) {
   // WPS model: a block is first a selectable/draggable object; text edit starts on double-click.
   if (model.promoted != null && body === textEditEl) { body.setAttribute('contenteditable', 'true'); body.classList.add('editable-text'); }
   else { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
+  // Re-assert the editing counter transform only while this body is the active textEditEl;
+  // any other render/exit clears a stale counter (non-flipped blocks stay untouched).
+  if (body === textEditEl) lcApplyBlockEditCounter(body, model); else lcClearBlockEditCounter(body);
   if (editing) decorateBlock(el, slide, sid, model);
   lcSyncBlockHandle(el, model);        // label counter-rotation for rotated blocks
   el.classList.toggle('interactive', editing);
@@ -1809,7 +1838,11 @@ function beginTextEdit(target, x, y) {
   textEditEl.classList.add('editable-text', 'lc-inline-editing');
   if (inBlock) {
     const blk = target.closest('.edit-block');
-    if (blk) { clearExtraSel(); selectBlock(blk); }
+    if (blk) {
+      const blkModel = modelOfBlock(blk);
+      if (blkModel) lcApplyBlockEditCounter(target, blkModel);
+      clearExtraSel(); selectBlock(blk);
+    }
   } else {
     selectedAuthoredEl = target;
     target.classList.add('lc-authored-sel');
@@ -1831,6 +1864,7 @@ function endTextEdit(reselect = true) {
   const el = textEditEl;
   if (!el) return;
   textEditEl = null;
+  if (el.classList && el.classList.contains('eb-body')) lcClearBlockEditCounter(el);
   el.removeAttribute('contenteditable');
   el.classList.remove('lc-inline-editing');
   const changed = el.innerHTML !== el._lcBaseline;
@@ -2596,6 +2630,11 @@ function cleanClone(el) {
     n.removeAttribute('contenteditable');
     n.removeAttribute('data-eid');
     n.removeAttribute('data-pid');
+    if (n.getAttribute && n.getAttribute('data-lc-edit-counter')) {
+      n.removeAttribute('data-lc-edit-counter');
+      n.style.removeProperty('transform');
+      n.style.removeProperty('transform-origin');
+    }
     n.classList.remove('editable-text', 'lc-pinned', 'notes-editing');
     if (n.getAttribute('class') === '') n.removeAttribute('class');
   };
@@ -2854,7 +2893,7 @@ function setEditing(on) {
         if (on) { decorateBlock(el, slide, sidOf(slide), model); lcSyncBlockHandle(el, model); }
         el.classList.toggle('interactive', on);
         const body = el.querySelector('.eb-body');
-        if (body && body !== textEditEl) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); }
+        if (body && body !== textEditEl) { body.removeAttribute('contenteditable'); body.classList.remove('editable-text'); lcClearBlockEditCounter(body); }
       }
     });
   });
@@ -9384,6 +9423,100 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             gResDetail = JSON.stringify({ okA, okB, okU1, okR1, okU2, gSc, gDl, a16: [gBlocks[16].x, gBlocks[16].y, gBlocks[16].w, gBlocks[16].h], rA: [rA.x, rA.y, rA.w, rA.h], b20: [gBlocks[20].x, gBlocks[20].y, gBlocks[20].w, gBlocks[20].h], expB: [bX, bY, bRw, bRh], u1a: [u1a.x, u1a.y, u1a.w], u2a: [u2a.x, u2a.w], r2b: [r2b.x, r2b.w], pages: liveSlides().length, npG }).slice(0, 560);
           }
           t('clip: flipped-block resize — non-rot flipH east handle reverses width delta with opposite box edge fixed (flip kept); rot90+flipH projects pointer onto local axis and anchors the flipped opposite edge; undo/redo one step restores/removes flip-kept geometry', gResOk, gResDetail);
+          // --- flipped-block inline text editing: `.eb-body` counter transform only while editing ---
+          {
+            const gSNow = () => liveSlides().find((s) => sidOf(s) === sidG) || gElSlide;
+            const gElNow2 = (i) => gSNow().querySelector(`.edit-block[data-bid="${gBlocks[i].id}"]`);
+            const gBodyOf = (i) => { const e = gElNow2(i); return e && e.querySelector(':scope > .eb-body'); };
+            const gModelNow = (i) => (slideStoreBySid(sidG).blocks || []).find((b) => b.id === gBlocks[i].id) || {};
+            const gSnap = (i) => { const b = gModelNow(i); return { rot: 'rot' in b ? b.rot : null, fh: !!b.flipH, fv: !!b.flipV, content: b.content, x: b.x, y: b.y, w: b.w, h: b.h }; };
+            const gModelSame = (i, s) => { const b = gModelNow(i); return ('rot' in b ? b.rot : null) === s.rot && !!b.flipH === s.fh && !!b.flipV === s.fv && b.content === s.content && b.x === s.x && b.y === s.y && b.w === s.w && b.h === s.h; };
+            const gNoCounter = (b) => !!b && b.style.transform === '' && b.style.transformOrigin === '' && !b.hasAttribute('data-lc-edit-counter');
+            const gEdKey = (k) => { const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }); document.dispatchEvent(ev); };
+            // A) flipH text block (index 10): entered through the real dblclick path
+            const s10 = gSnap(10);
+            const e10b = gElNow2(10), b10 = gBodyOf(10);
+            const pre10 = gNoCounter(b10) && e10b.style.transform === `translate(${s10.x}px, ${s10.y}px) scaleX(-1)`;
+            const r10 = b10.getBoundingClientRect();
+            b10.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: r10.left + 8, clientY: r10.top + 8 }));
+            const enter10 = textEditEl === b10 && b10.getAttribute('contenteditable') === 'true'
+              && b10.classList.contains('lc-inline-editing') && b10.dataset.lcEditCounter === '1'
+              && b10.style.transform === 'scaleX(-1)' && b10.style.transformOrigin === '50% 50%'
+              && b10.innerHTML === s10.content
+              && e10b.style.transform === `translate(${s10.x}px, ${s10.y}px) scaleX(-1)`
+              && ((e10b.querySelector(':scope > .eb-handle') || {}).style || {}).transform === 'scaleX(-1)'
+              && /^matrix\(-1, 0, 0, 1, /.test(getComputedStyle(b10).transform || '')
+              && gModelSame(10, s10);
+            gEdKey('Escape');
+            const exit10 = textEditEl == null && gNoCounter(b10) && b10.getAttribute('contenteditable') == null
+              && !b10.classList.contains('lc-inline-editing') && gModelSame(10, s10)
+              && e10b.style.transform === `translate(${s10.x}px, ${s10.y}px) scaleX(-1)`;
+            const re10 = renderBlock(gSNow(), sidG, gModelNow(10));
+            const rerender10 = gNoCounter(re10.querySelector(':scope > .eb-body')) && re10.style.transform === `translate(${s10.x}px, ${s10.y}px) scaleX(-1)`;
+            // B) flipH+flipV img block (index 12): blank-click exit
+            const s12 = gSnap(12);
+            const e12b = gElNow2(12), b12 = gBodyOf(12);
+            const pre12 = gNoCounter(b12) && e12b.style.transform.endsWith('scaleX(-1) scaleY(-1)');
+            const r12 = beginTextEdit(b12, 0, 0);
+            const enter12 = r12 === true && textEditEl === b12 && b12.style.transform === 'scaleX(-1) scaleY(-1)'
+              && b12.style.transformOrigin === '50% 50%' && b12.dataset.lcEditCounter === '1' && gModelSame(12, s12);
+            document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 0, clientY: 0, button: 0, pointerId: 82 }));
+            const exit12 = textEditEl == null && gNoCounter(b12) && gModelSame(12, s12)
+              && e12b.style.transform.endsWith('scaleX(-1) scaleY(-1)');
+            // C) rot90 + flipH fill block (index 20): switching selection (selectBlock) exits
+            const s20b = gSnap(20);
+            const e20b2 = gElNow2(20), b20b = gBodyOf(20);
+            const r20b = beginTextEdit(b20b, 0, 0);
+            const enter20 = r20b === true && textEditEl === b20b && b20b.style.transform === 'scaleX(-1)'
+              && b20b.style.transformOrigin === '50% 50%' && b20b.dataset.lcEditCounter === '1'
+              && e20b2.style.transform === `translate(${s20b.x}px, ${s20b.y}px) rotate(90deg) scaleX(-1)` && gModelSame(20, s20b);
+            selectBlock(gElNow2(0));
+            const exit20 = textEditEl == null && gNoCounter(b20b) && gModelSame(20, s20b)
+              && e20b2.style.transform === `translate(${s20b.x}px, ${s20b.y}px) rotate(90deg) scaleX(-1)`;
+            t('clip: flipped-block inline edit — flipH/flipHV/rot90+flipH .eb-body gets counter scaleX/scaleY (composite unmirrored); Esc / blank click / selectBlock clear it, model rot/flip/geometry/content untouched',
+              pre10 && enter10 && exit10 && rerender10 && pre12 && enter12 && exit12 && enter20 && exit20,
+              JSON.stringify({ pre10, enter10, exit10, rerender10, pre12, enter12, exit12, enter20, exit20, b10: b10.style.transform, b12: b12.style.transform, b20: b20b.style.transform }).slice(0, 420));
+            // D) non-flip control: rot-only block 0 must keep old DOM (no counter style/attr at all)
+            const s0c = gSnap(0);
+            const e0c = gElNow2(0), b0c = gBodyOf(0);
+            const b0Style0 = b0c.getAttribute('style');
+            const r0c = beginTextEdit(b0c, 0, 0);
+            const ctrlIn = r0c === true && textEditEl === b0c
+              && b0c.style.transform === '' && b0c.style.transformOrigin === '' && !b0c.hasAttribute('data-lc-edit-counter')
+              && b0c.getAttribute('style') === b0Style0
+              && e0c.style.transform === `translate(${s0c.x}px, ${s0c.y}px) rotate(90deg)`;
+            gEdKey('Escape');
+            const ctrlOut = textEditEl == null && gNoCounter(b0c) && b0c.getAttribute('style') === b0Style0 && gModelSame(0, s0c);
+            // E) flipV-only temporary block: typing updates model.content without counter leaking; Office HTML keeps outer flip only
+            const gSidNow = sidOf(gSNow());
+            const vModel = { id: nextId(), type: 'html', x: 420, y: 610, w: 300, flipV: true, content: '<div style="font-size:24px;line-height:1.3;">flipV edit</div>' };
+            slideStoreBySid(gSidNow).blocks.push(vModel);
+            const vEl = renderBlock(gSNow(), gSidNow, vModel);
+            const vBody = vEl.querySelector(':scope > .eb-body');
+            const vPre = gNoCounter(vBody) && vEl.style.transform === `translate(${vModel.x}px, ${vModel.y}px) scaleY(-1)`;
+            const rV = beginTextEdit(vBody, 0, 0);
+            const vIn = rV === true && textEditEl === vBody && vBody.style.transform === 'scaleY(-1)'
+              && vBody.style.transformOrigin === '50% 50%' && vBody.dataset.lcEditCounter === '1'
+              && vModel.flipV === true && !vModel.flipH && !('rot' in vModel);
+            vBody.firstElementChild.textContent = 'flipV edited';
+            vBody.dispatchEvent(new Event('input', { bubbles: true }));
+            endTextEdit(true);
+            const vOut = textEditEl == null && gNoCounter(vBody) && vModel.flipV === true && !vModel.flipH && !('rot' in vModel)
+              && /flipV edited/.test(vModel.content || '')
+              && !/scale[XY]|lc-edit-counter|lcEditCounter|transform-origin/.test(vModel.content || '')
+              && vEl.style.transform === `translate(${vModel.x}px, ${vModel.y}px) scaleY(-1)`;
+            const vOff = buildOfficeSlideHtml(gSNow()) || '';
+            const vOffice = /transform:scaleY\(-1\);transform-origin:50% 50%;/.test(vOff)
+              && /flipV edited/.test(vOff) && !/data-lc-edit-counter|lcEditCounter/.test(vOff);
+            try { if (selectedBlockEl === vEl) clearSelection(true); } catch (_) {}
+            vEl.remove();
+            const vArr = slideStoreBySid(gSidNow).blocks || [];
+            const vIdx = vArr.indexOf(vModel); if (vIdx >= 0) vArr.splice(vIdx, 1);
+            clearSelection(true); clearAuthoredSelection(true);
+            t('clip: flipped-block inline edit — rot-only control keeps legacy DOM exactly; flipV-only counter scaleY(-1) edits + persists text, clears on endTextEdit; counter never in model.content/Office HTML',
+              ctrlIn && ctrlOut && vPre && vIn && vOut && vOffice,
+              JSON.stringify({ ctrlIn, ctrlOut, vPre, vIn, vOut, vOffice, vTf: vBody.style.transform, vContent: (vModel.content || '').slice(0, 120) }).slice(0, 360));
+          }
           let gGuard = 0;
           while (liveSlides().length > npG && gGuard++ < 12) undo();
           t('clip: grpSp rotation — undo rolls back the pasted group fixture page', liveSlides().length === npG, `pages=${liveSlides().length}`);

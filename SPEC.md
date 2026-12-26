@@ -300,8 +300,18 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `buildOfficeSlideHtml` free-block 分支：有 rot 或 flip 时按未旋转布局尺寸（`offsetWidth*slideLocalScale`）+
   AABB 中心（flip 不改 AABB）输出绝对盒，写
   `transform:[rotate(<deg>deg)] [scaleX(-1)] [scaleY(-1)];transform-origin:50% 50%;`（按需省略），字号系数
-  用 `slideLocalScale`；无 rot 无 flip 输出旧 markup 一字不变。未做/边界：flip 块内 inline 文本编辑可进入但
-  镜像显示；祖先组非等比缩放+子旋转剪切近似、组内文字字号不缩放；旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
+  用 `slideLocalScale`；无 rot 无 flip 输出旧 markup 一字不变。**翻转块 inline 编辑态**：`flipH` / `flipV`（含
+  `rot`+flip）的自由块进入 `.eb-body` inline 文本编辑（双击或 `beginTextEdit`）时，对编辑中的 `.eb-body` 临时施加
+  counter transform（`lcBlockEditCounter(model)`：`flipH`→`scaleX(-1)`、`flipV`→`scaleY(-1)`，均有则
+  `scaleX(-1) scaleY(-1)`，后接 `transform-origin:50% 50%`，并加 `data-lc-edit-counter="1"`），与外层
+  `.edit-block` 的 `R(rot)·D(f)` 合成后只剩 `R(rot)`，文字/光标/选区方向恢复正常阅读；`renderBlock` 在
+  `body === textEditEl` 时维持 counter、否则清理陈旧 counter；所有退出路径（Esc、空白 pointerdown、`selectBlock`
+  换块、`setEditableText(false)`、`showSlide`、`endTextEdit` 直接调用等）都汇入 `endTextEdit` 清除该 body 的
+  counter style 与标记；`setEditableText` 清理非编辑中 body、`cleanClone` 剥离残留 `data-lc-edit-counter` 及
+  transform。counter 只存在于编辑态 DOM style，永不写入 `model.content` / 导出 / `buildOfficeSlideHtml` /
+  `collectSelectionClipboardPayload`；`model.rot/flipH/flipV` 与几何不因进入/退出编辑改变；非翻转块（含仅
+  `rot`）不写任何 counter style/属性，旧 DOM 字符串一字不变。未做/边界：祖先组非等比缩放+子旋转剪切近似、
+  组内文字字号不缩放；旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
