@@ -749,31 +749,49 @@ function lcNormRotDeg(v) {
   return d >= 360 ? 0 : d;
 }
 function lcBlockRot(rot) { return lcNormRotDeg(rot == null ? 0 : rot); }
-// Free-block transform: translate first (outermost, pure slide-local px) then optional rotate
-// about the centre (default transform-origin 50% 50%). No rot → byte-identical old string.
+// Free-block orientation helpers: optional flipH/flipV (booleans, default false), applied on the
+// `.edit-block` outer transform (single source of truth — inner content never writes flip).
+function lcBlockFlipH(model) { return !!(model && model.flipH); }
+function lcBlockFlipV(model) { return !!(model && model.flipV); }
+function lcBlockOriented(model) { return !!lcBlockRot(model && model.rot) || lcBlockFlipH(model) || lcBlockFlipV(model); }
+// Free-block transform: translate first (outermost, pure slide-local px) then optional
+// `rotate(<rot>deg)`, `scaleX(-1)` (flipH), `scaleY(-1)` (flipV) — CSS applies right-to-left, so
+// the linear part is R(rot)·D(flipH,flipV), matching the PPTX orientation decomposition.
+// No rot/flip → byte-identical old string.
 function lcBlockTransform(model) {
   const base = `translate(${(model && model.x) || 0}px, ${(model && model.y) || 0}px)`;
-  const r = lcBlockRot(model && model.rot);
-  return r ? base + ` rotate(${r}deg)` : base;
+  const suf = lcBlockTransformSuffix(model);
+  return suf ? base + ' ' + suf : base;
 }
 function lcBlockTransformSuffix(model) {
   const r = lcBlockRot(model && model.rot);
-  return r ? `rotate(${r}deg)` : '';
+  const parts = [];
+  if (r) parts.push(`rotate(${r}deg)`);
+  if (lcBlockFlipH(model)) parts.push('scaleX(-1)');
+  if (lcBlockFlipV(model)) parts.push('scaleY(-1)');
+  return parts.join(' ');
 }
 // Single write point for every `.edit-block` transform (render / drag / resize / align / nudge /
-// placement / numeric geometry) so rot is never dropped.
+// placement / numeric geometry) so rot/flip are never dropped.
 function lcApplyBlockTransform(el, model) {
   if (!el) return;
   el.style.transform = lcBlockTransform(model);
-  if (lcBlockRot(model && model.rot)) el.style.transformOrigin = '50% 50%';
+  if (lcBlockOriented(model)) el.style.transformOrigin = '50% 50%';
   else el.style.removeProperty('transform-origin');
 }
-// Counter-rotate the `.eb-handle` label so its text/buttons stay horizontal on a rotated block.
+// Compensate the `.eb-handle` label so its text/buttons stay upright on a rotated/flipped block:
+// the block's linear part is R(rot)·D, so the handle needs D·R(-rot) = CSS
+// `scaleX(fx) scaleY(fy) rotate(-rotdeg)` (parts omitted when not needed; no-flip keeps the old
+// `rotate(-rotdeg)` string, no rot/flip clears it).
 function lcSyncBlockHandle(el, model) {
   const hdEl = el && el.querySelector(':scope > .eb-handle');
   if (!hdEl) return;
   const hRot = lcBlockRot(model && model.rot);
-  if (hRot) hdEl.style.transform = `rotate(${-hRot}deg)`; else hdEl.style.removeProperty('transform');
+  const parts = [];
+  if (lcBlockFlipH(model)) parts.push('scaleX(-1)');
+  if (lcBlockFlipV(model)) parts.push('scaleY(-1)');
+  if (hRot) parts.push(`rotate(${-hRot}deg)`);
+  if (parts.length) hdEl.style.transform = parts.join(' '); else hdEl.style.removeProperty('transform');
 }
 
 function renderBlock(slide, sid, model) {
@@ -1009,26 +1027,45 @@ function attachResize(handle, dir, el, slide, sid, model) {
     const dx = (e.clientX - sx) / scale;      // screen -> slide-local px
     const dy = (e.clientY - sy) / scale;
     const rot = lcBlockRot(model.rot);
-    if (rot) {
-      // Rotated block: project the pointer delta onto the block's local axes (u = rotated x,
-      // v = rotated y), resize along those axes, then move the centre so the opposite
-      // edge/corner anchor keeps its screen position. AABB magnetism is off for rotated blocks.
+    const fx = model.flipH ? -1 : 1, fy = model.flipV ? -1 : 1;
+    if (rot || fx < 0 || fy < 0) {
+      // Oriented block (rotated and/or flipped): the block's linear part is R(rot)·D(fx,fy).
+      // Project the pointer delta onto the un-flipped local axes (du, dv), resize along the
+      // handle's local edge with the flip folded in (rw = baseW + fx·hx·du, rh = baseH + fy·hy·dv:
+      // for a flipH block the east handle sits on the visual left, so dragging left grows w), then
+      // move the centre so the (flipped) opposite edge/corner anchor keeps its screen position.
+      // AABB magnetism stays off for rotated blocks; non-rotated flip blocks still snap below.
       const th = rot * Math.PI / 180, co = Math.cos(th), si = Math.sin(th);
       const du = co * dx + si * dy, dv = -si * dx + co * dy;
+      const hx = east ? 1 : west ? -1 : 0, hy = south ? 1 : north ? -1 : 0;
       let rw = baseW, rh = baseH;
-      if (east) rw = baseW + du; else if (west) rw = baseW - du;
-      if (south) rh = baseH + dv; else if (north) rh = baseH - dv;
+      if (hx) rw = baseW + fx * hx * du;
+      if (hy) rh = baseH + fy * hy * dv;
       rw = Math.max(MIN_W, rw); rh = Math.max(MIN_H, rh);
       if (lockAspect) { rh = rw / aspect; if (rh < MIN_H) { rh = MIN_H; rw = rh * aspect; } }
       rw = Math.round(rw); rh = Math.round(rh);
-      const hx = east ? 1 : west ? -1 : 0, hy = south ? 1 : north ? -1 : 0;
       const a0x = -hx * baseW / 2, a0y = -hy * baseH / 2;        // anchor in local coords (old box)
       const c0x = baseX + baseW / 2, c0y = baseY + baseH / 2;
-      const awx = c0x + co * a0x - si * a0y, awy = c0y + si * a0x + co * a0y;   // anchor, slide-local
+      const awx = c0x + co * (fx * a0x) - si * (fy * a0y);       // anchor, slide-local (after R·D)
+      const awy = c0y + si * (fx * a0x) + co * (fy * a0y);
       const a1x = -hx * rw / 2, a1y = -hy * rh / 2;             // anchor in local coords (new box)
-      const ncx = awx - (co * a1x - si * a1y), ncy = awy - (si * a1x + co * a1y);
+      const ncx = awx - (co * (fx * a1x) - si * (fy * a1y));
+      const ncy = awy - (si * (fx * a1x) + co * (fy * a1y));
       model.w = rw; model.h = rh;
       model.x = Math.round(ncx - rw / 2); model.y = Math.round(ncy - rh / 2);
+      if (!rot && !e.altKey) {
+        // Non-rotated flip block: snap the box edge that is actually moving. A flip turns handle
+        // 'e' into the box's west edge (etc.), so map the handle sides onto box sides first.
+        const be = fx < 0 ? west : east, bw = fx < 0 ? east : west;
+        const bn = fy < 0 ? south : north, bs = fy < 0 ? north : south;
+        const sn = computeSnap(slide, sid, { x: model.x, y: model.y, w: model.w, h: model.h },
+                               model.id, { east: be, west: bw, north: bn, south: bs });
+        if (be) model.w = Math.max(MIN_W, model.w + sn.dx);
+        if (bw) { model.x += sn.dx; model.w = Math.max(MIN_W, model.w - sn.dx); }
+        if (bs) model.h = Math.max(MIN_H, model.h + sn.dy);
+        if (bn) { model.y += sn.dy; model.h = Math.max(MIN_H, model.h - sn.dy); }
+        drawGuides(slide, sn.guides);
+      }
     } else {
       let w = baseW, h = baseH, x = baseX, y = baseY;
       if (east)  w = Math.max(MIN_W, baseW + dx);
@@ -5654,15 +5691,21 @@ function buildOfficeSlideHtml(slide) {
       else { const b = document.createElement('div'); b.innerHTML = m.type === 'markdown' ? renderMarkdown(m.content || '') : (m.content || ''); inner = cleanInlineCssHtml(b.innerHTML); }
       const bcs = getComputedStyle(el.querySelector('.eb-body') || el);
       const bRot = lcBlockRot(m.rot);
-      // Rotated free block → absolute box at the un-rotated layout size, positioned from the
-      // AABB centre, carrying transform:rotate(<deg>deg) + transform-origin:50% 50% (font scale
-      // from slideLocalScale, never the AABB ratio). Unrotated blocks keep the exact old markup.
+      const bFlipH = lcBlockFlipH(m), bFlipV = lcBlockFlipV(m);
+      // Rotated/flipped free block → absolute box at the un-rotated layout size, positioned from
+      // the AABB centre (flip keeps the AABB), carrying transform:rotate(<deg>deg) scaleX(-1)
+      // scaleY(-1) (only the needed parts) + transform-origin:50% 50% (font scale from
+      // slideLocalScale, never the AABB ratio). Plain blocks keep the exact old markup.
       let boxStyle, k, hCss;
-      if (bRot) {
+      if (bRot || bFlipH || bFlipV) {
         const slS = slideLocalScale(slide) || 1;
         const wLay = (el.offsetWidth || 0) * slS, hLay = (el.offsetHeight || 0) * slS;
         const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-        boxStyle = `position:absolute;left:${Math.max(0, (cx - wLay / 2 - cr.x) * ptPerPx).toFixed(1)}pt;top:${Math.max(0, (cy - hLay / 2 - cr.y) * ptPerPx).toFixed(1)}pt;width:${Math.max(1, wLay * ptPerPx).toFixed(1)}pt;height:${Math.max(1, hLay * ptPerPx).toFixed(1)}pt;transform:rotate(${bRot}deg);transform-origin:50% 50%;`;
+        const tfParts = [];
+        if (bRot) tfParts.push(`rotate(${bRot}deg)`);
+        if (bFlipH) tfParts.push('scaleX(-1)');
+        if (bFlipV) tfParts.push('scaleY(-1)');
+        boxStyle = `position:absolute;left:${Math.max(0, (cx - wLay / 2 - cr.x) * ptPerPx).toFixed(1)}pt;top:${Math.max(0, (cy - hLay / 2 - cr.y) * ptPerPx).toFixed(1)}pt;width:${Math.max(1, wLay * ptPerPx).toFixed(1)}pt;height:${Math.max(1, hLay * ptPerPx).toFixed(1)}pt;transform:${tfParts.join(' ')};transform-origin:50% 50%;`;
         k = slS; hCss = '';
       } else {
         boxStyle = boxCss(r);
@@ -6376,55 +6419,69 @@ function lcPptxXfrmOf(containerEl) {
   return lcPptxXfrmParse(xf);
 }
 function lcPptxR2(v) { return Math.round(v * 100) / 100; }
-// ---- p:grpSp group transform & child placement ----------------------------------------
+// ---- p:grpSp group transform (& flip) & child placement ------------------------------
 // A walk transform maps the current child coordinate space (group-local EMU) → slide EMU:
 //   x_slide = a*x + c*y + e ,  y_slide = b*x + d*y + f    (screen coords, y down; +rot = clockwise)
-// plus cumulative group scale factors kx/ky (unrotated size) and `rot` = accumulated ancestor
-// group rotation (degrees, normalised) used for a child's effective rotation. `pure` marks a
-// chain with no rotation anywhere; pure chains keep the legacy `dx + x*kx` geometry so a
-// rot=0 group yields payloads byte-identical to the pre-rotation implementation.
-const LC_PPTX_TF_IDENTITY = { kx: 1, ky: 1, dx: 0, dy: 0, rot: 0, pure: true, a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+// plus cumulative group scale factors kx/ky (unrotated size), the ancestor chain's net rotation
+// `rot` (degrees, normalised) and net flips flipH/flipV (booleans). `pure` marks a chain with
+// neither rotation nor flip anywhere; pure chains keep the legacy `dx + x*kx` geometry so a
+// rot=0 / no-flip group yields payloads byte-identical to the pre-rotation implementation.
+const LC_PPTX_TF_IDENTITY = { kx: 1, ky: 1, dx: 0, dy: 0, rot: 0, flipH: false, flipV: false, pure: true, a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
 // p:grpSpPr/a:xfrm semantics: child coords are scaled by (w/chW, h/chH), translated by
-// (x - chX*sx, y - chY*sy), then rotated clockwise by the group rot about the group centre
-// (x+w/2, y+h/2). Nested groups compose (an inner group's off/ext live in the outer group's
-// child coordinate space): new = ancestor ∘ group.
+// (x - chX*sx, y - chY*sy), then flipped about the group centre (flipH/flipV), then rotated
+// clockwise by the group rot about the group centre (x+w/2, y+h/2):
+//   q = C + Rg * Fg * (S*p + Tg - C)      G = Rg * Fg * Sg
+// Nested groups compose (an inner group's off/ext live in the outer group's child coordinate
+// space): new = ancestor ∘ group. Orientation is tracked separately from the affine:
+//   O_new = O_tf * R(grot) * D(gflip):  sign = (tf.flipH XOR tf.flipV) ? -1 : 1,
+//   rot_new = norm(tf.rot + sign * grot), flipH_new = tf.flipH XOR gflipH, flipV_new = tf.flipV XOR gflipV.
 // Boundaries: (1) an ancestor group's NON-UNIFORM scale combined with a rotated descendant
 // shears into a parallelogram in exact affine math; the free-block model has no shear, so we
 // approximate with cumulative axis scale factors (kx/ky) + summed rotation angles (see
-// lcPptxPlaceXfrm). (2) The group's own flipH/flipV is ignored (legacy behaviour); child flips
-// still apply to the child itself.
+// lcPptxPlaceXfrm). (2) group flips propagate to descendants (folded into flipH/flipV + XOR);
+// non-uniform group scale + flip keeps the axis-factor approximation as well.
 function lcPptxGroupTransform(tf, gxf) {
   const sx = gxf.w / gxf.chW, sy = gxf.h / gxf.chH;
   const kx = tf.kx * sx, ky = tf.ky * sy;
   const tx = gxf.x - gxf.chX * sx, ty = gxf.y - gxf.chY * sy;
-  if (tf.pure && !gxf.rot) {
+  const gfh = !!gxf.flipH, gfv = !!gxf.flipV;
+  // Legacy fast path: no rotation and no flip anywhere in the chain (byte-identical old formula).
+  if (tf.pure && !gxf.rot && !gfh && !gfv) {
     const dx = tf.dx + tf.kx * tx, dy = tf.dy + tf.ky * ty;
-    return { kx, ky, dx, dy, rot: 0, pure: true, a: kx, b: 0, c: 0, d: ky, e: dx, f: dy };
+    return { kx, ky, dx, dy, rot: 0, flipH: false, flipV: false, pure: true, a: kx, b: 0, c: 0, d: ky, e: dx, f: dy };
   }
-  const rot = lcNormRotDeg(tf.rot + gxf.rot);
+  // Orientation: a rotation composed after (outer) flips changes sign (D·R(θ)·D = R(-θ)).
+  const sign = (tf.flipH !== tf.flipV) ? -1 : 1;
+  const rot = lcNormRotDeg(tf.rot + sign * gxf.rot);
+  const flipH = !!(tf.flipH !== gfh), flipV = !!(tf.flipV !== gfv);
+  const fx = gfh ? -1 : 1, fy = gfv ? -1 : 1;
   const th = gxf.rot * Math.PI / 180, co = Math.cos(th), si = Math.sin(th);
   const cx = gxf.x + gxf.w / 2, cy = gxf.y + gxf.h / 2;
-  // G (child → parent): q = Rg*(Sg*p + Tg) + (C - Rg*C)
-  const ga = co * sx, gb = si * sx, gc = -si * sy, gd = co * sy;
-  const ge = co * tx - si * ty + (cx - (co * cx - si * cy));
-  const gf = si * tx + co * ty + (cy - (si * cx + co * cy));
+  // G (child → parent): Rg * Fg * Sg; Fg flips about C so the constant is C + Rg*Fg*(Tg - C)
+  const sxp = fx * sx, syp = fy * sy;
+  const ga = co * sxp, gb = si * sxp, gc = -si * syp, gd = co * syp;
+  const ge = cx + co * fx * (tx - cx) - si * fy * (ty - cy);
+  const gf = cy + si * fx * (tx - cx) + co * fy * (ty - cy);
   // A = tf (parent → slide): M = A ∘ G
   return {
-    kx, ky, dx: 0, dy: 0, rot, pure: false,
+    kx, ky, dx: 0, dy: 0, rot, flipH, flipV, pure: false,
     a: tf.a * ga + tf.c * gb, b: tf.b * ga + tf.d * gb,
     c: tf.a * gc + tf.c * gd, d: tf.b * gc + tf.d * gd,
     e: tf.a * ge + tf.c * gf + tf.e, f: tf.b * ge + tf.d * gf + tf.f,
   };
 }
-// Child a:xfrm (x,y,w,h + own rot) → slide payload geometry (pt, round2) + effective rot.
-// Centre (x+w/2, y+h/2) maps through tf; x,y = mapped centre − unrotated half size (the DOM
-// box translates to its unrotated top-left and rotates about 50% 50% onto the mapped centre);
-// w/h scale by cumulative group axis factors kx/ky; effective rotation = own rot + all
-// ancestor group rots (normalised, only written when non-zero). Pure chains (no rotation
-// anywhere in the ancestor groups) keep the exact legacy dx + x*kx expression.
+// Child a:xfrm (x,y,w,h + own rot/flips) → slide payload geometry (pt, round2) + effective
+// orientation. Centre (x+w/2, y+h/2) maps through tf; x,y = mapped centre − unrotated half
+// size (the DOM box translates to its unrotated top-left and rotates/flips about 50% 50% onto
+// the mapped centre); w/h scale by positive cumulative group axis factors kx/ky; effective
+// rotation = norm(tf.rot + signTf * own rot), net flips = tf.flip XOR own flip. Pure chains
+// (no rotation/flip in the ancestor groups) keep the exact legacy dx + x*kx expression and
+// payloads byte-identical to the pre-flip parser when the child has no flip.
 function lcPptxPlaceXfrm(xf, tf) {
   const wEmu = xf.w * tf.kx, hEmu = xf.h * tf.ky;
-  const rot = lcNormRotDeg(tf.rot + xf.rot);
+  const signTf = (tf.flipH !== tf.flipV) ? -1 : 1;
+  const rot = lcNormRotDeg(tf.rot + signTf * xf.rot);
+  const flipH = !!(tf.flipH !== !!xf.flipH), flipV = !!(tf.flipV !== !!xf.flipV);
   let xEmu, yEmu;
   if (tf.pure) {
     xEmu = tf.dx + xf.x * tf.kx;
@@ -6436,7 +6493,7 @@ function lcPptxPlaceXfrm(xf, tf) {
   }
   return {
     x: lcPptxR2(xEmu / LC_PPTX_EMU_PER_PT), y: lcPptxR2(yEmu / LC_PPTX_EMU_PER_PT),
-    w: lcPptxR2(wEmu / LC_PPTX_EMU_PER_PT), h: lcPptxR2(hEmu / LC_PPTX_EMU_PER_PT), rot,
+    w: lcPptxR2(wEmu / LC_PPTX_EMU_PER_PT), h: lcPptxR2(hEmu / LC_PPTX_EMU_PER_PT), rot, flipH, flipV,
   };
 }
 // Common OOXML preset geometries approximated with clip-path polygons (default proportions).
@@ -6643,7 +6700,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
           text: tb.text, html: lcPptxTextHtml(tb), fsPt: tb.fsPt,
           color: tb.color || '', bold: !!tb.bold, italic: !!tb.italic, align: tb.align || 'left',
           font: tb.font || '', ...(textBg ? { bg: textBg } : {}), ...(isTitlePh ? { isTitle: true } : {}),
-          ...(pg.rot ? { rot: pg.rot } : {}),
+          ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
         });
       } else {
         // p:sp picture fill (a:blipFill stretch or tile-only) when the shape has no text; an unsupported
@@ -6654,15 +6711,15 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
         if (spBf && spBf.src) {
           out.shapes.push({
             kind: 'img', x: pg.x, y: pg.y, w: pg.w, h: pg.h, src: spBf.src,
-            ...(spBf.crop ? { crop: spBf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
+            ...(spBf.crop ? { crop: spBf.crop } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
             ...(spBf.opacity < 0.999 ? { opacity: spBf.opacity } : {}), ...(geom ? { geom } : {}),
             ...(spBf.tile ? { tile: spBf.tile } : {}), ...(pg.rot ? { rot: pg.rot } : {}),
           });
         } else if (fillCol) {
-          out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: fillCol, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}) });
+          out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: fillCol, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}) });
         } else {
           const gb = gradBgOf();
-          if (gb) out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: gb, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}) });
+          if (gb) out.shapes.push({ kind: 'fill', x: pg.x, y: pg.y, w: pg.w, h: pg.h, bg: gb, ...(geom ? { geom } : {}), ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}) });
         }
       }
       // empty shape (no text, no visible fill) → no block
@@ -6680,7 +6737,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const geom = lcPptxGeomParse(spPr);
       out.shapes.push({
         kind: 'img', x: pg.x, y: pg.y, w: pg.w, h: pg.h, src: bf.src,
-        ...(bf.crop ? { crop: bf.crop } : {}), ...(xf.flipH ? { flipH: true } : {}), ...(xf.flipV ? { flipV: true } : {}),
+        ...(bf.crop ? { crop: bf.crop } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}),
         ...(bf.opacity < 0.999 ? { opacity: bf.opacity } : {}), ...(geom ? { geom } : {}),
         ...(bf.tile ? { tile: bf.tile } : {}), ...(pg.rot ? { rot: pg.rot } : {}),
       });
@@ -6694,7 +6751,7 @@ async function lcPptxWalkSpTree(treeEl, tf, ctx, out) {
       const info = lcPptxTableHtml(tbl, ctx.theme);
       if (!info.html) { out.skipped++; continue; }
       const pg = lcPptxPlaceXfrm(xf, tf);
-      out.shapes.push({ kind: 'table', x: pg.x, y: pg.y, w: pg.w, h: pg.h, html: info.html, text: info.text, fsPt: info.fsPt, ...(pg.rot ? { rot: pg.rot } : {}) });
+      out.shapes.push({ kind: 'table', x: pg.x, y: pg.y, w: pg.w, h: pg.h, html: info.html, text: info.text, fsPt: info.fsPt, ...(pg.rot ? { rot: pg.rot } : {}), ...(pg.flipH ? { flipH: true } : {}), ...(pg.flipV ? { flipV: true } : {}) });
       continue;
     }
   }
@@ -6864,7 +6921,7 @@ function lcTileAlign(algn) {
 // cell (tile.w × tile.h pt at 96dpi) scales with the shape. flip x/y/xy doubles the cell and draws
 // mirrored copies via <g transform="translate(...) scale(±1,±1)">. crop draws each tile inside a
 // nested <svg viewBox="cx cy cw ch"> so only the srcRect region is stretched into tile.w × tile.h.
-function lcTileSvgContent(p, src, useOp, op, flCss, geomCss) {
+function lcTileSvgContent(p, src, useOp, op, geomCss) {
   const tile = p.tile;
   const fmt = (n) => String(Math.round(n * 1000) / 1000);
   const tw = +tile.w, th = +tile.h;
@@ -6895,7 +6952,7 @@ function lcTileSvgContent(p, src, useOp, op, flCss, geomCss) {
   }
   const pid = 'lctp' + (++lcTilePatSeq);
   const opCss = useOp ? `opacity:${op.toFixed(3)};` : '';
-  return `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}${geomCss}"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 ${fmt(p.w)} ${fmt(p.h)}" preserveAspectRatio="none" style="width:100%;height:100%;display:block;${opCss}"><defs><pattern id="${pid}" patternUnits="userSpaceOnUse" width="${fmt(cellW)}" height="${fmt(cellH)}" x="${fmt(ogx)}" y="${fmt(ogy)}">${body}</pattern></defs><rect width="100%" height="100%" fill="url(#${pid})"/></svg></div>`;
+  return `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${geomCss}"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 ${fmt(p.w)} ${fmt(p.h)}" preserveAspectRatio="none" style="width:100%;height:100%;display:block;${opCss}"><defs><pattern id="${pid}" patternUnits="userSpaceOnUse" width="${fmt(cellW)}" height="${fmt(cellH)}" x="${fmt(ogx)}" y="${fmt(ogy)}">${body}</pattern></defs><rect width="100%" height="100%" fill="url(#${pid})"/></svg></div>`;
 }
 function lcGeomCss(geom, w, h) {
   if (!geom || typeof geom !== 'object') return '';
@@ -6955,16 +7012,18 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
             const cR = cr ? Math.max(0, Math.min(1, +cr.r || 0)) : 0, cB = cr ? Math.max(0, Math.min(1, +cr.b || 0)) : 0;
             const vw = 1 - cL - cR, vh = 1 - cT - cB;
             const useCrop = !!cr && vw > 0.02 && vh > 0.02;
-            const flipH = !!p.flipH, flipV = !!p.flipV;
             const op = (typeof p.opacity === 'number' && isFinite(p.opacity)) ? Math.max(0, Math.min(1, p.opacity)) : 1;
             const useOp = op < 0.999;
             const geomCss = lcGeomCss(p.geom, p.w, p.h);
-            const flCss = flipH && flipV ? 'transform:scaleX(-1) scaleY(-1);' : flipH ? 'transform:scaleX(-1);' : flipV ? 'transform:scaleY(-1);' : '';
+            // Shape flips (p.flipH/p.flipV) are NOT written on the inner wrapper: they live on the
+            // free-block model and apply via the `.edit-block` outer transform (single source of truth
+            // for render / drag / resize / copy / undo / reload / Office HTML). a:tile@flip pattern
+            // mirroring inside lcTileSvgContent is unrelated and stays.
             // a:tile picture fill → inline SVG pattern (invalid tile w/h falls back to the plain img path).
             const tileOk = p.tile && typeof p.tile === 'object' && +p.tile.w > 0 && +p.tile.h > 0;
             if (tileOk) {
-              content = lcTileSvgContent(p, src, useOp, op, flCss, geomCss);
-            } else if (!useCrop && !flipH && !flipV && !useOp && !geomCss) {
+              content = lcTileSvgContent(p, src, useOp, op, geomCss);
+            } else if (!useCrop && !useOp && !geomCss) {
               content = `<img src="${escapeHtml(src)}" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">`;
             } else {
               const f3 = (n) => n.toFixed(3);
@@ -6972,7 +7031,7 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
                 ? `position:absolute;width:${f3(100 / vw)}%;height:${f3(100 / vh)}%;left:${f3(-(cL / vw) * 100)}%;top:${f3(-(cT / vh) * 100)}%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill`
                 : `width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent`;
               const opCss = useOp ? `;opacity:${f3(op)}` : '';
-              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${flCss}${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
+              content = `<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;${geomCss}"><img src="${escapeHtml(src)}" style="${imgStyle}${opCss};" alt=""></div>`;
             }
             fixedH = true;
           } else { skippedImgs++; return; }
@@ -6993,7 +7052,8 @@ async function pasteShapeListAsNewSlide(shapes, opts) {
         const cx = sr.x + (nx + nw / 2) * sr.w;
         const cy = sr.y + (ny + nh / 2) * sr.h;
         const pRot = lcBlockRot(p.rot);
-        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)), ...(pRot ? { rot: pRot } : {}) };
+        const model = { id: nextId(), type: 'html', content, w: Math.max(40, Math.round(wScreen / sc)),
+          ...(pRot ? { rot: pRot } : {}), ...(p.flipH ? { flipH: true } : {}), ...(p.flipV ? { flipV: true } : {}) };
         // Set the final box height up front for fills / asynchronously-decoded images so
         // the placement maths measures the real footprint (not a not-yet-loaded img).
         if (fixedH) model.h = Math.max(12, Math.round((nh * sr.h) / sc));
@@ -8226,7 +8286,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const gBlocks = sidG ? (slideStoreBySid(sidG).blocks || []) : [];
           const gEl = liveSlides().find((s) => sidOf(s) === sidG);
           const gCropBlk = gBlocks.find((b) => /position:absolute;width:166\.667%;height:142\.857%;left:-16\.667%;top:-28\.571%;/.test(b.content || '')) || {};
-          const gFlipBlk = gBlocks.find((b) => /transform:scaleX\(-1\) scaleY\(-1\);/.test(b.content || '')) || {};
+          const gFlipBlk = gBlocks.find((b) => b.flipH === true && b.flipV === true) || {};
           const gAlphaBlk = gBlocks.find((b) => /;opacity:0\.400;/.test(b.content || '')) || {};
           const gPlainBlks = gBlocks.filter((b) => /<img /.test(b.content || '') && !/<div style="position:relative/.test(b.content || ''));
           t('clip: pasted crop pic renders wrapper + source-rect stretched img at fixed percentages',
@@ -8234,13 +8294,16 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img /.test(gCropBlk.content || '')
               && /object-fit:fill/.test(gCropBlk.content || ''),
             `pages=${liveSlides().length} blocks=${gBlocks.length} crop=${(gCropBlk.content || '').slice(0, 90)}`);
-          t('clip: pasted flip pic uses scaleX/scaleY on the wrapper; alphaModFix renders opacity 0.400',
-            !!gFlipBlk.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(gFlipBlk.content || '')
-              && !!gAlphaBlk.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img /.test(gAlphaBlk.content || '')
+          t('clip: pasted flip pic keeps ONE source of truth — flipH/flipV on the block model, inner content is a plain <img> (no wrapper scale); alphaModFix renders opacity 0.400',
+            !!gFlipBlk.id && gFlipBlk.flipH === true && gFlipBlk.flipV === true
+              && /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(gFlipBlk.content || '')
+              && !/scaleX|scaleY/.test(gFlipBlk.content || '')
+              && !!gAlphaBlk.id && !('flipH' in gAlphaBlk) && !('flipV' in gAlphaBlk)
+              && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img /.test(gAlphaBlk.content || '')
               && /;opacity:0\.400;/.test(gAlphaBlk.content || ''),
-            `flip=${(gFlipBlk.content || '').slice(0, 120)}`);
-          t('clip: plain and invalid-crop pics keep the original single <img> markup (no wrapper)',
-            gPlainBlks.length === 2 && gPlainBlks.every((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')),
+            `flip=${JSON.stringify({ fh: gFlipBlk.flipH, fv: gFlipBlk.flipV, c: (gFlipBlk.content || '').slice(0, 60) })}`);
+          t('clip: plain, invalid-crop and flipped pics keep the original single <img> markup (no wrapper)',
+            gPlainBlks.length === 3 && gPlainBlks.every((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '') && !/scale[XY]/.test(b.content || '')),
             `count=${gPlainBlks.length}`);
           let gDomOk = false, gIn = false, gCropRatio = [];
           if (gEl && gCropBlk.id && gFlipBlk.id && gAlphaBlk.id) {
@@ -8254,9 +8317,10 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
                 gDomOk = wr.width > 0 && Math.abs(gCropRatio[0] - 100 / 60) < 0.03 && Math.abs(gCropRatio[1] - 100 / 70) < 0.03
                   && Math.abs(gCropRatio[2] + 10 / 60) < 0.03 && Math.abs(gCropRatio[3] + 20 / 70) < 0.03;
                 const fBe = gEl.querySelector(`.edit-block[data-bid="${gFlipBlk.id}"]`);
-                const fWrap = fBe && fBe.querySelector('div[style*="position:relative"]');
-                const fTf = fWrap ? getComputedStyle(fWrap).transform : '';
-                gDomOk = gDomOk && /matrix\(-1,\s*0,\s*0,\s*-1,/.test(fTf);
+                const fTf = fBe ? getComputedStyle(fBe).transform : '';
+                const fInner = fBe ? getComputedStyle(fBe.querySelector('img')).transform : '';
+                gDomOk = gDomOk && /matrix\(-1,\s*0,\s*0,\s*-1,/.test(fTf)
+                  && fInner === 'none' && fBe.style.transformOrigin === '50% 50%';
                 const aBe = gEl.querySelector(`.edit-block[data-bid="${gAlphaBlk.id}"]`);
                 const aImg = aBe && aBe.querySelector('img');
                 const aOp = aImg ? parseFloat(getComputedStyle(aImg).opacity) : -1;
@@ -8358,7 +8422,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const fbRound = fBlocks.find((b) => /border-radius:18\.750% \/ 25\.000%;/.test(b.content || '')) || {};
           const fbEllipsePic = fBlocks.find((b) => /<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:50%;"><img /.test(b.content || '')) || {};
           const fbCrop = fBlocks.find((b) => /position:absolute;width:142\.857%;height:125\.000%;left:-14\.286%;top:-12\.500%;/.test(b.content || '')) || {};
-          const fbFlip = fBlocks.find((b) => /display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(b.content || '')) || {};
+          const fbFlip = fBlocks.find((b) => b.flipH === true && b.flipV === true) || {};
           const rad5 = 0.1667 * 150;
           const f5Exp = `border-radius:${(rad5 / 200 * 100).toFixed(3)}% / ${(rad5 / 150 * 100).toFixed(3)}%;`;
           const fbAlphaRound = fBlocks.find((b) => /;opacity:0\.400;/.test(b.content || '') && (b.content || '').includes(f5Exp)) || {};
@@ -8372,17 +8436,18 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && !!fbEllipsePic.id && !!fbFillEllipse.id && !!fbFillRect.id && !!fbFillClamp.id && fbTileImgs.length === 2
               && fbAlphaRound.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:[^"]+"><img /.test(fbAlphaRound.content || ''),
             `pages=${liveSlides().length} blocks=${fBlocks.length} round=${(fbRound.content || '').slice(0, 96)}`);
-          t('clip: sp blipFill keeps crop/flip/alphaModFix rendering; plain pic markup unchanged',
+          t('clip: sp blipFill keeps crop/alphaModFix rendering; flip lives on the block model (inner plain img, no wrapper scale); plain pic markup unchanged',
             !!fbCrop.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><img src="data:image\/png;base64,[^"]+" style="position:absolute;width:142\.857%;height:125\.000%;left:-14\.286%;top:-12\.500%;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent;display:block;object-fit:fill;" alt=""><\/div>$/.test(fbCrop.content || '')
-              && !!fbFlip.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\) scaleY\(-1\);"><img /.test(fbFlip.content || '')
-              && fBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1,
-            `crop=${!!fbCrop.id} flip=${!!fbFlip.id}`);
+              && !!fbFlip.id && fbFlip.flipH === true && fbFlip.flipV === true
+              && /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(fbFlip.content || '')
+              && fBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 2,
+            `crop=${!!fbCrop.id} flip=${!!fbFlip.id} fh=${fbFlip.flipH} fv=${fbFlip.flipV}`);
           const tileRe = /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 160 80" preserveAspectRatio="none" style="width:100%;height:100%;display:block;"><defs><pattern id="(lctp\d+)" patternUnits="userSpaceOnUse" width="0\.75" height="0\.75" x="0" y="0"><image href="data:image\/png;base64,[^"]+" x="0" y="0" width="0\.75" height="0\.75" preserveAspectRatio="none"\/><\/pattern><\/defs><rect width="100%" height="100%" fill="url\(#\1\)"\/><\/svg><\/div>$/;
           t('clip: a:tile-only img renders an inline SVG pattern (viewBox=shape box, 0.75×0.75pt cell, unique pattern ids)',
             fbTileImgs.length === 2 && fbTileImgs.every((b) => tileRe.test(b.content || ''))
               && !fBlocks.some((b) => (b.content || '').includes('background:#22AA66')),
             fbTileImgs.map((b) => (b.content || '').slice(0, 120)).join(' | ').slice(0, 200));
-          let fDomOk = false, fIn = false, fSvgDom = false;
+          let fDomOk = false, fIn = false, fSvgDom = false, fFlipDom = false;
           if (fEl && fbRound.id && fbEllipsePic.id && fbFillEllipse.id) {
             try {
               const rBe = fEl.querySelector(`.edit-block[data-bid="${fbRound.id}"]`);
@@ -8397,6 +8462,9 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               const frBe = fEl.querySelector(`.edit-block[data-bid="${fbFillRect.id}"]`);
               const frEl = frBe && frBe.querySelector('div[style*="border-radius:2px"]');
               fDomOk = !!rWrap && !!rBr && rBr !== '0px' && !!eWrap && !!eBr && eBr !== '0px' && !!feEl && !!feBr && feBr !== '0px' && !!frEl;
+              const flBe = fEl.querySelector(`.edit-block[data-bid="${fbFlip && fbFlip.id}"]`);
+              fFlipDom = !!flBe && /matrix\(-1,\s*0,\s*0,\s*-1,/.test(getComputedStyle(flBe).transform)
+                && getComputedStyle(flBe.querySelector('img')).transform === 'none' && flBe.style.transformOrigin === '50% 50%';
               const srF = slideCanvasScreenRect(fEl);
               fIn = fBlocks.every((b) => {
                 const be = fEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
@@ -8406,7 +8474,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               });
             } catch (_) {}
           }
-          t('clip: preset-geometry DOM has non-zero computed border-radius; all blocks inside canvas', fDomOk && fIn);
+          t('clip: preset-geometry DOM has non-zero computed border-radius; flip block outer transform is matrix(-1,0,0,-1) with inner img untransformed; all blocks inside canvas', fDomOk && fIn && fFlipDom);
           if (fEl && fbTileImgs.length === 2) {
             try {
               const svgT = fEl.querySelector(`.edit-block[data-bid="${fbTileImgs[0].id}"] svg.lc-tile`);
@@ -8693,8 +8761,9 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && cntImg(tb4.content) === 4 && (tb4.content || '').includes('width="240" height="135" x="80" y="26.25"')
               && (tb4.content || '').includes('<g transform="translate(240 0) scale(-1,1)">') && (tb4.content || '').includes('<g transform="translate(0 135) scale(1,-1)">') && (tb4.content || '').includes('<g transform="translate(240 135) scale(-1,-1)">'),
             JSON.stringify({ i0: cntImg(tb0.content), ix: cntImg(tb2.content), iy: cntImg(tb3.content), ixy: cntImg(tb4.content), p2: (tb2.content || '').match(/<pattern[^>]*>/)?.[0] || '' }).slice(0, 220));
-          t('clip: a:tile render — crop draws each tile via nested viewBox svg; alphaModFix → svg opacity; flipH + roundRect on wrapper; stretch/text controls unchanged',
-            !!tb5.id && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;transform:scaleX\(-1\);border-radius:15\.000% \/ 25\.000%;"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 200 120" preserveAspectRatio="none" style="width:100%;height:100%;display:block;opacity:0\.500;"><defs><pattern id="lctp\d+" patternUnits="userSpaceOnUse" width="60" height="33\.75" x="0" y="0"><svg x="0" y="0" width="60" height="33\.75" viewBox="40 0 80 45" preserveAspectRatio="none"><image href="data:image\/png;base64,[^"]+" x="0" y="0" width="160" height="90" preserveAspectRatio="none"\/><\/svg><\/pattern><\/defs><rect width="100%" height="100%" fill="url\(#lctp\d+\)"\/><\/svg><\/div>$/.test(tb5.content || '')
+          t('clip: a:tile render — crop draws each tile via nested viewBox svg; alphaModFix → svg opacity; flipH on block model + roundRect on wrapper (no inner scale); stretch/text controls unchanged',
+            !!tb5.id && tb5.flipH === true && !tb5.flipV && !/scale[XY]/.test(tb5.content || '')
+              && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:15\.000% \/ 25\.000%;"><svg class="lc-tile" width="100%" height="100%" viewBox="0 0 200 120" preserveAspectRatio="none" style="width:100%;height:100%;display:block;opacity:0\.500;"><defs><pattern id="lctp\d+" patternUnits="userSpaceOnUse" width="60" height="33\.75" x="0" y="0"><svg x="0" y="0" width="60" height="33\.75" viewBox="40 0 80 45" preserveAspectRatio="none"><image href="data:image\/png;base64,[^"]+" x="0" y="0" width="160" height="90" preserveAspectRatio="none"\/><\/svg><\/pattern><\/defs><rect width="100%" height="100%" fill="url\(#lctp\d+\)"\/><\/svg><\/div>$/.test(tb5.content || '')
               && tBlocks.filter((b) => /^<img src="data:image\/png;base64,[^"]+" style="width:100%;height:100%;object-fit:contain;display:block;max-width:none;max-height:none;border:0;border-radius:0;box-shadow:none;background:transparent" alt="">$/.test(b.content || '')).length === 1
               && !tBlocks.some((b) => /平铺上文字/.test(b.content || '') && /lc-tile|background:/.test(b.content || ''))
               && !tBlocks.some((b) => (b.content || '').includes('background:#22AA66')),
@@ -8713,11 +8782,13 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               const wrap5 = be5 && be5.querySelector('div[style*="position:relative"]');
               const svg5 = be5 && be5.querySelector('svg.lc-tile');
               const w5tr = wrap5 ? getComputedStyle(wrap5).transform : '';
+              const b5tr = be5 ? getComputedStyle(be5).transform : '';
               const w5br = wrap5 ? getComputedStyle(wrap5).borderTopLeftRadius : '';
               const svg5op = svg5 ? getComputedStyle(svg5).opacity : '';
               tDomOk = !!svg0 && getComputedStyle(svg0).display === 'block' && !!r0 && r0.width > 10 && r0.height > 5
                 && /^lctp\d+$/.test(pid0 || '') && (rect0 ? rect0.getAttribute('fill') : '') === `url(#${pid0})` && uniqIds
-                && /matrix\(-1,/.test(w5tr) && !!w5br && w5br !== '0px' && svg5op === '0.5';
+                && w5tr === 'none' && /matrix\(-1,\s*0,\s*0,\s*1,/.test(b5tr) && be5.style.transformOrigin === '50% 50%'
+                && !!w5br && w5br !== '0px' && svg5op === '0.5';
               const srT = slideCanvasScreenRect(tEl);
               tIn = tBlocks.every((b) => {
                 const be = tEl.querySelector(`.edit-block[data-bid="${b.id}"]`);
@@ -8727,7 +8798,7 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               });
             } catch (_) {}
           }
-          t('clip: a:tile DOM — svg.lc-tile rendered with real box, 9 unique pattern ids matched by rect fill, flipH/opacity/border-radius computed, blocks in canvas', tDomOk && tIn);
+          t('clip: a:tile DOM — svg.lc-tile rendered with real box, 9 unique pattern ids matched by rect fill, flipH on outer block transform (inner wrapper untransformed)/opacity/border-radius computed, blocks in canvas', tDomOk && tIn);
           undo();
           t('clip: one undo removes the pasted tile fixture page', liveSlides().length === npT, `pages=${liveSlides().length}`);
           showSlide(0);
@@ -9088,6 +9159,8 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const gCell = (t) => `<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="333333"/></a:solidFill></a:rPr><a:t>${t}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`;
           const gTbl = (id, name, x, y, w, h) => `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${id}" name="${name}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>${gXf(x, y, w, h, null)}<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="${gE(w / 2)}"/><a:gridCol w="${gE(w / 2)}"/></a:tblGrid><a:tr h="${gE(h / 2)}">${gCell('表A1')}${gCell('表B1')}</a:tr><a:tr h="${gE(h / 2)}">${gCell('表A2')}${gCell('表B2')}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
           const gGrp = (id, name, ox, oy, ow, oh, chox, choy, chow, choh, rotEmu, extra, child) => `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm${rotEmu == null ? '' : ` rot="${rotEmu}"`}${extra || ''}><a:off x="${gE(ox)}" y="${gE(oy)}"/><a:ext cx="${gE(ow)}" cy="${gE(oh)}"/><a:chOff x="${gE(chox)}" y="${gE(choy)}"/><a:chExt cx="${gE(chow)}" cy="${gE(choh)}"/></a:xfrm></p:grpSpPr>${child}</p:grpSp>`;
+          const gFlipPicH = (id, name, x, y, w, h) => gPic(id, name, x, y, w, h, null).replace('<a:xfrm>', '<a:xfrm flipH="1">');
+          const gFlipPicV = (id, name, x, y, w, h) => gPic(id, name, x, y, w, h, null).replace('<a:xfrm>', '<a:xfrm flipV="1">');
           const gMix90 = gGrp(30, 'GrpMix90', 40, 20, 240, 135, 0, 0, 240, 135, 5400000, '',
             gPic(31, 'Grp90Pic', 130, 30, 100, 60, null)
             + gSp(32, 'Grp90Text', 130, 100, 100, 40, '', '组内文本')
@@ -9104,13 +9177,31 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const gOwn = gGrp(60, 'GrpChildOwnRot', 700, 230, 200, 120, 0, 0, 230, 120, 2700000, '',
             gPic(61, 'GrpOwnRotPic', 20, 20, 160, 80, 1800000));
           const gFlip = gGrp(70, 'GrpFlip', 700, 20, 200, 120, 0, 0, 200, 120, 0, ' flipH="1"',
-            gSp(71, 'GrpFlipText', 20, 20, 120, 50, '', '组翻转忽略'));
+            gSp(71, 'GrpFlipText', 20, 20, 120, 50, '', '组翻转忽略')
+            + gFlipPicH(72, 'GrpFlipPicOwnH', 20, 75, 60, 30)
+            + gFlipPicV(73, 'GrpFlipPicOwnV', 130, 75, 60, 30));
+          const gFlipMix = gGrp(100, 'GrpFlipMix', 40, 380, 240, 135, 0, 0, 240, 135, 0, ' flipH="1"',
+            gSp(101, 'GrpFlipMixText', 30, 20, 100, 40, '', '组翻转文本')
+            + gSp(102, 'GrpFlipMixFill', 150, 30, 60, 40, '<a:solidFill><a:srgbClr val="CC6633"/></a:solidFill>', '')
+            + gPic(103, 'GrpFlipMixPic', 20, 90, 80, 40, null)
+            + gTbl(104, 'GrpFlipMixTable', 150, 90, 80, 40));
+          const gFlipOwnRot = gGrp(110, 'GrpFlipOwnRot', 300, 380, 160, 120, 0, 0, 160, 120, 0, ' flipH="1"',
+            gPic(111, 'GrpFlipOwnRotPic', 20, 20, 100, 60, 1800000));
+          const gFlipBoth = gGrp(120, 'GrpFlipBoth', 480, 380, 160, 120, 0, 0, 160, 120, 0, ' flipH="1" flipV="1"',
+            gPic(121, 'GrpFlipBothPic', 20, 20, 100, 60, 1800000));
+          const gFlipRot90 = gGrp(130, 'GrpFlipRot90', 660, 380, 120, 100, 0, 0, 120, 100, 5400000, ' flipH="1"',
+            gSp(131, 'GrpFlipRot90Fill', 20, 20, 60, 30, '<a:solidFill><a:srgbClr val="2E9E5B"/></a:solidFill>', ''));
+          const gFlipInner = gGrp(141, 'GrpFlipInner', 20, 20, 80, 60, 0, 0, 80, 60, 1800000, ' flipH="1"',
+            gSp(142, 'GrpFlipInnerText', 10, 10, 40, 30, '', '嵌套双翻'));
+          const gFlipOuter = gGrp(140, 'GrpFlipOuter', 560, 20, 120, 100, 0, 0, 120, 100, 0, ' flipH="1"', gFlipInner);
+          const gFlipScale = gGrp(150, 'GrpFlipScale', 700, 150, 140, 72, 0, 0, 280, 180, 0, ' flipH="1"',
+            gPic(151, 'GrpFlipScalePic', 40, 20, 200, 80, null));
           const gBad = gGrp(80, 'GrpBadChExt', 700, 420, 200, 100, 0, 0, 0, 100, 1800000, '',
             gPic(81, 'GrpBadChild', 10, 10, 80, 40, null));
           const gSlide = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
             + gMix90 + gScale270 + gNested + gZero + gOwn + gFlip
             + gSp(90, 'CtrlOutside', 700, 380, 200, 100, '', '旋转对照')
-            + gBad
+            + gFlipMix + gFlipOwnRot + gFlipBoth + gFlipRot90 + gFlipOuter + gFlipScale + gBad
             + '</p:spTree></p:cSld></p:sld>';
           const gPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
           const gPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>';
@@ -9124,74 +9215,175 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           const gS0 = gParsed.slides[0] || {};
           const gS = gS0.shapes || [];
           const gRotOf = (x) => (x && 'rot' in x ? x.rot : null);
+          const gFl = (s) => (s && s.flipH ? 'H' : '') + (s && s.flipV ? 'V' : '');
           // Geometry expectations, hand-derived from the contract transform (pt, rounded to 0.01):
-          // [x, y, w, h, rot|null, kind]
+          // [x, y, w, h, rot|null, kind, flips: ''|'H'|'V'|'HV']
           const gExp = [
-            [117.5, 117.5, 100, 60, 90, 'img'],       // Grp90Pic: 90° group, centre (180,60) → (167.5,147.5)
-            [57.5, 127.5, 100, 40, 90, 'text'],       // Grp90Text
-            [152.5, 172.5, 40, 30, 90, 'fill'],       // Grp90Fill
-            [372.5, 127.5, 60, 40, 270, 'fill'],      // GrpScaledFill: 0.5× scale + 270° group
-            [396.25, 93.75, 120, 67.5, 270, 'img'],   // GrpScaledTile: tile 120×67.5, scaled 0.5×
-            [135.98, 355.98, 120, 50, 90, 'text'],    // GrpInnerText: nested 60° inside 30° → 90°
-            [95.72, 206.7, 100, 60, 75, 'img'],       // GrpOuterPic: own 45° + outer 30° → 75°
-            [400, 240, 100, 40, null, 'text'],        // GrpZeroText: rot=0 control, legacy formula exact
-            [510, 280, 90, 45, null, 'table'],        // GrpZeroTable: rot=0 control
-            [721.21, 240.78, 139.13, 80, 75, 'img'],  // GrpOwnRotPic: sx=20/23 axis scale + own 30° + group 45°
-            [720, 40, 120, 50, null, 'text'],         // GrpFlipText: group flipH ignored
-            [700, 380, 200, 100, null, 'text'],       // CtrlOutside: group-free control
+            [117.5, 117.5, 100, 60, 90, 'img', ''],       // Grp90Pic: 90° group, centre (180,60) → (167.5,147.5)
+            [57.5, 127.5, 100, 40, 90, 'text', ''],       // Grp90Text
+            [152.5, 172.5, 40, 30, 90, 'fill', ''],       // Grp90Fill
+            [372.5, 127.5, 60, 40, 270, 'fill', ''],      // GrpScaledFill: 0.5× scale + 270° group
+            [396.25, 93.75, 120, 67.5, 270, 'img', ''],   // GrpScaledTile: tile 120×67.5, scaled 0.5×
+            [135.98, 355.98, 120, 50, 90, 'text', ''],    // GrpInnerText: nested 60° inside 30° → 90°
+            [95.72, 206.7, 100, 60, 75, 'img', ''],       // GrpOuterPic: own 45° + outer 30° → 75°
+            [400, 240, 100, 40, null, 'text', ''],        // GrpZeroText: rot=0 control, legacy formula exact
+            [510, 280, 90, 45, null, 'table', ''],        // GrpZeroTable: rot=0 control
+            [721.21, 240.78, 139.13, 80, 75, 'img', ''],  // GrpOwnRotPic: sx=20/23 axis scale + own 30° + group 45°
+            [760, 40, 120, 50, null, 'text', 'H'],        // GrpFlipText: flipH group mirrors centre about (800,80)
+            [820, 95, 60, 30, null, 'img', ''],           // GrpFlipPicOwnH: group flipH XOR own flipH = no flip
+            [710, 95, 60, 30, null, 'img', 'HV'],         // GrpFlipPicOwnV: group flipH + own flipV
+            [700, 380, 200, 100, null, 'text', ''],       // CtrlOutside: group-free control
+            [150, 400, 100, 40, null, 'text', 'H'],       // GrpFlipMixText: fill/text/pic/table mirrored by flipH
+            [70, 410, 60, 40, null, 'fill', 'H'],         // GrpFlipMixFill
+            [180, 470, 80, 40, null, 'img', 'H'],         // GrpFlipMixPic
+            [50, 470, 80, 40, null, 'table', 'H'],        // GrpFlipMixTable
+            [340, 400, 100, 60, 330, 'img', 'H'],         // GrpFlipOwnRotPic: flipH group + own 30° → 330
+            [520, 420, 100, 60, 30, 'img', 'HV'],         // GrpFlipBothPic: flipH+flipV parity even → own 30° kept
+            [705, 425, 60, 30, 90, 'fill', 'H'],          // GrpFlipRot90Fill: q = C + R90·F·(p−C)
+            [588.84, 55.67, 40, 30, 330, 'text', ''],     // GrpFlipInnerText: outer flipH + inner flipH + rot30 → 330, no flips
+            [720, 158, 100, 32, null, 'img', 'H'],        // GrpFlipScalePic: non-uniform sx=0.5 sy=0.4 + flipH
           ];
-          const gRowOk = (s, e) => s && s.kind === e[5] && gRotOf(s) === e[4]
+          const gRowOk = (s, e) => s && s.kind === e[5] && gRotOf(s) === e[4] && gFl(s) === e[6]
             && Math.abs(s.x - e[0]) <= 0.031 && Math.abs(s.y - e[1]) <= 0.031
             && Math.abs(s.w - e[2]) <= 0.031 && Math.abs(s.h - e[3]) <= 0.031;
-          const gParseOk = gS.length === 12 && gS0.skipped === 1 && gS.every((s, i) => gRowOk(s, gExp[i]));
+          const gParseOk = gS.length === 23 && gS0.skipped === 1 && gS.every((s, i) => gRowOk(s, gExp[i]));
           t('clip: grpSp rotation — group xfrm scale→translate→rotate about group centre; 90°/270°+0.5× scale/nested 30°+60°/own 30°+45°/axis scale kx,ky; tile/table/text/fill/img payloads',
             gParseOk && /\u7ec4\u5185\u6587\u672c/.test(gS[1] && gS[1].text || '') && /\u5d4c\u5957\u7ec4/.test(gS[5] && gS[5].text || '')
               && !!gS[4].tile && gS[4].tile.w === 120 && gS[4].tile.h === 67.5 && gS[1].html,
-            JSON.stringify(gS.map((s) => ({ k: s.kind, x: s.x, y: s.y, w: s.w, h: s.h, r: gRotOf(s) }))).slice(0, 340));
-          t('clip: grpSp rotation — rot=0 group (scale 0.5) keeps legacy translation/scale byte-exact, group flipH ignored (no rot), invalid chExt skipped, rot omitted when 0',
-            gS.length === 12 && gS0.skipped === 1
-              && gS[7].x === 400 && gS[7].y === 240 && gS[7].w === 100 && gS[7].h === 40 && !('rot' in gS[7])
-              && gS[8].x === 510 && gS[8].y === 280 && gS[8].w === 90 && gS[8].h === 45 && !('rot' in gS[8])
-              && gS[10].x === 720 && gS[10].y === 40 && gS[10].w === 120 && gS[10].h === 50 && !('rot' in gS[10])
-              && gS[11].x === 700 && gS[11].y === 380 && gS[11].w === 200 && gS[11].h === 100 && !('rot' in gS[11])
+            JSON.stringify(gS.map((s) => ({ k: s.kind, x: s.x, y: s.y, w: s.w, h: s.h, r: gRotOf(s), f: gFl(s) }))).slice(0, 340));
+          t('clip: grpSp rotation — rot=0 no-flip group (scale 0.5) keeps legacy translation/scale byte-exact, invalid chExt skipped, rot/flip omitted when neutral',
+            gS.length === 23 && gS0.skipped === 1
+              && gS[7].x === 400 && gS[7].y === 240 && gS[7].w === 100 && gS[7].h === 40 && !('rot' in gS[7]) && !('flipH' in gS[7]) && !('flipV' in gS[7])
+              && gS[8].x === 510 && gS[8].y === 280 && gS[8].w === 90 && gS[8].h === 45 && !('rot' in gS[8]) && !('flipH' in gS[8]) && !('flipV' in gS[8])
+              && gS[13].x === 700 && gS[13].y === 380 && gS[13].w === 200 && gS[13].h === 100 && !('rot' in gS[13]) && !('flipH' in gS[13]) && !('flipV' in gS[13])
               && !gS.some((s) => 'rot' in s && !(s.rot > 0)),
-            JSON.stringify({ zero: gS[7], tbl: gS[8], flip: gS[10], ctrl: gS[11], skipped: gS0.skipped }).slice(0, 300));
+            JSON.stringify({ zero: gS[7], tbl: gS[8], ctrl: gS[13], skipped: gS0.skipped }).slice(0, 300));
+          t('clip: grpSp flip — flipH propagates to text/fill/img/table (centre mirrored about group centre); flipH+own rot30 → 330; flipH+flipV → rot kept + both flips; flipH+rot90 uses Rg·Fg order; nested double flipH + rot30 → rot 330 no flips; non-uniform scale + flip; img own flip XOR group flip',
+            gS.length === 23 && gS.every((s, i) => gRowOk(s, gExp[i]))
+              && gS[10].flipH === true && !('flipV' in gS[10]) && gS[10].x === 760 && gS[10].y === 40
+              && gS[11].x === 820 && !('flipH' in gS[11]) && !('flipV' in gS[11])
+              && gS[12].flipH === true && gS[12].flipV === true
+              && gS[14].flipH === true && gS[15].flipH === true && gS[16].flipH === true && gS[17].flipH === true
+              && gS[18].rot === 330 && gS[18].flipH === true
+              && gS[19].rot === 30 && gS[19].flipH === true && gS[19].flipV === true
+              && gS[20].rot === 90 && gS[20].flipH === true && gS[20].x === 705 && gS[20].y === 425
+              && gS[21].rot === 330 && !('flipH' in gS[21]) && !('flipV' in gS[21])
+              && gS[22].flipH === true && gS[22].w === 100 && gS[22].h === 32,
+            JSON.stringify([10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22].map((i) => ({ i, x: gS[i].x, y: gS[i].y, w: gS[i].w, h: gS[i].h, r: gRotOf(gS[i]), f: gFl(gS[i]) }))).slice(0, 420));
           const npG = liveSlides().length;
           const sidG = await pastePptxSlideAsNewSlide(gParsed, 0);
           const gBlocks = sidG ? (slideStoreBySid(sidG).blocks || []) : [];
           const gElSlide = liveSlides().find((s) => sidOf(s) === sidG);
           let gDomOk = false, gOfficeOk = false, gDomDetail = '';
-          if (gElSlide && gBlocks.length === 12) {
-            const gK = gBlocks[11].w / 200;
+          if (gElSlide && gBlocks.length === 23) {
+            const gK = gBlocks[13].w / 200;
             const gExpRot = gExp.map((e) => e[4]);
             const gRots = gBlocks.map((b) => ('rot' in b ? b.rot : null));
-            const gEl0 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[0].id}"]`);
-            const gEl4 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[4].id}"]`);
-            const gEl8 = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[8].id}"]`);
+            const gFlipsOk = gBlocks.every((b, i) => (!!b.flipH) === (gExp[i][6].includes('H')) && (!!b.flipV) === (gExp[i][6].includes('V')));
+            const gElOf = (i) => gElSlide.querySelector(`.edit-block[data-bid="${(gBlocks[i] || {}).id}"]`);
+            const gEl0 = gElOf(0), gEl4 = gElOf(4), gEl8 = gElOf(8), gEl10 = gElOf(10), gEl12 = gElOf(12), gEl20 = gElOf(20), gEl21 = gElOf(21);
             // img/fill blocks keep fixed geometry from the payload; text/table blocks auto-measure
-            // their height from rendered content, so only their rot is asserted below.
-            const gBoxIdx = [0, 2, 3, 4, 6, 9];
+            // their height from rendered content, so only their rot/flip is asserted below.
+            const gBoxIdx = [0, 2, 3, 4, 6, 9, 11, 12, 15, 16, 18, 19, 20, 22];
             const gBoxOk = gBoxIdx.every((i) => { const b = gBlocks[i]; return !!b
-              && Math.abs(b.x - Math.round(gExp[i][0] * gK)) <= 1
-              && Math.abs(b.y - Math.round(gExp[i][1] * gK)) <= 1
-              && Math.abs(b.w - Math.round(gExp[i][2] * gK)) <= 1
-              && Math.abs(b.h - Math.round(gExp[i][3] * gK)) <= 1; });
-            gDomOk = gRots.every((r, i) => r === gExpRot[i]) && gBoxOk
+              && Math.abs(b.x - Math.round(gExp[i][0] * gK)) <= 2
+              && Math.abs(b.y - Math.round(gExp[i][1] * gK)) <= 2
+              && Math.abs(b.w - Math.round(gExp[i][2] * gK)) <= 2
+              && Math.abs(b.h - Math.round(gExp[i][3] * gK)) <= 2; });
+            const gHd = (el) => el && el.querySelector(':scope > .eb-handle');
+            gDomOk = gRots.every((r, i) => r === gExpRot[i]) && gFlipsOk && gBoxOk
               && !!gEl0 && gEl0.style.transform === `translate(${gBlocks[0].x}px, ${gBlocks[0].y}px) rotate(90deg)`
               && gEl0.style.transformOrigin === '50% 50%'
               && !!gEl4 && (gEl4.style.transform || '').includes('rotate(270deg)')
               && !!gEl8 && gEl8.style.transform === `translate(${gBlocks[8].x}px, ${gBlocks[8].y}px)`
               && gEl8.style.transformOrigin === ''
-              && gEl0.querySelectorAll(':scope > .eb-rs').length === 8;
-            gDomDetail = JSON.stringify({ rots: gRots, boxOk: gBoxOk, t0: gEl0 && gEl0.style.transform }).slice(0, 300);
+              && !!gEl10 && gEl10.style.transform === `translate(${gBlocks[10].x}px, ${gBlocks[10].y}px) scaleX(-1)`
+              && gEl10.style.transformOrigin === '50% 50%' && gHd(gEl10).style.transform === 'scaleX(-1)'
+              && !/scale[XY]/.test((gEl10.querySelector(':scope > .eb-body') || {}).innerHTML || '')
+              && !/scale[XY]/.test((gEl12.querySelector(':scope > .eb-body') || {}).innerHTML || '')
+              && !!gEl12 && gEl12.style.transform === `translate(${gBlocks[12].x}px, ${gBlocks[12].y}px) scaleX(-1) scaleY(-1)`
+              && gHd(gEl12).style.transform === 'scaleX(-1) scaleY(-1)'
+              && !!gEl20 && gEl20.style.transform === `translate(${gBlocks[20].x}px, ${gBlocks[20].y}px) rotate(90deg) scaleX(-1)`
+              && gHd(gEl20).style.transform === 'scaleX(-1) rotate(-90deg)'
+              && !!gEl21 && gEl21.style.transform === `translate(${gBlocks[21].x}px, ${gBlocks[21].y}px) rotate(330deg)`
+              && gHd(gEl21).style.transform === 'rotate(-330deg)'
+              && /matrix\(-1,\s*0,\s*0,\s*1,/.test(getComputedStyle(gEl10).transform)
+              && getComputedStyle(gEl10.firstElementChild).transform === 'none'
+              && gEl0.querySelectorAll(':scope > .eb-rs').length === 8
+              && gEl10.querySelectorAll(':scope > .eb-rs').length === 8;
+            gDomDetail = JSON.stringify({ rots: gRots, flipsOk: gFlipsOk, boxOk: gBoxOk, t10: gEl10 && gEl10.style.transform, t20: gEl20 && gEl20.style.transform }).slice(0, 340);
             const gOffice = buildOfficeSlideHtml(gElSlide) || '';
-            gOfficeOk = (gOffice.match(/transform:rotate\(/g) || []).length === 8
+            gOfficeOk = (gOffice.match(/transform:rotate\(/g) || []).length === 12
               && !/rotate\(0deg\)/.test(gOffice)
               && gOffice.includes('transform:rotate(90deg);')
               && gOffice.includes('transform:rotate(270deg);')
-              && gOffice.includes('transform:rotate(75deg);');
+              && gOffice.includes('transform:rotate(75deg);')
+              && gOffice.includes('transform:rotate(330deg) scaleX(-1);')
+              && gOffice.includes('transform:rotate(90deg) scaleX(-1);')
+              && gOffice.includes('transform:rotate(30deg) scaleX(-1) scaleY(-1);')
+              && gOffice.includes('transform:scaleX(-1);transform-origin:50% 50%;')
+              && gOffice.includes('transform:scaleX(-1) scaleY(-1);transform-origin:50% 50%;')
+              && !/transform:scaleX\(-1\)[^;]*;[^"]*transform:rotate\(/.test(gOffice);
           }
-          t('clip: grpSp rotation paste — block models carry summed rot (90/270/90/75/…), x/y/w/h scaled from mapped centres; inline transform rotate; Office HTML emits 8 rotated boxes', gDomOk && gOfficeOk, gDomDetail);
+          t('clip: grpSp rot+flip paste — block models carry summed rot + flipH/flipV; outer transform translate/rotate/scaleX/scaleY (inner content never scaled); handle gains D·R(-rot); Office HTML emits 12 rotate boxes and flip-only scale boxes', gDomOk && gOfficeOk, gDomDetail);
+          // --- flipped-block resize: anchors stay fixed, flip preserved, undo/redo one step ---
+          let gResOk = false, gResDetail = '';
+          if (gElSlide && gBlocks.length === 23) {
+            const gPe = (type, x, y, pid) => new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, pointerId: pid, altKey: true });
+            const gDragHandle = (i, side, dx, dy, pid) => {
+              const el = gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[i].id}"]`);
+              const rs = el && el.querySelector(`:scope > .eb-rs-${side}`);
+              if (!rs) return false;
+              const r = rs.getBoundingClientRect();
+              const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+              rs.dispatchEvent(gPe('pointerdown', cx, cy, pid));
+              window.dispatchEvent(gPe('pointermove', cx + dx, cy + dy, pid));
+              window.dispatchEvent(gPe('pointerup', cx + dx, cy + dy, pid));
+              return true;
+            };
+            const rA = JSON.parse(JSON.stringify(gBlocks[16]));   // img flipH only (non-rotated)
+            const rB = JSON.parse(JSON.stringify(gBlocks[20]));   // fill rot90 + flipH
+            const gSc = slideLocalScale(gElSlide) || 1;
+            const gDl = Math.round(15 / gSc);   // 15 client px → slide-local px
+            const okA0 = gDragHandle(16, 'e', 15, 0, 71); saveNow();
+            const okA = okA0 && gBlocks[16].flipH === true && !gBlocks[16].flipV
+              && Math.abs(gBlocks[16].w - (rA.w - gDl)) <= 1 && gBlocks[16].h === rA.h
+              && Math.abs(gBlocks[16].x - (rA.x + gDl)) <= 1 && gBlocks[16].y === rA.y
+              && (gBlocks[16].x + gBlocks[16].w) === (rA.x + rA.w);          // box-east (visual opposite) fixed
+            // rB: rot 90 + flipH → drag the east handle along its local +x world direction (R90·(1,0) = (0,1))
+            const okB0 = gDragHandle(20, 'e', 0, 15, 72); saveNow();
+            const bTh = 90 * Math.PI / 180, bCo = Math.cos(bTh), bSi = Math.sin(bTh), bFx = -1;
+            const bRw = Math.round(rB.w + bFx * 1 * gDl), bRh = rB.h;
+            const bc0x = rB.x + rB.w / 2, bc0y = rB.y + rB.h / 2;
+            const ba0x = -rB.w / 2, ba0y = 0;
+            const bawx = bc0x + bCo * (bFx * ba0x) - bSi * (0), bawy = bc0y + bSi * (bFx * ba0x) + bCo * 0;
+            const ba1x = -bRw / 2, ba1y = 0;
+            const bncx = bawx - (bCo * (bFx * ba1x) - bSi * 0), bncy = bawy - (bSi * (bFx * ba1x) + bCo * 0);
+            const bX = Math.round(bncx - bRw / 2), bY = Math.round(bncy - bRh / 2);
+            const okB = okB0 && gBlocks[20].rot === 90 && gBlocks[20].flipH === true && gBlocks[20].w === bRw && gBlocks[20].h === bRh
+              && gBlocks[20].x === bX && gBlocks[20].y === bY
+              && /rotate\(90deg\) scaleX\(-1\)/.test((gElSlide.querySelector(`.edit-block[data-bid="${gBlocks[20].id}"]`) || {}).style.transform || '');
+            // undo/redo can rebuild slide nodes: resolve models by id from the store each time
+            const gNow = (id) => ((slideStoreBySid(sidG).blocks || []).find((b) => b.id === id) || {});
+            undo();
+            const u1a = gNow(rA.id), u1b = gNow(rB.id);
+            const okU1 = liveSlides().length === npG + 1
+              && Math.abs(u1a.w - (rA.w - gDl)) <= 1 && Math.abs(u1a.x - (rA.x + gDl)) <= 1 && u1a.flipH === true
+              && u1b.w === rB.w && u1b.x === rB.x && u1b.y === rB.y && u1b.rot === 90 && u1b.flipH === true;
+            undo();
+            const u2a = gNow(rA.id), u2b = gNow(rB.id);
+            const okU2 = liveSlides().length === npG + 1
+              && u2a.w === rA.w && u2a.x === rA.x && u2a.y === rA.y && u2a.flipH === true && !u2a.flipV
+              && u2b.w === rB.w && u2b.x === rB.x && u2b.y === rB.y && u2b.h === rB.h && u2b.rot === 90 && u2b.flipH === true;
+            redo(); redo();
+            const r2a = gNow(rA.id), r2b = gNow(rB.id);
+            const okR1 = Math.abs(r2a.w - (rA.w - gDl)) <= 1 && Math.abs(r2a.x - (rA.x + gDl)) <= 1 && r2a.flipH === true
+              && r2b.w === bRw && r2b.x === bX && r2b.y === bY && r2b.rot === 90 && r2b.flipH === true
+              && /rotate\(90deg\) scaleX\(-1\)/.test((gElSlide.querySelector(`.edit-block[data-bid="${rB.id}"]`) || {}).style.transform || '');
+            gResOk = okA && okB && okU1 && okR1 && okU2;
+            gResDetail = JSON.stringify({ okA, okB, okU1, okR1, okU2, gSc, gDl, a16: [gBlocks[16].x, gBlocks[16].y, gBlocks[16].w, gBlocks[16].h], rA: [rA.x, rA.y, rA.w, rA.h], b20: [gBlocks[20].x, gBlocks[20].y, gBlocks[20].w, gBlocks[20].h], expB: [bX, bY, bRw, bRh], u1a: [u1a.x, u1a.y, u1a.w], u2a: [u2a.x, u2a.w], r2b: [r2b.x, r2b.w], pages: liveSlides().length, npG }).slice(0, 560);
+          }
+          t('clip: flipped-block resize — non-rot flipH east handle reverses width delta with opposite box edge fixed (flip kept); rot90+flipH projects pointer onto local axis and anchors the flipped opposite edge; undo/redo one step restores/removes flip-kept geometry', gResOk, gResDetail);
           let gGuard = 0;
           while (liveSlides().length > npG && gGuard++ < 12) undo();
           t('clip: grpSp rotation — undo rolls back the pasted group fixture page', liveSlides().length === npG, `pages=${liveSlides().length}`);

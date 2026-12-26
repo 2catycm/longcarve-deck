@@ -215,8 +215,9 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `opacity=clamp(amt/100000,0,1)`，仅 <0.999 时写入。普通图/文本/表格不带这些字段。渲染：无变换时保持
   原单 `<img … object-fit:contain …>` markup 不变；有变换时外包 `position:relative;width:100%;height:100%;
   overflow:hidden` div，裁剪按 `vw=1-l-r`、`vh=1-t-b` 拉伸填满（img `position:absolute; width:(100/vw)%;
-  height:(100/vh)%; left:-(l/vw*100)%; top:-(t/vh*100)%`，3 位小数），flip 用 wrapper 的 `transform:scaleX(-1)` /
-  `scaleY(-1)`（同时 `scaleX(-1) scaleY(-1)`），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
+  height:(100/vh)%; left:-(l/vw*100)%; top:-(t/vh*100)%`，3 位小数），flip **不写进** wrapper/img（内层无 scale，`a:tile@flip` 的 pattern 内部镜像仍保留），改由 block model
+  可选布尔 `flipH/flipV` 与外层 `.edit-block` transform `scaleX(-1)` / `scaleY(-1)` 统一施加（单一来源；
+  裁剪后的可见框同样随外层翻转），opacity 写在 img 上，块仍为 fixedH 固定 w/h。
   **p:sp 图片填充与预设几何**：共用 `a:blipFill` 解析（`a:stretch` 支持且优先；仅 tile-only 走 `a:tile` 平铺，
   见下）；`p:sp` 无文字且有有效图片填充（stretch 或 tile）→ `kind:'img'`（同带 src/crop/flipH/flipV/opacity + geom，
   tile 时另带 `tile`；blipFill 优先于 solidFill），有文字仍走 text 路径（忽略 blipFill/tile）。
@@ -229,7 +230,7 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   无 crop 为 1），w/h≤0 → unsupported；成功返回 `{src, crop?, opacity, tile:{sx,sy,tx,ty,algn,w,h,nw,nh, flip?}}`
   （无 crop 不写 crop，`flip==='none'` 不写 flip），`p:pic`/无文字 `p:sp` 的 img 输出把 `tile` 附在 payload 末尾。
   渲染（`kind:'img'` 且 `tile.w>0 && tile.h>0`）：wrapper `position:relative;width:100%;height:100%;overflow:hidden;
-  display:block;` + 既有 flipH/flipV transform + geom CSS，fixedH；内部 `<svg class="lc-tile" width="100%" height="100%"
+  display:block;` + geom CSS（不含 flip transform；flip 由 `.edit-block` 外层统一施加），fixedH；内部 `<svg class="lc-tile" width="100%" height="100%"
   viewBox="0 0 p.w p.h" preserveAspectRatio="none" style="width:100%;height:100%;display:block;[opacity:…]">`，
   `<defs><pattern id="lctpN" patternUnits="userSpaceOnUse" width=cellW height=cellH x=originX y=originY>`（id 模块级
   递增唯一）放 tile 图像，末尾 `<rect width="100%" height="100%" fill="url(#lctpN)"/>`；对齐 `ax(l/tl/bl=0,ctr=0.5,
@@ -256,35 +257,51 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   solidFill 优先级与旧 markup 不变。未做：图片填充+文字叠加（tile+文字仍走 text）、`a:tile`
   平铺尺寸按 96dpi 自然像素口径估算、`a:tile` 不可解码/未知格式回退（unsupported）、外链图片、gradFill
   alpha/径向精确渲染、未列预设（按矩形）。
-  **`a:xfrm@rot` 形状旋转**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针）→ `lcNormRotDeg`（`%360` 到
-  `[0,360)`，round2，非法/缺省/0/整圈 → 0）；`p:sp`（text / img 含 tile / fill）、`p:pic`、
-  `p:graphicFrame`(table) payload 仅 `rot>0` 时带 `rot:<deg>`（未旋转不带该键、旧 markup 不变）；
-  `grpSp` 组旋转传播：`lcPptxGroupTransform(tf, gxf)` 合成子坐标→slide EMU 仿射：
-  `sx=w/chW, sy=h/chH, kx=tf.kx*sx, ky=tf.ky*sy, tx=x−chX*sx, ty=y−chY*sy`，再绕组中心
-  `(x+w/2, y+h/2)` 顺时针旋转组 `rot`（屏幕 y 向下：`(dx,dy)→(dx cosθ−dy sinθ, dx sinθ+dy cosθ)`）；
-  祖先组缩放/平移/旋转继续复合，嵌套 `p:grpSp` 递归（内组 off/ext 在外组子坐标空间）。仅当整条祖先链
-  无旋转（`tf.pure`）且组 `rot` 为 0 时走旧平移/缩放公式（逐字节一致，不能用归一化后 rot=0 判定）。
-  `lcPptxPlaceXfrm(xf, tf)` 把子形状中心经完整链映射到 slide EMU，有效 `rot=lcNormRotDeg(tf.rot+xf.rot)`
-  （仅非 0 写 payload `rot`），`w=(xf.w*kx)/12700, h=(xf.h*ky)/12700`，payload `x,y`=映射中心−未旋转半宽高
-  （round2）；`p:sp` text/fill/img+tile、`p:pic`、`p:graphicFrame` table 共用。边界：祖先组非等比缩放且
-  子形状自身带旋转时精确仿射会剪切为平行四边形，block 模型无法表示，按轴因子缩放宽高 + 角度相加近似
-  （不实现剪切）；组自身 `flipH/flipV` 本轮不实现（忽略），组内子形状自身 flip 照旧；组 `a:xfrm` 无效
-  （w/h/chW/chH 非正或缺 chOff/chExt）照旧跳过子形状。`pasteShapeListAsNewSlide` 把 `rot` 写入 free
-  block model（可选 `rot`，度，顺时针） → 所有 `.edit-block` transform 写点（`renderBlock` / `attachDrag` /
-  `attachResize` / `paintArranged` / `applyMoveBaseScreen` / `placeModelAtScreen` / `setBlockGeom` / 贴图）
-  统一走 `lcApplyBlockTransform`：`translate(xpx, ypx) rotate(<rot>deg)`（无 rot 时与旧字符串逐字节一致），
-  旋转块写 inline `transform-origin:50% 50%`（无 rot 不放该属性）；`lcSyncBlockHandle` 让 `.eb-handle`
-  label 反旋转 `rotate(-<rot>deg)`。`placeModelAtScreen` 宽度校准用未旋转布局宽（`offsetWidth*slideLocalScale`），
-  中心定位=AABB 中心、`byTopLeft`=AABB 左上角；`measureTranslateJac` 带 `rotate(<rot>deg)` 后缀。
-  拖拽 scale = `slideLocalScale(slide)`；`lcBlockRot(model.rot)` 非 0 时跳过 `computeSnap`/辅助线。
-  缩放（旋转块）：`du=cos·dx+sin·dy`、`dv=-sin·dx+cos·dy` 按 `east/west/north/south` 改写 w/h 并
-  `min` clamp（lockAspect 同旧），取锚点局部 `(-hx*w0/2, -hy*h0/2)` 世界坐标不变，反算新中心
-  `C=A-R·A_local'`；θ=0 与旧公式等价。缩放手势的 `pointermove`/`pointerup`/`pointercancel`
-  在 pointerdown 时临时挂到 `window`（capture，按 pointerId 过滤，end 时移除；`setPointerCapture`
-  仅 best-effort）：capture 失败或中途丢失时 resize 仍跟随指针，且不重复触发/保存。`buildOfficeSlideHtml` free block 带 `rot`：按未旋转布局尺寸
-  （`offsetWidth*slideLocalScale`）+ AABB 中心输出绝对盒，带 `transform:rotate(<deg>deg);
-  transform-origin:50% 50%;`，字号系数用 `slideLocalScale`；未旋转块输出旧格式不变。未做：`grpSp` 组自身 flipH/flipV（忽略）、祖先组非等比缩放+子形状自身旋转的剪切（按轴因子缩放宽高+角度相加近似）、
-  旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
+  **`a:xfrm@rot` 形状旋转与 `p:grpSp` 组旋转/翻转传播**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针，→
+  `lcNormRotDeg`：`%360` 到 `[0,360)`，round2，非法/缺省/0/整圈→0）与 `flipH/flipV`（布尔）；`p:sp`（text /
+  img 含 tile / fill）、`p:pic`、`p:graphicFrame`(table) payload 仅 `rot>0` 写 `rot`、仅 true 写
+  `flipH/flipV`（未旋转未翻转不带键，旧 markup 不变）。**组变换几何**：`lcPptxGroupTransform(tf,gxf)` 合成
+  子坐标→slide EMU 仿射：`fx=gxf.flipH?-1:1, fy=gxf.flipV?-1:1`，`sx=w/chW, sy=h/chH, tx=x−chX·sx,
+  ty=y−chY·sy, C=(x+w/2,y+h/2)`；`q = C + R(gxf.rot)·F·(S·p+Tg−C)`（先缩放/平移→绕组中心翻转 F→绕组中心
+  顺时针旋转；组矩阵 `G=Rg·F·S`：`sx'=fx·sx, sy'=fy·sy, ga=co·sx', gb=si·sx', gc=−si·sy', gd=co·sy',
+  ge=cx+co·fx·(tx−cx)−si·fy·(ty−cy), gf=cy+si·fx·(tx−cx)+co·fy·(ty−cy)`）；祖先复合 `M=A∘G`，嵌套
+  `p:grpSp` 递归（内组 off/ext 在外组子坐标空间）。`tf` 维护祖先组净旋转 `rot`（归一化 [0,360)）与净翻转
+  `flipH/flipV`（初始 0/false/false）；新组朝向 `O_new=O_tf·R(grot)·D(gflip)`：`sign=(tf.flipH XOR
+  tf.flipV)?−1:1`、`rot_new=lcNormRotDeg(tf.rot+sign·gxf.rot)`、`flipH_new=tf.flipH XOR gxf.flipH`、
+  `flipV_new=tf.flipV XOR gxf.flipV`。仅当祖先链无旋转无翻转（`tf.pure`）且本组 `rot=0`、`flipH/flipV` 均
+  false 时走旧 `dx+x·kx` / `dy+y·ky` 快路径（rot=0 无翻转组 payload 逐字节一致，不能用归一化 rot 判定）；
+  任何翻转使 `pure=false` 走矩阵路径。`lcPptxPlaceXfrm(xf,tf)`：有效 `rot=lcNormRotDeg(tf.rot+signTf·xf.rot)`
+  （`signTf=(tf.flipH XOR tf.flipV)?−1:1`）、净翻转 `fH=tf.flipH XOR xf.flipH`、`fV=tf.flipV XOR xf.flipV`；
+  宽高仍按正轴因子 `w=xf.w·kx/12700, h=xf.h·ky/12700`；中心经矩阵（或 pure 快路径）映射后
+  `x=centerX−w/2, y=centerY−h/2`（round2）；返回 `{x,y,w,h,rot,flipH,flipV}`，payload 仅非 0 写 `rot`、仅
+  true 写 `flipH/flipV`。组翻转传播到所有子类型：`p:sp` text / fill(solid+gradient) / img（stretch 与 tile）/
+  `p:pic` / `p:graphicFrame` table；`p:sp`、`p:pic`、`graphicFrame` 全部改用 `pg` 的 flip/rot。语义验证：
+  组 flipH 子中心绕组中心水平镜像；子自身 rot=30 在 flipH 组→有效 rot 330；flipH+flipV parity 偶→子 rot
+  保持 30 且两 flip 均 true；flipH+rot90 按 `Rg·Fg` 顺序；嵌套外层 flipH+内层 flipH+内层 rot30→rot 330
+  无 flip（`D(H)R(30)D(H)=R(−30)`）；图片自身 flip XOR 组 flip。边界：祖先组非等比缩放+子形状自身旋转的
+  剪切按轴因子缩放宽高+角度相加近似；组内文字字号不随组缩放；组 `a:xfrm` 无效（w/h/chW/chH 非正或缺
+  chOff/chExt）整组跳过。**block 模型与渲染/编辑**：`pasteShapeListAsNewSlide` 对所有 kind 把 payload 的
+  `rot`（可选）与 `flipH/flipV`（可选布尔，true 才写）写入 free block model。统一块变换
+  `lcBlockTransform(model)` = `translate(xpx, ypx)` + 可选 `rotate(<rot>deg)` + 可选 `scaleX(-1)` + 可选
+  `scaleY(-1)`（顺序 rotate→scaleX→scaleY，CSS 右到左即 `R(rot)·D(flips)`；无 rot 无 flip 时保持旧
+  `translate(xpx, ypx)` 一字不变）；`lcBlockTransformSuffix`/`lcApplyBlockTransform` 同步，rot 或 flip 时写
+  inline `transform-origin:50% 50%`。**图片翻转单一来源**：img 的 `flipH/flipV` 不再写 inner wrapper/content
+  的 `scaleX/scaleY`（stretch/crop 与 tile 路径都去掉，仅 `a:tile@flip` 内部 pattern flip 保留），统一由
+  `.edit-block` 外层 transform 施加；所有写 transform 的站点（renderBlock / drag / resize / align / distribute /
+  nudge / setBlockGeom / placeModelAtScreen 等）保留 flip；`collectSelectionClipboardPayload` 深拷贝 model 自动
+  保留（对象复制粘贴/duplicate/undo-redo/重载/Office HTML 同一事实来源）。`.eb-handle` 反向补偿 `D·R(−rot)`：
+  `transform:scaleX(fx) scaleY(fy) rotate(-<rot>deg)`（按需省略；无 flip 保持旧 `rotate(-<rot>deg)` 字符串，
+  无 rot 无 flip 清空）；`.eb-rs` 对称无需反向。缩放：非旋转 flip 块按视觉边交换 E/W、N/S（flipH 交换 E/W、
+  flipV 交换 N/S，拖视觉边增缩、对边固定；磁吸按实际移动的盒边映射并仍启用）；旋转/翻转块
+  `du=cos·dx+sin·dy`、`dv=−sin·dx+cos·dy` 后按 `rw=baseW+fx·hx·du`、`rh=baseH+fy·hy·dv` 改宽高（min
+  clamp/lockAspect 同旧），以翻转后的局部对边/对角世界锚点 `aw=c0+R(rot)·D(f)·a0` 不动反算新中心
+  `C'=aw−R(rot)·D(f)·a1`；旋转块禁磁吸。拖拽 translate 最外层 1:1；drag scale=`slideLocalScale(slide)`。
+  缩放手势 pointermove/pointerup/pointercancel 在 pointerdown 临时挂 window capture 并按 pointerId 过滤。
+  `buildOfficeSlideHtml` free-block 分支：有 rot 或 flip 时按未旋转布局尺寸（`offsetWidth*slideLocalScale`）+
+  AABB 中心（flip 不改 AABB）输出绝对盒，写
+  `transform:[rotate(<deg>deg)] [scaleX(-1)] [scaleY(-1)];transform-origin:50% 50%;`（按需省略），字号系数
+  用 `slideLocalScale`；无 rot 无 flip 输出旧 markup 一字不变。未做/边界：flip 块内 inline 文本编辑可进入但
+  镜像显示；祖先组非等比缩放+子旋转剪切近似、组内文字字号不缩放；旋转块磁吸、旋转块对齐/分布（按 AABB 像素盒）。
 - **静态装饰不参与对象级操作**：`.thu-pagenum`（及 `[data-lc-static]`）保留 eid 编号不变，
   但不得被对象级选中/编辑/拖动/框选/全选/循环选择/复制（`selectAuthored` 返回 false 且不改已有
   选择，`beginTextEdit` 不设 contenteditable，pointerdown/dblclick 视同空白，选择/框选候选与
@@ -314,13 +331,13 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   贴单页→undo→插入全部→undo→坏文件诊断）；`tools/chooser_probe.json`（普通选择器 + PPTX 选择器的
   焦点/Enter/数字/Esc/select 聚焦不粘贴/防叠 + `.thu-pagenum` 点击选择清除与整页保留）；
   `tools/pptx_geom_probe.json`（`tests/fixtures/clip_geom_fixture.pptx`，由 `tests/make_pptx_geom_fixture.py` 生成：
-  裁剪/翻转/透明/普通/非法裁剪图 + 文本的解析字段、DOM 计算几何、未裁剪 markup 不变、undo）；
+  裁剪/翻转/透明/普通/非法裁剪图 + 文本的解析字段、DOM 计算几何（翻转断言在 block model/外层 `.edit-block` computed transform，内层 img transform none）、未裁剪 markup 不变、undo）；
   `tools/pptx_fill_probe.json`（`tests/fixtures/clip_fill_fixture.pptx`，由 `tests/make_pptx_fill_fixture.py` 生成：
   roundRect/ellipse pic、p:sp blipFill+crop/flip/alphaModFix+roundRect、solidFill ellipse/rect/roundRect clamp、
   tile-only pic / sp → tile img（带 tile，无 solidFill 回退）、旧 img markup 不变、border-radius 百分比与 50%、
-  计算样式、画布内、undo）；
+  翻转由 block flip + 外层 transform 断言（内层无 scale）、计算样式、画布内、undo）；
   `tools/pptx_tile_probe.json`（`tests/fixtures/clip_tile_fixture.pptx`，由 `tests/make_pptx_tile_fixture.py` 生成：
-  sx/sy 缩放与 clamp、tx/ty 偏移（含负值）、algn tl/ctr/br/t/bl、flip none/x/y/xy 的 pattern cell/图像数/镜像 transform、
+  sx/sy 缩放与 clamp、tx/ty 偏移（含负值）、algn tl/ctr/br/t/bl、`a:tile@flip` none/x/y/xy 的 pattern cell/图像数/内部镜像 transform（与 block 级 flip 独立）、
   p:pic tile、无文字 p:sp tile、p:sp 有文字仍 text、tile+stretch 走 stretch、tile+srcRect crop+alphaModFix+roundRect、
   非等比 sx/sy、tile 胜过 solidFill、非法属性默认值、pattern id 唯一、DOM 计算样式（display/opacity/transform/clipPath）、
   画布内、单步 undo）；
@@ -331,9 +348,12 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   setBlockGeom 保 rot、undo/redo、画布内、撤销贴页）；
   `tools/pptx_grp_probe.json`（`tests/fixtures/clip_grp_fixture.pptx`，由 `tests/make_pptx_grp_fixture.py` 生成：
   90° 组 text/fill/img、0.5× 缩放+270° 组 fill/tile、嵌套两级组 30°+60°（子自带 45°）、非等比轴缩放+子自带旋转、
-  rot=0 组 text/table 对照（旧公式逐字节）、组 flipH 忽略、非法 chExt 跳过、组外对照的解析坐标/rot/宽高，
-  paste 后 model rot 与 x/y/w/h、inline/computed transform 与 handle 反旋转、Office HTML rotate 计数、
-  90° 读块拖动、画布内、撤销贴页）；
+  rot=0 无翻转组 text/table 对照（旧公式逐字节）、组 flipH 传播 text/fill/img/table（中心镜像 + flip 字段）、
+  flipH+子 rot30→330、flipH+flipV→rot 保持+双 flip、flipH+rot90 顺序、嵌套双 flipH+rot30→rot330 无 flip、
+  flip+非等比缩放、图片自身 flip XOR 组 flip、非法 chExt 跳过、组外对照的解析坐标/rot/flip/宽高；
+  paste 后 model rot/flip 与 x/y/w/h、外层 inline/computed transform（translate+rotate+scaleX/scaleY 顺序）、
+  内层无 scale、handle `D·R(-rot)` 补偿、Office HTML 12 个 rotate 盒与 flip-only scale 盒（transform-origin:50% 50%）、
+  rot90+flipH 读块拖动保持 flip 与 1:1 位移、画布内、撤销贴页）；
   `tools/pptx_grad_geom_probe.json`（`tests/fixtures/clip_grad_geom_fixture.pptx`，由 `tests/make_pptx_grad_geom_fixture.py` 生成：
   16 预设 clip-path、flowChartDecision/Terminator、hexagon pic、gradFill 倒序色标/角度 90°·270°·0°/schemeClr/单色标/
   透明色标跳过/径向近似、渐变底文本/纯色底文本/普通文本、solidFill 优先、rect 对照、渐变+roundRect/triangle、
