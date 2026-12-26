@@ -6605,7 +6605,10 @@ function lcPortableRelStyle(el, cs, ctx, outTag, skipEffects) {
   if (Math.abs(lh - (ctx.parentLineHeight || 1.28)) > 0.04) decls.push('line-height:' + lcPortableNum(lh, 3));
   if (ws !== ctx.parentWhiteSpace && ws !== 'normal') decls.push('white-space:' + ws);
   if (td !== 'none' && td !== ctx.parentTextDecoration) decls.push('text-decoration:' + td);
-  const bg = lcPortableBgFromStyle(cs);
+  // TABLE roots never inline theme chrome (background/margin/padding/border/radius/overflow/
+  // box-shadow); cells + shape.fx carry authored cell styling and root effects instead.
+  const isTableRoot = el.tagName === 'TABLE';
+  const bg = isTableRoot ? '' : lcPortableBgFromStyle(cs);
   if (bg) decls.push('background:' + bg);
   const va = cs.verticalAlign || '';
   if (va && va !== 'baseline' && va !== 'normal') {
@@ -6655,7 +6658,8 @@ function lcPortableRelStyle(el, cs, ctx, outTag, skipEffects) {
   if (el.tagName === 'UL' || el.tagName === 'OL' || el.tagName === 'LI') {
     if (cs.listStyleType) decls.push('list-style-type:' + cs.listStyleType);
   }
-  decls.push(...lcPortableEffectDecls(cs, ctx && ctx.parentCs, fs, skipEffects));
+  const fxDecls = lcPortableEffectDecls(cs, ctx && ctx.parentCs, fs, skipEffects);
+  decls.push(...(isTableRoot ? fxDecls.filter((d) => !d.startsWith('box-shadow:')) : fxDecls));
   return decls;
 }
 function lcPortableAttr(s) {
@@ -6775,6 +6779,9 @@ function lcPortableTableHtml(tbl, rootFs) {
       const decls = [];
       const ratio = cfs / tableFs;
       if (Math.abs(ratio - 1) > 0.015) decls.push('font-size:' + lcPortableNum(ratio, 3) + 'em');
+      const cff = cssFontFamily(ccs.fontFamily || '');
+      const tff = cssFontFamily(tcs.fontFamily || '');
+      if (cff && cff !== tff) decls.push('font-family:' + cff);
       if (ccs.fontWeight) decls.push('font-weight:' + ccs.fontWeight);
       if (ccs.fontStyle && ccs.fontStyle !== 'normal') decls.push('font-style:' + ccs.fontStyle);
       if (ccs.color) decls.push('color:' + ccs.color);
@@ -6807,6 +6814,29 @@ function lcPortableTableHtml(tbl, rootFs) {
   const tableHtml = `<table style="border-collapse:collapse;width:100%;table-layout:fixed;font-size:1em;line-height:${lcPortableNum(lh, 3)};">${colgroup}${rows.join('')}</table>`;
   const tctx = lcPortableCtxFor(tbl, tcs, tableFs);
   return lcPortablePseudoHtml(tbl, '::before', tcs, tctx, true) + tableHtml + lcPortablePseudoHtml(tbl, '::after', tcs, tctx, true);
+}
+// Free-block body whose subject is a single table: body -> optional wrapper div -> one TABLE,
+// or body first-level one TABLE (optional materialized table pseudo SPAN siblings); no parallel text.
+function lcPortableFreeBlockTable(body) {
+  if (!body || body.nodeType !== 1) return null;
+  const skip = (c) => /^(?:SCRIPT|STYLE|LINK|META|BR|HR|NOSCRIPT)$/i.test(c.tagName);
+  const hasDirectText = (container) => Array.from(container.childNodes || []).some((n) => n.nodeType === 3 && (n.textContent || '').trim());
+  const directTable = (container) => {
+    if (hasDirectText(container)) return null;
+    const elems = Array.from(container.children || []).filter((c) => !skip(c));
+    if (!elems.length) return null;
+    const tables = elems.filter((c) => c.tagName === 'TABLE');
+    if (tables.length !== 1 || !elems.every((c) => c.tagName === 'TABLE' || c.tagName === 'SPAN')) return null;
+    return tables[0];
+  };
+  const t0 = directTable(body);
+  if (t0) return { table: t0, wrapper: null };
+  if (hasDirectText(body)) return null;
+  const elems = Array.from(body.children || []).filter((c) => !skip(c));
+  if (elems.length !== 1 || elems[0].tagName !== 'DIV') return null;
+  const wrap = elems[0];
+  const tw = directTable(wrap);
+  return tw ? { table: tw, wrapper: wrap } : null;
 }
 function lcPortableAtomHtml(el, cs, fsPx) {
   const ctx = lcPortableCtxFor(el, cs, fsPx);
@@ -7058,6 +7088,50 @@ function buildPortableSlideSnapshot(slide) {
           const sh = { kind: 'fill', ...nr, ...tf, bg: fbg, fixedH: true };
           if (fgeom) sh.geom = fgeom;
           const fx = lcPortableRootFx(fcs, blockPageScale);
+          if (fx) sh.fx = fx;
+          shapes.push(sh);
+          return;
+        }
+      }
+    }
+    // A normalized table free block (cross-theme paste `kind:'table'` becomes an html block
+    // wrapping a normalized table) must re-copy as a table shape, not degrade to kind:'text'
+    // and inline the target theme's table chrome. Snapshot the table with lcPortableTableHtml
+    // (root chrome stripped) and keep wrapper root fx on the shape.
+    const fbTable = lcPortableFreeBlockTable(body);
+    if (fbTable) {
+      const tblEl = fbTable.table;
+      let tcs = null;
+      try { tcs = getComputedStyle(tblEl); } catch (_) {}
+      if (tcs && tcs.display !== 'none') {
+        const tableFs = parseFloat(tcs.fontSize) || 20;
+        const lhRaw = parseFloat(tcs.lineHeight);
+        const lh = (isFinite(lhRaw) && lhRaw > 0) ? lhRaw / tableFs : 1.3;
+        const container = fbTable.wrapper || body;
+        let containerCs = tcs;
+        if (fbTable.wrapper) { try { containerCs = getComputedStyle(fbTable.wrapper) || tcs; } catch (_) {} }
+        let html = lcPortableTableHtml(tblEl, tableFs);
+        if (html) {
+          // Table root ::before/::after materialized on the previous paste live as sibling SPANs
+          // around the table (the target theme has no matching pseudo CSS anymore); keep them.
+          const kids = Array.from(container.children || []);
+          const ti = kids.indexOf(tblEl);
+          const beforeSpans = kids.slice(0, ti).filter((c) => c.tagName === 'SPAN');
+          const afterSpans = kids.slice(ti + 1).filter((c) => c.tagName === 'SPAN');
+          if (beforeSpans.length || afterSpans.length) {
+            const pctx = lcPortableCtxFor(container, containerCs, parseFloat(containerCs.fontSize) || tableFs);
+            pctx.parentEl = container;
+            html = beforeSpans.map((sp) => lcPortableSerializeElement(sp, pctx)).join('') + html
+              + afterSpans.map((sp) => lcPortableSerializeElement(sp, pctx)).join('');
+          }
+          const sh = {
+            kind: 'table', ...nr, ...tf, html,
+            text: (tblEl.innerText || tblEl.textContent || '').trim(),
+            fsPt: +(tableFs * blockScale * kx).toFixed(2),
+            fontFamily: cssFontFamily(tcs.fontFamily || ''),
+            lineHeight: +lcPortableNum(lh, 3), fixedH: true,
+          };
+          const fx = lcPortableRootFx(containerCs, blockPageScale);
           if (fx) sh.fx = fx;
           shapes.push(sh);
           return;
@@ -12438,6 +12512,17 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             if (!a.length || a.length !== b.length) return false;
             return a.every((v, i) => cteNear(b[i], v * k, Math.max(0.3, Math.abs(v * k) * (tol || 0.22))));
           };
+          const cteNoTableChrome = (st) => {
+            const x = ';' + String(st || '').toLowerCase().replace(/\s+/g, '');
+            return !(/(?:^|;)background(?:-|:)/.test(x) || /(?:^|;)margin(?:-|:)/.test(x) || /(?:^|;)padding(?:-|:)/.test(x)
+              || /(?:^|;)border-(?:top|right|bottom|left|width|style|color|radius)(?:-|:)/.test(x) || /(?:^|;)border:/.test(x)
+              || /(?:^|;)overflow(?:-|:)/.test(x) || /(?:^|;)box-shadow:/.test(x));
+          };
+          const cteTableRootStyle = (html) => {
+            const d = document.createElement('div'); d.innerHTML = String(html || '');
+            const t = d.querySelector('table');
+            return t ? String(t.getAttribute('style') || '') : 'MISSING';
+          };
           const ctePseudoStyle = document.createElement('style');
           ctePseudoStyle.textContent = '.slide .cte-root::before{content:"\\201C";color:rgb(160, 40, 20);font-size:1.2em;margin-right:.1em;padding:0 .05em;border-right:1px solid rgb(90, 20, 20);}'
             + '.slide .cte-root::after{content:"ABS_SKIP";position:absolute;left:0;}'
@@ -12624,13 +12709,14 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           // Recopy the pasted page and paste across themes again; verify effects + pseudo survive and two undos restore baseline.
           let cteRecOk = false, cteRecDbg = {};
           let cteRecSpanOk = false, cteRecCellScaleOk = false, cteRecSpanDbg = {}, cteRecCellDbg = {};
+          let cteHop3Ok = false, cteHop3Dbg = {};
           try {
             const cteRecIdx = liveSlides().findIndex((x) => sidOf(x) === cteNewSid);
             const cteP2 = cteRecIdx >= 0 ? buildCopiedSlidePayload(cteRecIdx) : null;
             const cteP2Shapes = cteP2 && cteP2.portable && cteP2.portable.shapes || [];
             const cteP2Root = cteP2Shapes.find((x) => x.kind === 'text' && (x.text || '').includes('根文字')) || {};
-            const cteP2Table = cteP2Shapes.find((x) => x.kind === 'table' && (x.html || '').includes('单元格甲'))
-              || cteP2Shapes.find((x) => String(x.html || '').includes('单元格甲') || String(x.text || '').includes('单元格甲')) || {};
+            const cteP2Table = cteP2Shapes.find((x) => x.kind === 'table' && (x.html || '').includes('单元格甲')) || {};
+            const cteP2TableRootStyle = cteTableRootStyle(cteP2Table.html);
             const cteP2Fill = cteP2Shapes.find((x) => x.kind === 'fill' && /80,\s*30,\s*140/.test(x.bg || '')) || {};
             const cteP2Img = cteP2Shapes.find((x) => x.kind === 'img' && /^data:image\/png;base64,/.test(x.src || '')) || {};
             const cteP2Free = cteP2Shapes.find((x) => x.kind === 'text' && (x.text || '').includes('自由块文字')) || {};
@@ -12669,6 +12755,8 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && cteNear(cteP2Root.fx && cteP2Root.fx.opacity, 0.8, 0.04) && /rgb\(200,\s*10,\s*20\)/.test((cteP2Root.fx && cteP2Root.fx.textShadow) || '')
               && /rgba\(0,\s*0,\s*0,\s*0\.3\)/.test((cteP2Root.fx && cteP2Root.fx.boxShadow) || '') && /blur\(/.test((cteP2Root.fx && cteP2Root.fx.filter) || '')
               && /“|&lt;b&gt;&amp;|\u201c/.test(String(cteP2Root.html || '')) && !String(cteP2Root.html || '').includes('ABS_SKIP')
+              && cteP2Table.kind === 'table' && cteNoTableChrome(cteP2TableRootStyle)
+              && /TBL/.test(String(cteP2Table.html || ''))
               && cteNear(cteP2Table.fx && cteP2Table.fx.opacity, 0.9, 0.04) && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test((cteP2Table.fx && cteP2Table.fx.boxShadow) || '')
               && /\[C\]/.test(String(cteP2Table.html || '')) && /text-shadow/.test(String(cteP2Table.html || ''))
               && cteNear(cteP2Fill.fx && cteP2Fill.fx.opacity, 0.85, 0.04) && /blur\(/.test((cteP2Fill.fx && cteP2Fill.fx.filter) || '')
@@ -12683,6 +12771,64 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
               && !!cte2CellCs && /rgb\(5,\s*10,\s*15\)/.test(cte2CellCs.textShadow) && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cte2CellCs.boxShadow)
               && !/bgGeom|portable|srcW|fromTheme|fsPt/.test(cteSl2.innerText || '');
             cteRecDbg = { sid2: !!cteSid2, blocks: cteB2.length, exp: cteBlocks.length, p2N: cteP2Shapes.length, rootFx: cteP2Root.fx, tableFx: cteP2Table.fx, fillFx: cteP2Fill.fx, imgFx: cteP2Img.fx, freeFx: cteP2Free.fx, rootText: cte2RootEl && (cte2RootEl.textContent || '').slice(0, 80), nan: cteSl2 && /NaN/.test(cteSl2.innerHTML || '') };
+            // Third hop: recopy the second pasted page (table kind + normalized root must persist),
+            // paste across themes again, and compare target table root chrome to a same-theme plain table.
+            const cteIdx2 = cteSid2 ? liveSlides().findIndex((x) => sidOf(x) === cteSid2) : -1;
+            const cteP3 = cteIdx2 >= 0 ? buildCopiedSlidePayload(cteIdx2) : null;
+            const cteP3Shapes = cteP3 && cteP3.portable && cteP3.portable.shapes || [];
+            const cteP3Table = cteP3Shapes.find((x) => x.kind === 'table' && (x.html || '').includes('单元格甲')) || {};
+            const cteP3RootStyle = cteTableRootStyle(cteP3Table.html);
+            const cteP3Html = String(cteP3Table.html || '');
+            const cteP3e = cteP3 ? JSON.parse(JSON.stringify(cteP3)) : null;
+            if (cteP3e) cteP3e.theme = cteOtherTheme;
+            const cteSid3 = cteP3e ? pasteSlidePayloadAsNewSlide(cteP3e) : null;
+            await cteTick(20);
+            const cteSl3 = liveSlides().find((x) => sidOf(x) === cteSid3) || null;
+            const cteB3 = cteSid3 ? (slideStoreBySid(cteSid3).blocks || []) : [];
+            const cte3CellBlock = cteB3.find((b) => String(b.content || '').includes('单元格甲')) || {};
+            const cte3TableWrap = cteBlockRoot(cteSl3, cte3CellBlock);
+            const cte3Table = cte3TableWrap ? cte3TableWrap.querySelector('table') : null;
+            const cte3Cell = cte3Table ? Array.from(cte3Table.querySelectorAll('td')).find((e) => (e.textContent || '').includes('单元格甲')) : null;
+            const cte3CellCs = cte3Cell ? getComputedStyle(cte3Cell) : null;
+            const cte3WrapCs = cte3TableWrap ? getComputedStyle(cte3TableWrap) : null;
+            let cteRefRootMatch = false, cte3Chrome = null, cteRefChrome = null;
+            if (cteSl3 && cte3Table) {
+              const cteRef = document.createElement('table');
+              cteRef.style.fontSize = getComputedStyle(cte3Table).fontSize;
+              cteRef.style.position = 'absolute'; cteRef.style.left = '-9999px'; cteRef.style.top = '-9999px';
+              cteSl3.appendChild(cteRef);
+              const cteChrome = (t) => {
+                const c = getComputedStyle(t);
+                return { bg: c.backgroundColor, mt: c.marginTop, mr: c.marginRight, mb: c.marginBottom, ml: c.marginLeft,
+                  bt: c.borderTopWidth, br: c.borderRightWidth, bb: c.borderBottomWidth, bl: c.borderLeftWidth,
+                  rtl: c.borderTopLeftRadius, rtr: c.borderTopRightRadius, rbr: c.borderBottomRightRadius, rbl: c.borderBottomLeftRadius };
+              };
+              cte3Chrome = cteChrome(cte3Table); cteRefChrome = cteChrome(cteRef);
+              cteRef.remove();
+              cteRefRootMatch = cte3Chrome.bg === cteRefChrome.bg
+                && ['mt', 'mr', 'mb', 'ml', 'bt', 'br', 'bb', 'bl', 'rtl', 'rtr', 'rbr', 'rbl'].every((k) => cteNear(parseFloat(cte3Chrome[k]), parseFloat(cteRefChrome[k]), 0.35));
+            }
+            const cte3CellFs = cte3CellCs ? (parseFloat(cte3CellCs.fontSize) || 0) : 0;
+            cteHop3Ok = !!cteP3 && !!cteSid3 && !!cteSl3 && cteB3.length === cteBlocks.length
+              && cteP3Table.kind === 'table' && cteNoTableChrome(cteP3RootStyle)
+              && cteP3Html.includes('TBL') && cteP3Html.includes('[C]') && /text-shadow/.test(cteP3Html)
+              && /background:rgb\(240,\s*230,\s*210\)/.test(cteP3Html) && /border-(?:top|left):/.test(cteP3Html)
+              && cteNear(cteP3Table.fx && cteP3Table.fx.opacity, 0.9, 0.04) && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test((cteP3Table.fx && cteP3Table.fx.boxShadow) || '')
+              && /blur\(/.test((cteP3Table.fx && cteP3Table.fx.filter) || '')
+              && !!cte3Table && !!cte3TableWrap && cteNoTableChrome(cte3Table.getAttribute('style') || '') && cteRefRootMatch
+              && !!cte3WrapCs && cteNear(parseFloat(cte3WrapCs.opacity), 0.9, 0.04)
+              && /rgba\(0,\s*0,\s*0,\s*0\.35\)/.test(cte3WrapCs.boxShadow) && /blur\(/.test(cte3WrapCs.filter)
+              && !!cte3CellCs && cte3CellFs > 4 && cteNear(cte3CellFs / (cteFirstCell.fs || 1), 1, 0.06)
+              && /rgb\(240,\s*230,\s*210\)/.test(cte3CellCs.backgroundColor) && cteNear(parseFloat(cte3CellCs.opacity), 0.7, 0.04)
+              && /rgb\(5,\s*10,\s*15\)/.test(cte3CellCs.textShadow) && /rgba\(0,\s*0,\s*0,\s*0\.25\)/.test(cte3CellCs.boxShadow) && /blur\(/.test(cte3CellCs.filter)
+              && (cte3TableWrap.textContent || '').includes('TBL') && (cte3TableWrap.textContent || '').includes('[C]') && !(cte3TableWrap.textContent || '').includes('ABS_CELL_SKIP')
+              && lastClipPaste && lastClipPaste.kind === 'lc-slide' && lastClipPaste.portable === true && lastClipPaste.sid === cteSid3
+              && !/NaN/.test(cteSl3.innerHTML || '') && !/bgGeom|portable|srcW|fromTheme|fsPt/.test(cteSl3.innerText || '');
+            cteHop3Dbg = { p3Kind: cteP3Table.kind, p3RootStyle: cteP3RootStyle.slice(0, 180), p3NoChrome: cteNoTableChrome(cteP3RootStyle), p3Fx: cteP3Table.fx,
+              sid3: !!cteSid3, blocks3: cteB3.length, refMatch: cteRefRootMatch, chrome3: cte3Chrome, refChrome: cteRefChrome,
+              cellFs: cte3CellFs, cellFirst: cteFirstCell.fs, text: cte3TableWrap && (cte3TableWrap.textContent || '').slice(0, 70), nan: cteSl3 && /NaN/.test(cteSl3.innerHTML || '') };
+            if (cteSid3) { undo(); await cteTick(20); }
+            cteHop3Ok = cteHop3Ok && !liveSlides().some((x) => sidOf(x) === cteSid3) && liveSlides().length === cteBaseN + 2;
             if (cteSid2) { undo(); await cteTick(20); }
             undo(); await cteTick(20);
             cteRecOk = cteRecOk && liveSlides().length === cteBaseN;
@@ -12693,6 +12839,8 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
             cteRecSpanOk, JSON.stringify(cteRecSpanDbg).slice(0, 700));
           t('clip: portable extras recopy — pasted table pins font-size:1em so cell font and em-based shadows keep screen scale across themes',
             cteRecCellScaleOk, JSON.stringify(cteRecCellDbg).slice(0, 700));
+          t('clip: portable extras three-hop recopy — table free block stays kind=table with normalized root chrome matching target theme reference, cell/fx/pseudo survive, single undo removes last hop',
+            cteHop3Ok, JSON.stringify(cteHop3Dbg).slice(0, 850));
 
           // Old portable payload without fx fields, legacy payload (no theme), same-theme payload: old output paths stay unchanged.
           let cteOldOk = false, cteOldDbg = {};
