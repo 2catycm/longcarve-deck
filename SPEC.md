@@ -342,10 +342,33 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   `tests/fixtures/clip_solid_alpha_fixture.pptx`（`python3 tests/make_pptx_solid_alpha_fixture.py` 生成：
   srgb/scheme/sys/prst solidFill alpha、100000/无 alpha/非法/缺失 val/越界 clamp/4999 跳过/99999·12345 舍入、
   坏 blipFill 回退、solidFill 胜 gradFill、文字底/字色、表格底色/lnB 边框/字色、opaque 对照、bgPr/bgRef 页背景）；
-  探针 `tools/pptx_solid_alpha_probe.json`。未做/边界：`a:avLst` 自定义参数（roundRect adj 除外）与 `custGeom`
-  不解析；solidFill 的 lumMod/lumOff/tint/shade/hueMod/satMod 等颜色变换忽略（仅 alpha 生效）；表格只解析 `lnB`
+  探针 `tools/pptx_solid_alpha_probe.json`。未做/边界：`a:avLst` 自定义参数（roundRect adj 除外）不解析（`a:custGeom` 见下）；solidFill 的 lumMod/lumOff/tint/shade/hueMod/satMod 等颜色变换忽略（仅 alpha 生效）；表格只解析 `lnB`
   边框（lnT/lnL/lnR/斜线不还原）；`p:bg` 仍仅 bgPr/solidFill（或 bgPr/gradFill 见上）与 bgRef 纯色/渐变，bgPr
   图片背景不解析。
+  **自定义几何（a:custGeom → polygon clip-path）**：`lcPptxGeomParse(spPr)` 先查 `spPr` 子节点是否存在 `a:custGeom`；
+  存在则只走 `lcPptxCustGeomParse`，成功返回 `{prst:'custom',pts:[[xPct,yPct],…]}`，失败返回 null（按无 geom/矩形处理，
+  **不回退** `prstGeom`）；不存在时旧 `prstGeom` 逻辑与输出逐字节不变。parser：在 `a:custGeom/a:pathLst` 中忽略空
+  `a:path`，要求恰有一个非空 `a:path`（多个非空/无 path → null）；`a:path@w`、`@h` 必须为正有限数字，否则 null；
+  不处理 `a:gdLst` 公式/guide 引用（`a:pt@x/@y` 必须是数字字面量，非数字/`#…` → null）。按顺序解析 path 子命令：
+  `a:moveTo`（1 pt；已开始子路径再 moveTo → null）；`a:lnTo`（1 pt）追加；`a:cubicBezTo`（3 pts）从当前点按参数
+  t=i/8（i=1..8）采 8 点追加；`a:quadBezTo`（2 pts）按 t=i/6（i=1..6）采 6 点追加；`a:arcTo`（wR/hR/stAng/swAng
+  均为数字，角度单位 1/60000°；要求 wR/hR>0 且有当前点；圆心=当前点−(wR·cos(stAng), hR·sin(stAng))；
+  swDeg=swAng/60000；n=max(2,min(36,ceil(|swDeg|/15)))；按角度 stAngRad+swRad·i/n（i=1..n）追加椭圆弧采样点）；
+  `a:close` 结束当前子路径（之后同 path 再出现非空绘制命令/moveTo → null）；其它非空命令、pt 数不对、lnTo 前
+  未 moveTo → null。归一化 `xPct=round2(x/pathW*100)`、`yPct=round2(y/pathH*100)`（按 path@w/h，不按形状 ext）；
+  相邻相同点去重，末点等于首点则去掉末点；少于 3 点或总点数 >400 → null。`lcGeomCss(geom,w,h)`：`prst==='custom'`
+  且 pts 为 ≥3 个有限点 → `clip-path:polygon(${pts.map(([x,y])=>`${x}% ${y}%`).join(', ')});`（数字用 JS String，无多余
+  尾零；负数/超 100% 原样保留）；异常 pts 返回空串；既有 ellipse/roundRect/16 预设/rect 输出逐字节不变。custom
+  自动作用于 `kind:'fill'` div、`kind:'img'` wrapper（含 `p:pic`）、`p:sp` 文字+blipFill 的 `imgFill.geom`/`.eb-fillbg`；
+  `p:sp` 有文字且仅 solidFill/gradFill 的文本背景逻辑不变（不新增 geom）；组变换/rot/flip/xfrm 逻辑不变（custGeom
+  不参与坐标变换）。对象复制/粘贴 payload 与外部 HTML、整页复制→贴为新页、重渲染幂等、单步 undo/redo 均保留
+  custom geom；Office HTML 沿用现有 free-block clean CSS（不新增 clip-path 放行），只保证无 NaN/不破坏导出。夹具
+  `tests/fixtures/clip_cust_geom_fixture.pptx`（`python3 tests/make_pptx_cust_geom_fixture.py` 生成：2 页，直线多边形
+  fill、cubic blob fill、quad fill、arcTo 半圆 fill、`p:pic` custom geom、`p:sp` 文字+blipFill custom geom、rot30
+  custom fill、组内 custom child、custom 与 prstGeom ellipse 共存（custom 胜出）、空 path 忽略后第二 path 生效；
+  fallback 对照：多非空 path/多 moveTo/guide 引用/缺 path@w/缺 path@h 均 null 且不回退 ellipse；roundRect adj=25000、
+  ellipse pic、triangle、rect 回归）；探针 `tools/pptx_cust_geom_probe.json`。边界/未做：`a:gdLst` 公式与 guide 引用
+  不解析（回退矩形）；多子路径/多 path 不拼合；`a:avLst` 自定义参数（roundRect adj 除外）仍未做。
   **`a:xfrm@rot` 形状旋转与 `p:grpSp` 组旋转/翻转传播**：`lcPptxXfrmParse` 读 `rot`（1/60000° 顺时针，→
   `lcNormRotDeg`：`%360` 到 `[0,360)`，round2，非法/缺省/0/整圈→0）与 `flipH/flipV`（布尔）；`p:sp`（text /
   img 含 tile / fill）、`p:pic`、`p:graphicFrame`(table) payload 仅 `rot>0` 写 `rot`、仅 true 写
@@ -461,6 +484,11 @@ clone 到 slide 级 `.edit-overlay`，依赖祖先的 CSS（`.cols > .col ul`、
   srgb/scheme/sys/prst solidFill alpha、100000/无 alpha/非法/缺失 val/越界 clamp/4999 跳过/99999·12345 舍入、坏 blipFill 回退、
   solidFill 胜 gradFill、文字底/字色、表格底色/lnB 边框/字色、opaque 对照、bgPr/bgRef 页背景；parse/paste 22 blocks/
   DOM computed/Office HTML/undo；selftest 同步覆盖重渲染幂等、对象复制 payload/外部 HTML、重贴与 undo）；
+  `tools/pptx_cust_geom_probe.json`（`tests/fixtures/clip_cust_geom_fixture.pptx`，由 `tests/make_pptx_cust_geom_fixture.py` 生成：
+  slide1 直线多边形/cubic/quad/arcTo/pic/文字 imgFill/rot30/组内 custom/custom 胜 prst/空 path 忽略；slide2 5 个 fallback
+  （多 path、多 moveTo、guide ref、缺 path w/h）→ 矩形 border-radius:2px 不回退 ellipse，加 roundRect/ellipse pic/triangle/rect
+  回归；parse 几何、paste content、DOM computed polygon（fill/pic/文字 `.eb-fillbg`/rot/组）、Office HTML 无 NaN/undo；
+  selftest 同步覆盖 moveTo/cubic/quad/arcTo/去重/400 点边界、fallback、对象复制 payload+回贴+undo、整页重贴、重渲染幂等）；
   `tools/rtf_probe.json`（合成 `ClipboardEvent` + `DataTransfer` text/rtf、mock `navigator.clipboard.read`
   text/rtf、RTF 优先/HTML 优先/纯文本回退/undo/空 rtf toast/eligiblePromote）；CDP 探针
   `tools/cdp_probe.mjs` 在 `CDP_CLIP=1` 下可授予剪贴板权限做真实 `navigator.clipboard` 读写验证。

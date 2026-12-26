@@ -6722,8 +6722,132 @@ const LC_PPTX_CLIP_PRESETS = [
   'triangle', 'rtTriangle', 'diamond', 'parallelogram', 'trapezoid', 'pentagon', 'hexagon', 'octagon',
   'chevron', 'homePlate', 'rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'plus', 'star5',
 ];
+// a:custGeom → one closed/open sub-path sampled to a percentage polygon. Only literal numeric
+// coordinates are supported (a:gdLst formulas / guide references fail closed → null, no prstGeom
+// fallback). Empty a:path entries are ignored; exactly one non-empty path is required, with
+// positive finite path w/h. Commands: moveTo(1 pt) starts the sole sub-path; lnTo(1 pt);
+// cubicBezTo(3 pts) samples t=i/8 (8 segments); quadBezTo(2 pts) samples t=i/6 (6 segments);
+// arcTo(wR/hR/stAng/swAng, 1/60000° angles) samples n=max(2,min(36,ceil(|swDeg|/15))) points;
+// close ends the sub-path (any later drawing command/moveTo → null). Coordinates normalize by
+// path@w/h (not the shape ext), round2, dedupe adjacent points, drop a closing duplicate of the
+// first point, and reject <3 points or >400 final points.
+function lcPptxCustNum(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim();
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return null;
+  const n = Number(s);
+  return isFinite(n) ? n : null;
+}
+function lcPptxCustPt(el) {
+  if (!el) return null;
+  const x = lcPptxCustNum(el.getAttribute('x'));
+  const y = lcPptxCustNum(el.getAttribute('y'));
+  return x == null || y == null ? null : [x, y];
+}
+function lcPptxCustGeomParse(cg) {
+  if (!cg) return null;
+  const pl = Array.from(cg.children || []).find((c) => c.localName === 'pathLst');
+  if (!pl) return null;
+  const nonEmpty = Array.from(pl.children || [])
+    .filter((c) => c.localName === 'path' && Array.from(c.children || []).length > 0);
+  if (nonEmpty.length !== 1) return null;
+  const pathEl = nonEmpty[0];
+  const pw = lcPptxCustNum(pathEl.getAttribute('w'));
+  const ph = lcPptxCustNum(pathEl.getAttribute('h'));
+  if (!(pw > 0) || !(ph > 0)) return null;
+  const cmdPts = (cmd) => Array.from(cmd.children || []).filter((c) => c.localName === 'pt');
+  const pts = [];
+  let started = false, closed = false;
+  for (const cmd of Array.from(pathEl.children || [])) {
+    const ln = cmd.localName;
+    if (closed) {
+      if (ln === 'close') continue; // duplicate close is harmless
+      return null; // drawing after close → second sub-path / illegal
+    }
+    if (ln === 'moveTo') {
+      if (started || pts.length) return null; // repeated moveTo → multiple sub-paths
+      const p = cmdPts(cmd);
+      if (p.length !== 1) return null;
+      const q = lcPptxCustPt(p[0]);
+      if (!q) return null;
+      pts.push(q); started = true;
+    } else if (ln === 'lnTo') {
+      if (!started || !pts.length) return null;
+      const p = cmdPts(cmd);
+      if (p.length !== 1) return null;
+      const q = lcPptxCustPt(p[0]);
+      if (!q) return null;
+      pts.push(q);
+    } else if (ln === 'cubicBezTo') {
+      if (!started || !pts.length) return null;
+      const p = cmdPts(cmd);
+      if (p.length !== 3) return null;
+      const q = p.map(lcPptxCustPt);
+      if (q.some((v) => !v)) return null;
+      const [p0, p1, p2, p3] = [pts[pts.length - 1], q[0], q[1], q[2]];
+      for (let i = 1; i <= 8; i++) {
+        const t = i / 8, u = 1 - t;
+        pts.push([
+          u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+          u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+        ]);
+      }
+    } else if (ln === 'quadBezTo') {
+      if (!started || !pts.length) return null;
+      const p = cmdPts(cmd);
+      if (p.length !== 2) return null;
+      const q = p.map(lcPptxCustPt);
+      if (q.some((v) => !v)) return null;
+      const [p0, p1, p2] = [pts[pts.length - 1], q[0], q[1]];
+      for (let i = 1; i <= 6; i++) {
+        const t = i / 6, u = 1 - t;
+        pts.push([
+          u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+          u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1],
+        ]);
+      }
+    } else if (ln === 'arcTo') {
+      if (!started || !pts.length) return null;
+      const wR = lcPptxCustNum(cmd.getAttribute('wR'));
+      const hR = lcPptxCustNum(cmd.getAttribute('hR'));
+      const stAng = lcPptxCustNum(cmd.getAttribute('stAng'));
+      const swAng = lcPptxCustNum(cmd.getAttribute('swAng'));
+      if (wR == null || hR == null || stAng == null || swAng == null) return null;
+      if (!(wR > 0) || !(hR > 0)) return null;
+      const p0 = pts[pts.length - 1];
+      const stRad = (stAng / 60000) * Math.PI / 180;
+      const swDeg = swAng / 60000;
+      const swRad = swDeg * Math.PI / 180;
+      const cx = p0[0] - wR * Math.cos(stRad);
+      const cy = p0[1] - hR * Math.sin(stRad);
+      const n = Math.max(2, Math.min(36, Math.ceil(Math.abs(swDeg) / 15)));
+      for (let i = 1; i <= n; i++) {
+        const ang = stRad + swRad * i / n;
+        pts.push([cx + wR * Math.cos(ang), cy + hR * Math.sin(ang)]);
+      }
+    } else if (ln === 'close') {
+      if (!started || !pts.length) return null;
+      closed = true;
+    } else {
+      return null;
+    }
+  }
+  if (!pts.length) return null;
+  const norm = [];
+  for (const p of pts) {
+    const q = [lcPptxR2((p[0] / pw) * 100), lcPptxR2((p[1] / ph) * 100)];
+    const last = norm[norm.length - 1];
+    if (last && last[0] === q[0] && last[1] === q[1]) continue;
+    norm.push(q);
+  }
+  if (norm.length > 1 && norm[norm.length - 1][0] === norm[0][0] && norm[norm.length - 1][1] === norm[0][1]) norm.pop();
+  if (norm.length < 3 || norm.length > 400) return null;
+  return { prst: 'custom', pts: norm };
+}
 function lcPptxGeomParse(spPr) {
   if (!spPr) return null;
+  const cg = Array.from(spPr.children || []).find((c) => c.localName === 'custGeom');
+  if (cg) return lcPptxCustGeomParse(cg); // invalid custGeom → null (no prstGeom fallback)
   const pg = Array.from(spPr.children || []).find((c) => c.localName === 'prstGeom');
   if (!pg) return null;
   let prst = pg.getAttribute('prst') || '';
@@ -7232,6 +7356,16 @@ function lcGeomCss(geom, w, h) {
       return `border-radius:${(rad / w0 * 100).toFixed(3)}% / ${(rad / h0 * 100).toFixed(3)}%;`;
     }
     return '';
+  }
+  if (geom.prst === 'custom') {
+    const pts = geom.pts;
+    if (!Array.isArray(pts) || pts.length < 3) return '';
+    for (const pt of pts) {
+      if (!Array.isArray(pt) || pt.length < 2) return '';
+      const x = pt[0], y = pt[1];
+      if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return '';
+    }
+    return `clip-path:polygon(${pts.map(([x, y]) => `${x}% ${y}%`).join(', ')});`;
   }
   if (Object.prototype.hasOwnProperty.call(LC_GEOM_POLY, geom.prst)) return `clip-path:polygon(${LC_GEOM_POLY[geom.prst]});`;
   return '';
@@ -9477,6 +9611,439 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           t('clip: solidFill alpha p:bg bgRef rgba pasted as page background and undo restores pages', saRefOk, `bg=${saRefBg}`);
           showSlide(0);
         } catch (e) { t('clip: solidFill alpha fixture selftest block', false, String(e)); }
+
+        // — PPTX a:custGeom custom geometry paths → percentage polygon clip-path —
+        //   parse moveTo/lnTo/cubic(8)/quad(6)/arcTo(n)/close normalization by path@w/h, fallback
+        //   controls (no prstGeom fallback), renderer polygon CSS, paste/DOM/rot/group/imgFill,
+        //   object copy + re-paste + single undo, whole-slide re-paste, Office HTML, preset controls.
+        try {
+          const cgMkEl = (inner) => new DOMParser().parseFromString('<p:spPr ' + NS + '>' + inner + '</p:spPr>', 'application/xml').documentElement;
+          const cgMv = (x, y) => `<a:moveTo><a:pt x="${x}" y="${y}"/></a:moveTo>`;
+          const cgLn = (x, y) => `<a:lnTo><a:pt x="${x}" y="${y}"/></a:lnTo>`;
+          const cgCb = (a, b, c) => `<a:cubicBezTo>${[a, b, c].map((q) => `<a:pt x="${q[0]}" y="${q[1]}"/>`).join('')}</a:cubicBezTo>`;
+          const cgQb = (a, b) => `<a:quadBezTo>${[a, b].map((q) => `<a:pt x="${q[0]}" y="${q[1]}"/>`).join('')}</a:quadBezTo>`;
+          const cgArc = (wR, hR, st, sw) => `<a:arcTo wR="${wR}" hR="${hR}" stAng="${st}" swAng="${sw}"/>`;
+          const cgClose = '<a:close/>';
+          const cgPath = (inner, w, h, opt) => {
+            opt = opt || {};
+            const wa = opt.omitW ? '' : ` w="${w == null ? 100 : w}"`;
+            const ha = opt.omitH ? '' : ` h="${h == null ? 100 : h}"`;
+            return `<a:path${wa}${ha}>${inner}</a:path>`;
+          };
+          const cgCust = (...paths) => `<a:custGeom><a:gdLst><a:gd name="ignored" fmla="val 42"/></a:gdLst><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst>${paths.join('')}</a:pathLst></a:custGeom>`;
+          const cgParse = (inner) => lcPptxGeomParse(cgMkEl(inner));
+          const cgEq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+          const cgEllipsePrst = '<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>';
+          const CG_CUBIC = [[0, 0], [4.3, 32.81], [15.63, 56.25], [31.64, 70.31], [50, 75], [68.36, 70.31], [84.38, 56.25], [95.7, 32.81], [100, 0]];
+          const CG_QUAD = [[0, 0], [16.67, 27.78], [33.33, 44.44], [50, 50], [66.67, 44.44], [83.33, 27.78], [100, 0]];
+          const CG_ARC = [[100, 50], [98.3, 62.94], [93.3, 75], [85.36, 85.36], [75, 93.3], [62.94, 98.3], [50, 100], [37.06, 98.3], [25, 93.3], [14.64, 85.36], [6.7, 75], [1.7, 62.94], [0, 50]];
+          const cgPathStraight = cgPath(cgMv(0, 0) + cgLn(200, 0) + cgLn(200, 100) + cgLn(0, 100) + cgClose, 200, 100);
+          const cgP1 = cgParse(cgCust(cgPathStraight));
+          const cgP2 = cgParse(cgCust(cgPath(cgMv(0, 0) + cgLn(200, 0) + cgLn(200, 100) + cgLn(0, 100), 200, 100)));
+          const cgP3 = cgParse(cgCust(cgPath(cgMv(-50, 0) + cgLn(150, 0) + cgLn(50, 200), 100, 100)));
+          const cgP4 = cgParse(cgCust(cgPath(cgMv(0, 0) + cgLn(0, 0) + cgLn(100, 0) + cgLn(100, 100) + cgLn(0, 0) + cgClose, 100, 100)));
+          const cgMoveOk = cgEq(cgP1, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 100]] })
+            && cgEq(cgP2, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [0, 100]] })
+            && cgEq(cgP3, { prst: 'custom', pts: [[-50, 0], [150, 0], [50, 200]] })
+            && cgEq(cgP4, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100]] });
+          t('clip: custGeom parse — moveTo/lnTo/close normalize by path w/h, negative/over-100% preserved, adjacent + closing duplicates removed, open path accepted',
+            cgMoveOk, JSON.stringify({ p1: cgP1, p3: cgP3, p4: cgP4 }).slice(0, 360));
+
+          const cgCubic = cgParse(cgCust(cgPath(cgMv(0, 0) + cgCb([0, 100], [100, 100], [100, 0]) + cgClose, 100, 100)));
+          const cgQuad = cgParse(cgCust(cgPath(cgMv(0, 0) + cgQb([50, 100], [100, 0]) + cgClose, 100, 100)));
+          t('clip: custGeom parse — cubicBezTo samples 8 points (t=i/8) and quadBezTo samples 6 points (t=i/6), exact round2 percentages',
+            cgEq(cgCubic, { prst: 'custom', pts: CG_CUBIC }) && cgEq(cgQuad, { prst: 'custom', pts: CG_QUAD }),
+            JSON.stringify({ cubic: cgCubic && cgCubic.pts, quad: cgQuad && cgQuad.pts }).slice(0, 320));
+
+          const cgArcHalf = cgParse(cgCust(cgPath(cgMv(200, 100) + cgArc(100, 100, 0, 10800000) + cgClose, 200, 200)));
+          const cgArcNeg = cgParse(cgCust(cgPath(cgMv(200, 100) + cgArc(100, 100, 0, -5400000) + cgClose, 200, 200)));
+          const cgArcCap = cgParse(cgCust(cgPath(cgMv(200, 100) + cgArc(100, 100, 0, 720 * 60000) + cgClose, 200, 200)));
+          const cgArcMin = cgParse(cgCust(cgPath(cgMv(200, 100) + cgArc(100, 100, 0, 5 * 60000) + cgClose, 200, 200)));
+          t('clip: custGeom parse — arcTo half circle samples n=12 (stAng 0, swAng 10800000), negative sweep n=6, n clamp 2..36',
+            cgEq(cgArcHalf, { prst: 'custom', pts: CG_ARC })
+              && !!cgArcNeg && cgArcNeg.pts.length === 7 && cgEq(cgArcNeg.pts[1], [98.3, 37.06]) && cgEq(cgArcNeg.pts[6], [50, 0])
+              && !!cgArcCap && cgArcCap.pts.length === 36
+              && !!cgArcMin && cgArcMin.pts.length === 3,
+            JSON.stringify({ half: cgArcHalf && cgArcHalf.pts.length, neg: cgArcNeg && cgArcNeg.pts.length, cap: cgArcCap && cgArcCap.pts.length, min: cgArcMin && cgArcMin.pts.length }).slice(0, 220));
+
+          const cgBad = [
+            ['multi path', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose), cgPath(cgMv(0, 0) + cgLn(50, 0) + cgLn(50, 100) + cgClose))],
+            ['empty only', cgCust('<a:path w="100" h="100"/>')],
+            ['no pathLst', '<a:custGeom/>'],
+            ['missing w', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100, { omitW: true }))],
+            ['missing h', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100, { omitH: true }))],
+            ['w zero', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 0, 100))],
+            ['w negative', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, -100, 100))],
+            ['w nonnumeric', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 'abc', 100))],
+            ['multi moveTo', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgMv(50, 50) + cgLn(100, 50) + cgLn(50, 100) + cgClose, 100, 100))],
+            ['guide ref', cgCust(cgPath(cgMv('#val 1', 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100))],
+            ['nonnumeric y', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 'abc') + cgLn(50, 100) + cgClose, 100, 100))],
+            ['unknown command', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + '<a:for><a:pt x="10" y="10"/></a:for>', 100, 100))],
+            ['close then ln', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose + cgLn(0, 100), 100, 100))],
+            ['close then move', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose + cgMv(0, 0) + cgLn(20, 20), 100, 100))],
+            ['two points', cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0), 100, 100))],
+            ['lnTo before move', cgCust(cgPath(cgLn(100, 0) + cgLn(50, 100), 100, 100))],
+            ['moveTo 2 pts', cgCust(cgPath('<a:moveTo><a:pt x="0" y="0"/><a:pt x="10" y="10"/></a:moveTo>' + cgLn(100, 0) + cgClose, 100, 100))],
+            ['cubic 2 pts', cgCust(cgPath(cgMv(0, 0) + '<a:cubicBezTo><a:pt x="0" y="0"/><a:pt x="10" y="10"/></a:cubicBezTo>' + cgLn(50, 100) + cgClose, 100, 100))],
+            ['quad 1 pt', cgCust(cgPath(cgMv(0, 0) + '<a:quadBezTo><a:pt x="50" y="100"/></a:quadBezTo>' + cgLn(50, 100) + cgClose, 100, 100))],
+            ['arc before move', cgCust(cgPath(cgArc(10, 10, 0, 5400000), 100, 100))],
+            ['arc zero radius', cgCust(cgPath(cgMv(0, 0) + cgArc(0, 10, 0, 5400000), 100, 100))],
+            ['arc nonnumeric', cgCust(cgPath(cgMv(100, 100) + cgArc(10, 10, 0, 'abc'), 100, 100))],
+            ['arc missing hR', cgCust(cgPath(cgMv(100, 100) + '<a:arcTo wR="10" stAng="0" swAng="5400000"/>', 100, 100))],
+          ];
+          const cgBadNames = cgBad.filter(([, xml]) => cgParse(xml) !== null).map(([n]) => n);
+          let cgMany = cgMv(0, 0);
+          for (let i = 1; i <= 399; i++) cgMany += cgLn(i, 0);
+          const cg400 = cgParse(cgCust(cgPath(cgMany, 1000, 100)));
+          const cg401 = cgParse(cgCust(cgPath(cgMany + cgLn(400, 0), 1000, 100)));
+          const cgNoFallback = cgParse(cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgMv(50, 50) + cgLn(50, 100), 100, 100)) + cgEllipsePrst) === null;
+          const cgCustWins = cgParse(cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose)) + cgEllipsePrst);
+          const cgEmptyIgnored = cgParse(cgCust('<a:path w="100" h="100"/>' + cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(100, 100) + cgClose)));
+          t('clip: custGeom fallback — multi path/moveTo, missing/invalid path w/h, guide/non-numeric coords, unknown command, close+draw, <3 pts, >400 pts → null (no prstGeom fallback); empty path/gdLst ignored; custom wins over prstGeom',
+            cgBadNames.length === 0 && !!cg400 && cg400.pts.length === 400 && cg401 === null && cgNoFallback
+              && cgEq(cgCustWins, { prst: 'custom', pts: [[0, 0], [100, 0], [50, 100]] })
+              && cgEq(cgEmptyIgnored, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100]] }),
+            JSON.stringify({ bad: cgBadNames, n400: cg400 && cg400.pts.length, n401: cg401, noFb: cgNoFallback, wins: cgCustWins && cgCustWins.prst }).slice(0, 420));
+
+          const cgCssGood = lcGeomCss({ prst: 'custom', pts: [[0, 0], [100, 0], [50, 100]] }, 150, 60) === 'clip-path:polygon(0% 0%, 100% 0%, 50% 100%);';
+          const cgCssNeg = lcGeomCss(cgP3, 150, 60) === 'clip-path:polygon(-50% 0%, 150% 0%, 50% 200%);';
+          const cgCssBadList = [
+            { prst: 'custom' }, { prst: 'custom', pts: null }, { prst: 'custom', pts: [[0, 0], [1, 1]] },
+            { prst: 'custom', pts: [[0, 0], [100, 100], [NaN, 0]] },
+            { prst: 'custom', pts: [[0, 0], [Infinity, 0], [50, 100]] },
+            { prst: 'custom', pts: [[0, 0], [100, 0], ['50', 100]] },
+            { prst: 'custom', pts: [[0, 0], [100, 0], [50]] },
+          ];
+          const cgCssBad = cgCssBadList.every((g) => lcGeomCss(g, 100, 50) === '');
+          const cgCssOld = lcGeomCss({ prst: 'ellipse' }, 100, 50) === 'border-radius:50%;'
+            && lcGeomCss({ prst: 'roundRect', adj: 0.25 }, 100, 50) === 'border-radius:12.500% / 25.000%;'
+            && lcGeomCss({ prst: 'triangle' }, 100, 50) === 'clip-path:polygon(50% 0%, 100% 100%, 0% 100%);'
+            && lcGeomCss({ prst: 'rect' }, 100, 50) === '';
+          t('clip: custGeom lcGeomCss — custom pts → polygon percentages (JS String), negative over-100% preserved, bad pts → empty; ellipse/roundRect/preset/rect outputs byte-identical',
+            cgCssGood && cgCssNeg && cgCssBad && cgCssOld,
+            JSON.stringify({ good: cgCssGood, neg: cgCssNeg, bad: cgCssBad, old: cgCssOld }).slice(0, 240));
+
+          // Synthetic 2-slide PPTX for full parse/paste pipeline.
+          const cgXf = (x, y, w, h, rot) => `<a:xfrm${rot ? ` rot="${rot * 60000}"` : ''}><a:off x="${x * 12700}" y="${y * 12700}"/><a:ext cx="${w * 12700}" cy="${h * 12700}"/></a:xfrm>`;
+          const cgSolid = (c) => `<a:solidFill><a:srgbClr val="${c}"/></a:solidFill>`;
+          const cgPrst = (k, adj) => k === 'roundRect'
+            ? `<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val ${adj}"/></a:avLst></a:prstGeom>`
+            : `<a:prstGeom prst="${k}"><a:avLst/></a:prstGeom>`;
+          const cgSpXml = (id, x, y, w, h, geom, fill, txt, rot) => `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="CG${id}"/><p:cNvSpPr${txt ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr><p:spPr>${cgXf(x, y, w, h, rot)}${geom}${fill || ''}</p:spPr>${txt ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"><a:solidFill><a:srgbClr val="1F2937"/></a:solidFill></a:rPr><a:t>${txt}</a:t></a:r></a:p></p:txBody>` : ''}</p:sp>`;
+          const cgPicXml = (id, x, y, w, h, geom) => `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="CGP${id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${cgXf(x, y, w, h)}${geom}</p:spPr></p:pic>`;
+          const cgBlipFill = '<a:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>';
+          const cgGroup = '<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="CGGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            + '<p:grpSpPr><a:xfrm><a:off x="' + (480 * 12700) + '" y="' + (110 * 12700) + '"/><a:ext cx="' + (150 * 12700) + '" cy="' + (60 * 12700) + '"/>'
+            + '<a:chOff x="0" y="0"/><a:chExt cx="' + (300 * 12700) + '" cy="' + (120 * 12700) + '"/></a:xfrm></p:grpSpPr>'
+            + cgSpXml(21, 0, 0, 300, 120, cgCust(cgPath(cgMv(0, 0) + cgLn(300, 0) + cgLn(150, 120) + cgClose, 300, 120)), cgSolid('7C3AED'))
+            + '</p:grpSp>';
+          const cgSlide1 = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + cgSpXml(2, 20, 20, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(200, 0) + cgLn(200, 100) + cgLn(100, 100) + cgLn(0, 60) + cgClose, 200, 100)), cgSolid('3366CC'))
+            + cgSpXml(3, 190, 20, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgCb([0, 100], [100, 100], [100, 0]) + cgClose, 100, 100)), cgSolid('2E7D32'))
+            + cgSpXml(4, 360, 20, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgQb([50, 100], [100, 0]) + cgClose, 100, 100)), cgSolid('6A1B9A'))
+            + cgSpXml(5, 530, 20, 150, 60, cgCust(cgPath(cgMv(200, 100) + cgArc(100, 100, 0, 10800000) + cgClose, 200, 200)), cgSolid('C2185B'))
+            + cgPicXml(6, 700, 20, 150, 60, cgCust(cgPath(cgMv(50, 0) + cgLn(100, 100) + cgLn(0, 100) + cgClose, 100, 100)))
+            + cgSpXml(7, 20, 110, 240, 70, cgCust(cgPath(cgMv(50, 0) + cgLn(100, 50) + cgLn(50, 100) + cgLn(0, 50) + cgClose, 100, 100)), cgBlipFill, '自定义图片底')
+            + cgSpXml(8, 290, 110, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(200, 0) + cgLn(150, 100) + cgLn(50, 100) + cgLn(0, 60) + cgClose, 200, 100)), cgSolid('F57C00'), '', 30)
+            + cgGroup
+            + cgSpXml(9, 660, 110, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100)) + cgEllipsePrst, cgSolid('0EA5E9'))
+            + cgSpXml(10, 20, 230, 150, 60, cgCust('<a:path w="100" h="100"/>' + cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(100, 100) + cgClose, 100, 100)), cgSolid('009688'))
+            + '</p:spTree></p:cSld></p:sld>';
+          const cgSlide2 = '<?xml version="1.0" encoding="UTF-8"?><p:sld ' + NS + '><p:cSld><p:spTree>'
+            + cgSpXml(30, 20, 30, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(100, 100) + cgClose, 100, 100), cgPath(cgMv(0, 0) + cgLn(50, 0) + cgLn(50, 100) + cgClose, 100, 100)) + cgEllipsePrst, cgSolid('999999'))
+            + cgSpXml(31, 190, 30, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgMv(50, 50) + cgLn(100, 50) + cgLn(50, 100) + cgClose, 100, 100)), cgSolid('888888'))
+            + cgSpXml(32, 360, 30, 150, 60, cgCust(cgPath(cgMv('#val 1', 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100)), cgSolid('777777'))
+            + cgSpXml(33, 530, 30, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100, { omitW: true })), cgSolid('666666'))
+            + cgSpXml(34, 700, 30, 150, 60, cgCust(cgPath(cgMv(0, 0) + cgLn(100, 0) + cgLn(50, 100) + cgClose, 100, 100, { omitH: true })), cgSolid('555555'))
+            + cgSpXml(35, 20, 130, 150, 60, cgPrst('roundRect', 25000), cgSolid('4477AA'))
+            + cgPicXml(36, 190, 130, 150, 60, cgPrst('ellipse'))
+            + cgSpXml(37, 360, 130, 150, 60, cgPrst('triangle'), cgSolid('AA7744'))
+            + cgSpXml(38, 530, 130, 150, 60, cgPrst('rect'), cgSolid('CCCCCC'))
+            + '</p:spTree></p:cSld></p:sld>';
+          const cgPres = '<?xml version="1.0" encoding="UTF-8"?><p:presentation ' + NS + '><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000" type="screen16x9"/></p:presentation>';
+          const cgPresRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>';
+          const cgSlideRels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/quad.png"/></Relationships>';
+          const cgPptx = zipStore([
+            ['ppt/presentation.xml', cgPres], ['ppt/_rels/presentation.xml.rels', cgPresRels],
+            ['ppt/slides/slide1.xml', cgSlide1], ['ppt/slides/slide2.xml', cgSlide2],
+            ['ppt/slides/_rels/slide1.xml.rels', cgSlideRels], ['ppt/slides/_rels/slide2.xml.rels', cgSlideRels],
+            ['ppt/media/quad.png', png1x1],
+          ]);
+          const cgParsed = await parsePptxBytes(cgPptx);
+          const cgS0 = cgParsed.slides[0] || {}, cgS1 = cgParsed.slides[1] || {};
+          const cgSh1 = cgS0.shapes || [], cgSh2 = cgS1.shapes || [];
+          const cgF1 = cgSh1.filter((x) => x.kind === 'fill');
+          const cgBy = (arr, bg) => arr.find((x) => x.bg === bg) || {};
+          const cgA = cgBy(cgF1, '#3366CC'), cgB = cgBy(cgF1, '#2E7D32'), cgC = cgBy(cgF1, '#6A1B9A'), cgD = cgBy(cgF1, '#C2185B');
+          const cgE = cgSh1.find((x) => x.kind === 'img') || {};
+          const cgF = cgSh1.find((x) => x.kind === 'text') || {};
+          const cgG = cgBy(cgF1, '#F57C00'), cgH = cgBy(cgF1, '#7C3AED'), cgI = cgBy(cgF1, '#0EA5E9'), cgJ = cgBy(cgF1, '#009688');
+          const cgFb2 = cgSh2.filter((x) => x.kind === 'fill');
+          const cgFbA = cgBy(cgFb2, '#999999'), cgFbB = cgBy(cgFb2, '#888888'), cgFbC = cgBy(cgFb2, '#777777'), cgFbD = cgBy(cgFb2, '#666666'), cgFbE = cgBy(cgFb2, '#555555');
+          const cgRR = cgBy(cgFb2, '#4477AA'), cgTri = cgBy(cgFb2, '#AA7744'), cgPlain = cgBy(cgFb2, '#CCCCCC');
+          const cgEllPic = cgSh2.find((x) => x.kind === 'img') || {};
+          const cgParseOk = cgSh1.length === 10 && cgSh2.length === 9 && cgS0.skipped === 0 && cgS1.skipped === 0
+            && cgF1.length === 8 && cgSh1.filter((x) => x.kind === 'img').length === 1 && cgSh1.filter((x) => x.kind === 'text').length === 1
+            && cgEq(cgA.geom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100], [50, 100], [0, 60]] })
+            && cgA.w === 150 && cgA.h === 60
+            && cgEq(cgB.geom, { prst: 'custom', pts: CG_CUBIC })
+            && cgEq(cgC.geom, { prst: 'custom', pts: CG_QUAD })
+            && cgEq(cgD.geom, { prst: 'custom', pts: CG_ARC })
+            && cgEq(cgE.geom, { prst: 'custom', pts: [[50, 0], [100, 100], [0, 100]] })
+            && cgF.kind === 'text' && cgF.text === '自定义图片底' && cgF.imgFill && cgEq(cgF.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] })
+            && cgEq(cgG.geom, { prst: 'custom', pts: [[0, 0], [100, 0], [75, 100], [25, 100], [0, 60]] }) && cgG.rot === 30
+            && cgEq(cgH.geom, { prst: 'custom', pts: [[0, 0], [100, 0], [50, 100]] }) && cgH.x === 480 && cgH.y === 110 && cgH.w === 150 && cgH.h === 60
+            && cgEq(cgI.geom, { prst: 'custom', pts: [[0, 0], [100, 0], [50, 100]] })
+            && cgEq(cgJ.geom, { prst: 'custom', pts: [[0, 0], [100, 0], [100, 100]] })
+            && [cgFbA, cgFbB, cgFbC, cgFbD, cgFbE].every((x) => !!x.bg && !('geom' in x))
+            && cgRR.geom && cgRR.geom.prst === 'roundRect' && cgRR.geom.adj === 0.25
+            && cgEllPic.geom && cgEllPic.geom.prst === 'ellipse'
+            && cgTri.geom && cgTri.geom.prst === 'triangle' && !('geom' in cgPlain);
+          t('clip: custGeom PPTX parse — straight/cubic/quad/arcTo, pic/text imgFill, rot30, group child, custom beats prst, empty path ignored; fallback controls null (no ellipse fallback); presets intact',
+            cgParseOk, JSON.stringify({ n0: cgSh1.length, n1: cgSh2.length, a: cgA.geom, b: cgB.geom, e: cgE.geom, f: cgF.imgFill && cgF.imgFill.geom, h: cgH.geom && { g: cgH.geom, x: cgH.x, w: cgH.w }, fb: [cgFbA.geom, cgFbB.geom, cgFbC.geom, cgFbD.geom, cgFbE.geom], rr: cgRR.geom, ep: cgEllPic.geom, tri: cgTri.geom }).slice(0, 620));
+
+          const npCG = liveSlides().length;
+          const sidCG = await pastePptxSlideAsNewSlide(cgParsed, 0);
+          await new Promise((r) => setTimeout(r, 120));
+          const cgEl = liveSlides().find((s) => sidOf(s) === sidCG) || null;
+          const cgBlocks = sidCG ? (slideStoreBySid(sidCG).blocks || []) : [];
+          const cgBF = (bg) => cgBlocks.find((b) => (b.content || '').includes(`background:${bg};`)) || {};
+          const cgBA = cgBF('#3366CC'), cgBB = cgBF('#2E7D32'), cgBC = cgBF('#6A1B9A'), cgBD = cgBF('#C2185B');
+          const cgBE = [...cgBlocks].find((b) => /^<div style="position:relative;[^"]*clip-path:polygon\(50% 0%, 100% 100%, 0% 100%\);/.test(b.content || '') && /<img /.test(b.content || '')) || {};
+          const cgBT = cgBlocks.find((b) => (b.content || '').includes('自定义图片底') && b.imgFill) || {};
+          const cgBG = cgBF('#F57C00'), cgBH = cgBF('#7C3AED'), cgBI = cgBF('#0EA5E9'), cgBJ = cgBF('#009688');
+          const cgPoly = (pts) => 'clip-path:polygon(' + pts.map((p) => `${p[0]}% ${p[1]}%`).join(', ') + ');';
+          const cgFillExact = (bg, pts) => `<div style="width:100%;height:100%;background:${bg};${cgPoly(pts)}"></div>`;
+          const cgContentOk = !!sidCG && liveSlides().length === npCG + 1 && cgBlocks.length === 10 && !!cgEl
+            && (cgBA.content || '') === cgFillExact('#3366CC', [[0, 0], [100, 0], [100, 100], [50, 100], [0, 60]])
+            && (cgBB.content || '') === cgFillExact('#2E7D32', CG_CUBIC)
+            && (cgBC.content || '') === cgFillExact('#6A1B9A', CG_QUAD)
+            && (cgBD.content || '') === cgFillExact('#C2185B', CG_ARC)
+            && /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;clip-path:polygon\(50% 0%, 100% 100%, 0% 100%\);"><img src="data:image\/png/.test(cgBE.content || '')
+            && !!cgBT.id && cgBT.type === 'html' && cgBT.imgFill && cgEq(cgBT.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] }) && (cgBT.content || '').includes('自定义图片底')
+            && !/data:image|<img|eb-fillbg/.test(cgBT.content || '')
+            && (cgBG.content || '') === cgFillExact('#F57C00', [[0, 0], [100, 0], [75, 100], [25, 100], [0, 60]]) && cgBG.rot === 30
+            && (cgBH.content || '') === cgFillExact('#7C3AED', [[0, 0], [100, 0], [50, 100]])
+            && (cgBI.content || '') === cgFillExact('#0EA5E9', [[0, 0], [100, 0], [50, 100]])
+            && (cgBJ.content || '') === cgFillExact('#009688', [[0, 0], [100, 0], [100, 100]])
+            && !/NaN/.test(JSON.stringify(cgBlocks));
+          t('clip: custGeom paste — 10 blocks: straight/cubic/quad/arc fills, pic wrapper, text imgFill.geom (content text-only), rot30, group child triangle, custom wins, empty path ignored; exact polygon CSS',
+            cgContentOk, JSON.stringify({ n: cgBlocks.length, pages: liveSlides().length - npCG, a: cgBA.content, b: (cgBB.content || '').slice(0, 120), e: (cgBE.content || '').slice(0, 130), t: cgBT.id, g: cgBG.rot }).slice(0, 500));
+
+          let cgDomOk = false, cgDomDbg = {};
+          if (cgEl) {
+            try {
+              const beOf = (b) => b && b.id ? cgEl.querySelector(`.edit-block[data-bid="${b.id}"]`) : null;
+              const cpOf = (b, sel) => {
+                const be = beOf(b); const el = be && be.querySelector(sel);
+                return el ? getComputedStyle(el).clipPath || '' : '';
+              };
+              const cpA = cpOf(cgBA, 'div[style*="clip-path"]');
+              const cpE = cpOf(cgBE, 'div[style*="position:relative"]');
+              const tBe = beOf(cgBT);
+              const tBg = tBe && tBe.querySelector('.eb-fillbg');
+              const tIn = tBg && tBg.querySelector('div[style*="clip-path"]');
+              const cpT = tIn ? getComputedStyle(tIn).clipPath || '' : '';
+              const gBe = beOf(cgBG);
+              const gIn = gBe && gBe.querySelector('div[style*="clip-path"]');
+              const cpG = gIn ? getComputedStyle(gIn).clipPath || '' : '';
+              const hBe = beOf(cgBH);
+              const hIn = hBe && hBe.querySelector('div[style*="clip-path"]');
+              const cpH = hIn ? getComputedStyle(hIn).clipPath || '' : '';
+              const kids = tBe ? Array.from(tBe.children) : [];
+              const bgIdx = kids.indexOf(tBg), bodyIdx = kids.indexOf(tBe && tBe.querySelector('.eb-body'));
+              const rotStyle = gBe ? (gBe.getAttribute('style') || '') : '';
+              cgDomOk = /^polygon\(/.test(cpA) && cpA !== 'none'
+                && /^polygon\(/.test(cpE) && cpE !== 'none'
+                && /^polygon\(/.test(cpT) && cpT !== 'none'
+                && /^polygon\(/.test(cpG) && cpG !== 'none' && /rotate\(30deg\)/.test(rotStyle)
+                && /^polygon\(/.test(cpH) && cpH !== 'none'
+                && !!tBg && !!tBe.querySelector('.eb-body') && bgIdx >= 0 && bodyIdx > bgIdx
+                && !/NaN/.test(JSON.stringify(cgBlocks));
+              cgDomDbg = { cpA, cpE, cpT, cpG, cpH, rotStyle: rotStyle.slice(0, 120), bgIdx, bodyIdx };
+            } catch (_) {}
+          }
+          t('clip: custGeom DOM — computed polygon clip-path on fill, pic wrapper, text .eb-fillbg (before .eb-body), rot30 block transform, group child; no NaN',
+            cgDomOk, JSON.stringify(cgDomDbg).slice(0, 520));
+
+          let cgRerenderOk = false;
+          if (cgEl && cgBA.id && cgBT.id) {
+            try {
+              const before = [cgBA.content, cgBB.content, cgBT.content].join('|');
+              renderBlock(cgEl, sidCG, cgBA); renderBlock(cgEl, sidCG, cgBT); renderBlock(cgEl, sidCG, cgBG);
+              const after = [cgBA.content, cgBB.content, cgBT.content].join('|');
+              const aBe = cgEl.querySelector(`.edit-block[data-bid="${cgBA.id}"]`);
+              const aDiv = aBe && aBe.querySelector('div[style*="clip-path"]');
+              const tBe = cgEl.querySelector(`.edit-block[data-bid="${cgBT.id}"]`);
+              const tIn = tBe && tBe.querySelector('.eb-fillbg div[style*="clip-path"]');
+              cgRerenderOk = before === after && cgBlocks.length === 10
+                && /^polygon\(/.test(aDiv ? getComputedStyle(aDiv).clipPath || '' : '')
+                && /^polygon\(/.test(tIn ? getComputedStyle(tIn).clipPath || '' : '')
+                && cgEq(cgBT.imgFill && cgBT.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] });
+            } catch (_) {}
+          }
+          t('clip: custGeom re-render is idempotent — model content/imgFill.geom and computed polygon clip-path survive renderBlock', cgRerenderOk);
+
+          let cgCopyOk = false, cgRePasteOk = false, cgRePasteUndoOk = false, cgCopyDbg = {};
+          if (cgEl && cgBA.id && cgBE.id && cgBT.id) {
+            try {
+              const readPay = (model) => {
+                clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+                const el = cgEl.querySelector(`.edit-block[data-bid="${model.id}"]`);
+                if (el) selectBlock(el);
+                const pay = collectSelectionClipboardPayload();
+                const str = pay ? copyPayloadStrings(pay) : { html: '', plain: '' };
+                clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+                return { pay, str, it: pay && pay.items && pay.items[0] };
+              };
+              const pF = readPay(cgBA), pE = readPay(cgBE), pT = readPay(cgBT);
+              const nA = cgPoly([[0, 0], [100, 0], [100, 100], [50, 100], [0, 60]]);
+              const nE = cgPoly([[50, 0], [100, 100], [0, 100]]);
+              const nT = cgPoly([[50, 0], [100, 50], [50, 100], [0, 50]]);
+              cgCopyOk = !!(pF.it && pF.it.kind === 'block' && pF.it.model && String(pF.it.model.content || '').includes(nA)
+                  && String(pF.it.html || '').includes(nA) && String(pF.str.html || '').startsWith('<!--lcdeck-clip:')
+                  && String(pF.str.html || '').includes(nA) && !/clip-path/.test(pF.it.plain || ''))
+                && !!(pE.it && pE.it.kind === 'block' && String(pE.it.model && pE.it.model.content || '').includes(nE)
+                  && String(pE.it.html || '').includes(nE) && !/clip-path/.test(pE.it.plain || ''))
+                && !!(pT.it && pT.it.kind === 'block' && pT.it.model && pT.it.model.imgFill
+                  && cgEq(pT.it.model.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] })
+                  && String(pT.it.html || '').includes(nT) && String(pT.str.html || '').includes(nT)
+                  && /自定义图片底/.test(pT.it.plain || '') && !/clip-path/.test(pT.it.plain || ''));
+              const nBlk0 = ((slideStoreBySid(sidCG) || {}).blocks || []).length;
+              const nPages0 = liveSlides().length;
+              const added = pF.pay ? await doPasteParts({ html: pF.str.html, plain: pF.str.plain, payload: pF.pay }) : 0;
+              await new Promise((r) => setTimeout(r, 100));
+              const curBlocks = (slideStoreBySid(sidCG) || {}).blocks || [];
+              const addedB = curBlocks.find((b) => b !== cgBA && (b.content || '') === (cgBA.content || ''));
+              let addedCp = '';
+              if (addedB && addedB.id) {
+                const be = cgEl.querySelector(`.edit-block[data-bid="${addedB.id}"]`);
+                const dv = be && be.querySelector('div[style*="clip-path"]');
+                addedCp = dv ? getComputedStyle(dv).clipPath || '' : '';
+              }
+              cgRePasteOk = added >= 1 && liveSlides().length === nPages0 && curBlocks.length === nBlk0 + added
+                && !!addedB && /^polygon\(/.test(addedCp);
+              undo();
+              await new Promise((r) => setTimeout(r, 60));
+              const afterUndoBlocks = (slideStoreBySid(sidCG) || {}).blocks || [];
+              cgRePasteUndoOk = afterUndoBlocks.length === nBlk0 && liveSlides().length === nPages0;
+              clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+              cgCopyDbg = { pF: !!(pF.it && pF.it.kind === 'block'), pE: !!(pE.it && pE.it.kind === 'block'), pT: !!(pT.it && pT.it.kind === 'block'), added, nBlk0, now: curBlocks.length, afterUndo: afterUndoBlocks.length, addedCp: addedCp.slice(0, 40) };
+            } catch (_) {}
+          }
+          t('clip: custGeom object copy payload/HTML keeps polygon clip-path (text imgFill geom deep copy, plain text only); paste payload back preserves polygon + single undo restores block count',
+            cgCopyOk && cgRePasteOk && cgRePasteUndoOk, JSON.stringify({ copy: cgCopyOk, re: cgRePasteOk, undo: cgRePasteUndoOk, d: cgCopyDbg }).slice(0, 420));
+
+          let cgSlideCopyOk = false, cgSlideReOk = false;
+          if (cgEl) {
+            try {
+              const idx = liveSlides().indexOf(cgEl);
+              const sp = buildCopiedSlidePayload(idx);
+              const spStr = slidePayloadStrings(sp, cgEl);
+              const bs = JSON.stringify((sp && sp.blocks) || []);
+              const polyA = cgPoly([[0, 0], [100, 0], [100, 100], [50, 100], [0, 60]]);
+              const spTxt = ((sp && sp.blocks) || []).find((b) => b && b.imgFill && (b.content || '').includes('自定义图片底')) || {};
+              cgSlideCopyOk = !!sp && bs.includes(polyA) && bs.includes('clip-path:polygon(')
+                && cgEq(spTxt.imgFill && spTxt.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] })
+                && String(spStr.office || '').length > 0 && !/NaN/.test(String(spStr.office || ''))
+                && String(spStr.html || '').includes('lcdeck-slide:');
+              const nBefore = liveSlides().length;
+              const reSid = pasteSlidePayloadAsNewSlide(sp);
+              await new Promise((r) => setTimeout(r, 100));
+              const reEl = liveSlides().find((s) => sidOf(s) === reSid) || null;
+              const reBlocks = reSid ? (slideStoreBySid(reSid).blocks || []) : [];
+              const reFill = reBlocks.find((b) => (b.content || '') === (cgBA.content || '')) || {};
+              let reCp = '';
+              if (reEl && reFill.id) {
+                const be = reEl.querySelector(`.edit-block[data-bid="${reFill.id}"]`);
+                const dv = be && be.querySelector('div[style*="clip-path"]');
+                reCp = dv ? getComputedStyle(dv).clipPath || '' : '';
+              }
+              const reTxt = reBlocks.find((b) => b.imgFill && (b.content || '').includes('自定义图片底')) || {};
+              cgSlideReOk = !!reSid && liveSlides().length === nBefore + 1 && reBlocks.length === 10
+                && !!reFill.id && /^polygon\(/.test(reCp)
+                && !!reTxt.id && cgEq(reTxt.imgFill.geom, { prst: 'custom', pts: [[50, 0], [100, 50], [50, 100], [0, 50]] });
+              undo();
+              await new Promise((r) => setTimeout(r, 60));
+              const afterRe = liveSlides().length === nBefore;
+              undo();
+              await new Promise((r) => setTimeout(r, 60));
+              cgSlideReOk = cgSlideReOk && afterRe && liveSlides().length === npCG;
+              clearSelection(true); clearAuthoredSelection(true); clearExtraSel();
+              showSlide(0);
+            } catch (_) {}
+          }
+          t('clip: custGeom whole-slide copy payload/Office strings keep polygon + imgFill.geom; re-paste new page preserves custom clip-path, two undos restore pages to baseline',
+            cgSlideCopyOk && cgSlideReOk, JSON.stringify({ copy: cgSlideCopyOk, re: cgSlideReOk }).slice(0, 200));
+
+          // Slide 2 fallback paste: invalid custom → rectangle border-radius:2px (not ellipse); preset controls intact.
+          let cgFbPasteOk = false, cgFbDomOk = false, cgFbDbg = {};
+          try {
+            const nFb0 = liveSlides().length;
+            const sidFb = await pastePptxSlideAsNewSlide(cgParsed, 1);
+            await new Promise((r) => setTimeout(r, 120));
+            const fbEl = liveSlides().find((s) => sidOf(s) === sidFb) || null;
+            const fbBlocks = sidFb ? (slideStoreBySid(sidFb).blocks || []) : [];
+            const fbFill = (bg) => `<div style="width:100%;height:100%;background:${bg};border-radius:2px"></div>`;
+            const fbByBg = (bg) => fbBlocks.find((b) => (b.content || '').includes(`background:${bg};`)) || {};
+            const b999 = fbByBg('#999999'), b888 = fbByBg('#888888'), b777 = fbByBg('#777777'), b666 = fbByBg('#666666'), b555 = fbByBg('#555555');
+            const bRR = fbByBg('#4477AA'), bTri = fbByBg('#AA7744'), bPlain = fbByBg('#CCCCCC');
+            const bEll = fbBlocks.find((b) => /^<div style="position:relative;width:100%;height:100%;overflow:hidden;display:block;border-radius:50%;"><img /.test(b.content || '')) || {};
+            const rrExact = `<div style="width:100%;height:100%;background:#4477AA;border-radius:10.000% / 25.000%;"></div>`;
+            const triExact = `<div style="width:100%;height:100%;background:#AA7744;clip-path:polygon(50% 0%, 100% 100%, 0% 100%);"></div>`;
+            cgFbPasteOk = !!sidFb && liveSlides().length === nFb0 + 1 && fbBlocks.length === 9
+              && [b999, b888, b777, b666, b555].every((b, i) => (b.content || '') === fbFill(['#999999', '#888888', '#777777', '#666666', '#555555'][i]))
+              && (bRR.content || '') === rrExact && (bTri.content || '') === triExact
+              && (bPlain.content || '') === fbFill('#CCCCCC') && !!bEll.id;
+            if (fbEl) {
+              const cpOf = (b, sel) => {
+                const be = b && b.id ? fbEl.querySelector(`.edit-block[data-bid="${b.id}"]`) : null;
+                const el = be && be.querySelector(sel);
+                return el ? getComputedStyle(el).clipPath || '' : '';
+              };
+              const cp999 = cpOf(b999, 'div[style*="background:#999999"]');
+              const cpRR = cpOf(bRR, 'div[style*="border-radius"]');
+              const cpTri = cpOf(bTri, 'div[style*="clip-path"]');
+              const eBe = bEll.id ? fbEl.querySelector(`.edit-block[data-bid="${bEll.id}"]`) : null;
+              const eWrap = eBe && eBe.querySelector('div[style*="position:relative"]');
+              const eBr = eWrap ? getComputedStyle(eWrap).borderTopLeftRadius : '';
+              cgFbDomOk = cp999 === 'none' && /^polygon\(/.test(cpTri)
+                && (cpRR === 'none' || cpRR === '') && !!eWrap && eBr && eBr !== '0px';
+              cgFbDbg = { cp999, cpRR, cpTri, eBr, content999: b999.content };
+            }
+            undo();
+            await new Promise((r) => setTimeout(r, 60));
+            cgFbPasteOk = cgFbPasteOk && liveSlides().length === nFb0 && cgFbDomOk;
+            showSlide(0);
+          } catch (_) {}
+          t('clip: custGeom fallback paste — 5 invalid customs render rectangle border-radius:2px (no clip-path, ellipse prst ignored); roundRect/triangle/ellipse pic/plain controls unchanged; one undo removes page',
+            cgFbPasteOk, JSON.stringify(cgFbDbg).slice(0, 320));
+
+          // Office HTML export with custom geometry must not break escaping/geometry (free-block clean CSS unchanged).
+          let cgOffOk = false, cgOffDbg = {};
+          try {
+            const sidOff = await pastePptxSlideAsNewSlide(cgParsed, 0);
+            await new Promise((r) => setTimeout(r, 120));
+            const offEl = liveSlides().find((s) => sidOf(s) === sidOff) || null;
+            if (offEl) {
+              const off = buildOfficeSlideHtml(offEl) || '';
+              const od = new DOMParser().parseFromString(off, 'text/html');
+              const wrap = od.body.firstElementChild;
+              const oabs = Array.from(od.querySelectorAll('div')).filter((d) => d.style.position === 'absolute');
+              cgOffOk = !!wrap && wrap.style.width === '960pt' && wrap.style.height === '540pt'
+                && !/NaN/.test(off) && !/&quot;|&#34;|&amp;quot/.test(off)
+                && /自定义图片底/.test(off) && oabs.length >= 8;
+              cgOffDbg = { len: off.length, abs: oabs.length, nan: /NaN/.test(off), text: /自定义图片底/.test(off) };
+              undo();
+              await new Promise((r) => setTimeout(r, 60));
+              cgOffOk = cgOffOk && liveSlides().length === npCG;
+              showSlide(0);
+            }
+          } catch (_) {}
+          t('clip: custGeom Office HTML export — 960×540pt wrapper, no NaN/broken quotes, text kept, absolute blocks parse (free-block clean CSS unchanged); undo removes page',
+            cgOffOk, JSON.stringify(cgOffDbg).slice(0, 220));
+          showSlide(0);
+        } catch (e) { t('clip: custGeom fixture selftest block', false, String(e)); }
 
         // — PPTX a:tile picture fills (p:pic + p:sp tile-only): 96dpi natural-size cell, align/offset,
         //   flip none/x/y/xy, crop+alpha+geom combination, stretch priority, tile+text still text —
