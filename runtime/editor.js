@@ -4853,10 +4853,322 @@ function lcClipLineHeightRatio(cs) {
     return Math.round(Math.max(0.8, Math.min(3, r)) * 100) / 100;
   } catch (_) { return 1.3; }
 }
-// Clipboard-only native table serializer (opt-in sibling of nativeTableToCleanHtml): reads the
-// live table/cell computed styles, scales geometry/fonts into overlay-local px, and keeps cell
-// backgrounds/alignment/padding/borders/font weights. Office/PPTX callers keep the legacy
-// nativeTableToCleanHtml output byte-for-byte.
+// --- Clipboard-only live rich inline serializer (native authored text / table cell only) ---
+// Walks the live DOM, preserves semantic structure and inlines theme/class-driven computed
+// differences (strong/em/code/.cite/.cite-evid/links/images/lists) in overlay-local px.
+// Legacy cleanInlineCssHtml / nativeTableToCleanHtml / Office-PPTX paths are untouched.
+function lcClipEscAttr(v) {
+  return escapeHtml(String(v == null ? '' : v)).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function lcClipTransparentColor(v) {
+  const s = String(v || '').trim();
+  return !s || /^transparent$/i.test(s) || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)$/i.test(s);
+}
+function lcClipScaleCssPx(v, k) {
+  const s = String(v || '').trim();
+  if (!s || s === 'normal' || s === 'auto') return s;
+  if (/px$/i.test(s)) {
+    const n = parseFloat(s);
+    return isFinite(n) ? lcClipNum(n * k, 2) + 'px' : s;
+  }
+  return s;
+}
+function lcClipRadiusScaled(v, k) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  return s.split(/\s+/).map((tok) => {
+    if (!tok || tok === '/') return tok;
+    if (/%$/.test(tok)) return tok;
+    const n = parseFloat(tok);
+    return isFinite(n) ? lcClipNum(n * k, 2) + 'px' : tok;
+  }).join(' ');
+}
+function lcClipRadiusActive(v) {
+  const toks = String(v || '').split(/[\s/]+/).filter(Boolean);
+  return toks.length > 0 && toks.some((t) => Math.abs(parseFloat(t) || 0) > 0.001 || /%$/.test(t) && Math.abs(parseFloat(t) || 0) > 0.001);
+}
+function lcClipDecoSides(cs, k) {
+  return ['Top', 'Right', 'Bottom', 'Left'].map((side) => {
+    const bw = parseFloat(cs[`border${side}Width`]) || 0;
+    const bs = cs[`border${side}Style`] || 'none';
+    if (!(bw > 0) || bs === 'none' || bs === 'hidden') return '';
+    const bc = cs[`border${side}Color`] || cs.color || 'currentColor';
+    return `border-${side.toLowerCase()}:${lcClipNum(bw * k, 2)}px ${bs} ${bc}`;
+  }).filter(Boolean).join(';');
+}
+function lcClipDecorationCss(cs, pcs, k, force) {
+  const line = String(cs.textDecorationLine || 'none').trim();
+  if (!line || line === 'none') return '';
+  const style = cs.textDecorationStyle || 'solid';
+  const color = cs.textDecorationColor || cs.color || '';
+  const thickRaw = cs.textDecorationThickness || cs.webkitTextDecorationThickness || 'auto';
+  const offRaw = cs.textUnderlineOffset || cs.webkitTextUnderlineOffset || 'auto';
+  if (!force && pcs) {
+    const pline = String(pcs.textDecorationLine || 'none').trim();
+    const pstyle = pcs.textDecorationStyle || 'solid';
+    const pcolor = pcs.textDecorationColor || pcs.color || '';
+    const pthick = pcs.textDecorationThickness || pcs.webkitTextDecorationThickness || 'auto';
+    const poff = pcs.textUnderlineOffset || pcs.webkitTextUnderlineOffset || 'auto';
+    if (line === pline && style === pstyle && color === pcolor && thickRaw === pthick && offRaw === poff) return '';
+  }
+  const parts = [`text-decoration-line:${line}`, `text-decoration-style:${style}`];
+  if (color) parts.push(`text-decoration-color:${color}`);
+  if (thickRaw) parts.push(`text-decoration-thickness:${lcClipScaleCssPx(thickRaw, k)}`);
+  if (offRaw && offRaw !== 'auto') parts.push(`text-underline-offset:${lcClipScaleCssPx(offRaw, k)}`);
+  else if (offRaw === 'auto' && force) parts.push('text-underline-offset:auto');
+  return parts.join(';');
+}
+function lcClipBoxExtras(cs, k, skipPadding) {
+  const out = [];
+  const bg = cs.backgroundColor || '';
+  if (!lcClipTransparentColor(bg)) out.push(`background-color:${bg}`);
+  const bgi = cs.backgroundImage || '';
+  if (bgi && bgi !== 'none' && lcSafeInlineBackground(bgi)) out.push(`background-image:${bgi}`);
+  const borders = lcClipDecoSides(cs, k);
+  if (borders) out.push(borders);
+  const rad = lcClipRadiusScaled(cs.borderRadius, k);
+  if (lcClipRadiusActive(rad)) out.push(`border-radius:${rad}`);
+  if (!skipPadding) {
+    const pad = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map((v) => Math.max(0, parseFloat(v) || 0) * k);
+    if (pad.some((x) => Math.abs(x) > 0.01)) out.push(`padding:${pad.map((x) => lcClipNum(x, 2) + 'px').join(' ')}`);
+  }
+  return out;
+}
+function lcClipRootExtras(cs, k, skipBox) {
+  const out = [];
+  const op = parseFloat(cs.opacity);
+  if (isFinite(op) && op < 0.999) out.push(`opacity:${lcClipNum(op, 3)}`);
+  const deco = lcClipDecorationCss(cs, null, k, true);
+  if (deco) out.push(deco);
+  const tt = cs.textTransform || 'none';
+  if (tt && tt !== 'none') out.push(`text-transform:${tt}`);
+  const ow = cs.overflowWrap || '';
+  if (ow && ow !== 'normal') out.push(`overflow-wrap:${ow}`);
+  const wb = cs.wordBreak || '';
+  if (wb && wb !== 'normal') out.push(`word-break:${wb}`);
+  // Lists keep their own box (padding/border/background/radius) on the inner <ul>/<ol>.
+  // Putting the same box on the outer wrapper too would double indentation/borders.
+  if (!skipBox) out.push(...lcClipBoxExtras(cs, k));
+  return out.filter(Boolean).join(';');
+}
+function lcClipRichStyle(el, cs, pcs, k, opts) {
+  const out = [];
+  if (pcs) {
+    if (cs.color !== pcs.color) out.push(`color:${cs.color}`);
+    if (cs.fontFamily !== pcs.fontFamily) out.push(`font-family:${cssFontFamily(cs.fontFamily)}`);
+    if (cs.fontWeight !== pcs.fontWeight) out.push(`font-weight:${cs.fontWeight}`);
+    if (cs.fontStyle !== pcs.fontStyle) out.push(`font-style:${cs.fontStyle}`);
+    const explicitFs = /(?:^|;)\s*font-size\s*:/i.test((el && el.getAttribute('style')) || '');
+    if (cs.fontSize !== pcs.fontSize || explicitFs) out.push(`font-size:${lcClipNum((parseFloat(cs.fontSize) || 0) * k, 2)}px`);
+    const lh = lcClipLineHeightRatio(cs), plh = lcClipLineHeightRatio(pcs);
+    if (Math.abs(lh - plh) > 0.01) out.push(`line-height:${lcClipNum(lh, 4)}`);
+    const ls = cs.letterSpacing || 'normal', pls = pcs.letterSpacing || 'normal';
+    if (ls !== pls) out.push(`letter-spacing:${ls === 'normal' ? 'normal' : lcClipScaleCssPx(ls, k)}`);
+    const tt = cs.textTransform || 'none', ptt = pcs.textTransform || 'none';
+    if (tt !== ptt) out.push(`text-transform:${tt}`);
+    const va = cs.verticalAlign || 'baseline', pva = pcs.verticalAlign || 'baseline';
+    if (va !== pva) out.push(`vertical-align:${/px$/i.test(va) ? lcClipNum((parseFloat(va) || 0) * k, 2) + 'px' : va}`);
+    const ws = cs.whiteSpace || 'normal', pws = pcs.whiteSpace || 'normal';
+    if (ws !== pws && /^(normal|nowrap|pre|pre-wrap|pre-line|break-spaces)$/.test(ws)) out.push(`white-space:${ws}`);
+    const op = parseFloat(cs.opacity);
+    if (isFinite(op) && op < 0.999 && Math.abs(op - (parseFloat(pcs.opacity) || 1)) > 0.001) out.push(`opacity:${lcClipNum(op, 3)}`);
+    const deco = lcClipDecorationCss(cs, pcs, k, false);
+    if (deco) out.push(deco);
+    const ow = cs.overflowWrap || '', pow = pcs.overflowWrap || 'normal';
+    if (ow && ow !== 'normal' && ow !== pow) out.push(`overflow-wrap:${ow}`);
+    const wb = cs.wordBreak || '', pwb = pcs.wordBreak || 'normal';
+    if (wb && wb !== 'normal' && wb !== pwb) out.push(`word-break:${wb}`);
+  }
+  out.push(...lcClipBoxExtras(cs, k, !!(opts && opts.skipPadding)));
+  if (!opts || !opts.skipMargin) {
+    const mg = [cs.marginTop, cs.marginRight, cs.marginBottom, cs.marginLeft].map((v) => parseFloat(v) || 0);
+    if (mg.some((x) => Math.abs(x) > 0.01)) out.push(`margin:${mg.map((x) => lcClipNum(x * k, 2) + 'px').join(' ')}`);
+  }
+  return out.filter(Boolean).join(';');
+}
+function lcClipSafeImgSrc(raw) {
+  const u = String(raw || '').trim();
+  if (!u) return '';
+  if (/^(?:data:image\/|https?:|blob:)/i.test(u)) return u;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return '';
+  return u;
+}
+function lcClipSafeHref(raw) {
+  const u = String(raw || '').trim();
+  if (!u) return '';
+  if (/^javascript:/i.test(u)) return '';
+  return u;
+}
+function lcClipRichImg(el, slide, k, cs) {
+  const src = lcClipSafeImgSrc(el.getAttribute('src') || el.currentSrc || el.src || '');
+  if (!src) return '';
+  let box = null;
+  try { box = localBoxOf(slide, el); } catch (_) {}
+  let w = box && box.w > 0 ? box.w : 0;
+  let h = box && box.h > 0 ? box.h : 0;
+  if (!(w > 0)) w = (parseFloat(cs.width) || el.naturalWidth || 0) * k;
+  if (!(h > 0)) h = (parseFloat(cs.height) || el.naturalHeight || 0) * k;
+  const st = [];
+  if (w > 0) st.push(`width:${lcClipNum(w, 2)}px`);
+  if (h > 0) st.push(`height:${lcClipNum(h, 2)}px`);
+  if (cs.verticalAlign && cs.verticalAlign !== 'baseline') st.push(`vertical-align:${/px$/i.test(cs.verticalAlign) ? lcClipNum((parseFloat(cs.verticalAlign) || 0) * k, 2) + 'px' : cs.verticalAlign}`);
+  const rad = lcClipRadiusScaled(cs.borderRadius, k);
+  if (lcClipRadiusActive(rad)) st.push(`border-radius:${rad}`);
+  const alt = el.getAttribute('alt') || '';
+  return `<img src="${lcClipEscAttr(src)}" alt="${lcClipEscAttr(alt)}"${st.length ? ` style="${lcClipEscAttr(st.join(';'))}"` : ''}>`;
+}
+function nativeRichInlineHtml(rootEl, slide, k) {
+  if (!rootEl) return '';
+  const rootCs = getComputedStyle(rootEl);
+  const K = (isFinite(k) && k > 0) ? k : 1;
+  const serializeChildren = (parentEl, parentCs) => {
+    let out = '';
+    Array.from(parentEl.childNodes).forEach((node) => {
+      if (node.nodeType === 3) { out += escapeHtml(node.textContent || ''); return; }
+      if (node.nodeType !== 1) return;
+      out += serializeEl(node, parentCs);
+    });
+    return out;
+  };
+  const serializeEl = (el, pcs) => {
+    const tag = el.tagName.toUpperCase();
+    if (/^(SCRIPT|STYLE|META|LINK|NOSCRIPT|TEMPLATE|SVG|CANVAS|VIDEO|AUDIO|IFRAME|OBJECT|SELECT|TEXTAREA|INPUT|BUTTON)$/.test(tag)) return '';
+    let cs;
+    try { cs = getComputedStyle(el); } catch (_) { return ''; }
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || (parseFloat(cs.opacity) || 1) === 0) return '';
+    if (tag === 'BR') return '<br>';
+    if (tag === 'IMG') return lcClipRichImg(el, slide, K, cs);
+    if (tag === 'UL' || tag === 'OL') {
+      const st = [];
+      const ltype = cs.listStyleType || (tag === 'OL' ? 'decimal' : 'disc');
+      st.push(`list-style-type:${ltype}`);
+      if (cs.listStylePosition && cs.listStylePosition !== 'outside') st.push(`list-style-position:${cs.listStylePosition}`);
+      const pl = Math.max(0, parseFloat(cs.paddingLeft) || 0);
+      st.push(`padding:0 0 0 ${lcClipNum(pl * K, 2)}px`);
+      st.push('margin:0');
+      const delta = lcClipRichStyle(el, cs, pcs, K, { skipMargin: true, skipPadding: true });
+      if (delta) st.push(delta);
+      const outTag = tag.toLowerCase();
+      const startAttr = tag === 'OL' && /^\d+$/.test(el.getAttribute('start') || '') ? ` start="${el.getAttribute('start')}"` : '';
+      const styleAttr = st.filter(Boolean).join(';');
+      return `<${outTag}${startAttr}${styleAttr ? ` style="${lcClipEscAttr(styleAttr)}"` : ''}>${serializeChildren(el, cs)}</${outTag}>`;
+    }
+    const outTag = /^(A|B|STRONG|I|EM|U|S|STRIKE|DEL|INS|CODE|SUP|SUB|MARK|SPAN|LI|P|DIV|SMALL|ABBR|CITE|Q|BLOCKQUOTE)$/.test(tag) ? tag.toLowerCase() : 'span';
+    let attrs = '';
+    if (tag === 'A') {
+      const href = lcClipSafeHref(el.getAttribute('href') || el.href || '');
+      if (href) attrs += ` href="${lcClipEscAttr(href)}"`;
+      const title = el.getAttribute('title');
+      if (title) attrs += ` title="${lcClipEscAttr(title)}"`;
+    }
+    if (tag === 'LI' && /^-?\d+$/.test(el.getAttribute('value') || '')) attrs += ` value="${el.getAttribute('value')}"`;
+    const st = lcClipRichStyle(el, cs, pcs, K);
+    if (st) attrs += ` style="${lcClipEscAttr(st)}"`;
+    return `<${outTag}${attrs}>${serializeChildren(el, cs)}</${outTag}>`;
+  };
+  if (rootEl.tagName === 'UL' || rootEl.tagName === 'OL') return serializeEl(rootEl, rootCs);
+  return serializeChildren(rootEl, rootCs);
+}
+
+// --- Clipboard-only native table serializer: live computed styles, rich cell HTML, merged grid ---
+function lcClipTableGrid(tbl, slide, kTable) {
+  const rows = Array.from(tbl.querySelectorAll('tr'));
+  const occ = [];
+  const cells = [];
+  let colCount = 0;
+  rows.forEach((tr, r) => {
+    occ[r] = occ[r] || [];
+    let c = 0;
+    Array.from(tr.children).forEach((cell) => {
+      if (!/^(TD|TH)$/.test(cell.tagName)) return;
+      while (occ[r][c]) c++;
+      const colspan = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
+      let rowspan = parseInt(cell.getAttribute('rowspan') || '1', 10);
+      if (!isFinite(rowspan) || rowspan < 1) rowspan = 1;
+      rowspan = Math.min(rowspan, rows.length - r);
+      let w = 0;
+      try { w = localBoxOf(slide, cell).w; } catch (_) {}
+      if (!(w > 0)) w = (cell.offsetWidth || 0) * (lcClipOverlayScale(slide, cell) || kTable);
+      cells.push({ el: cell, row: r, col: c, colspan, rowspan, w });
+      for (let rr = r; rr < r + rowspan; rr++) {
+        occ[rr] = occ[rr] || [];
+        for (let cc = c; cc < c + colspan; cc++) occ[rr][cc] = true;
+      }
+      c += colspan;
+      if (c > colCount) colCount = c;
+    });
+    if (occ[r].length > colCount) colCount = occ[r].length;
+  });
+  return { rows, cells, colCount };
+}
+function lcClipTableColumnWidths(tbl, slide, kTable, grid) {
+  const cols = Math.max(0, grid.colCount || 0);
+  if (!cols) return [];
+  // 1. Prefer a complete <colgroup>, expanding col[span].
+  const colEls = Array.from(tbl.querySelectorAll('col'));
+  if (colEls.length) {
+    const fromCols = [];
+    colEls.forEach((col) => {
+      let w = 0;
+      const m = /(?:^|;)\s*width\s*:\s*([\d.]+)px/i.exec(col.getAttribute('style') || '');
+      if (m) w = parseFloat(m[1]);
+      if (!(w > 0)) {
+        try { w = parseFloat(getComputedStyle(col).width); } catch (_) {}
+      }
+      const span = Math.max(1, parseInt(col.getAttribute('span') || '1', 10) || 1);
+      for (let i = 0; i < span; i++) fromCols.push(w > 0 ? w * kTable : 0);
+    });
+    if (fromCols.length === cols && fromCols.every((w) => w > 0)) return fromCols;
+  }
+  // 2. Reconstruct columns from live cell boxes on the real rowspan/colspan grid.
+  const widths = new Array(cols).fill(0);
+  const sums = new Array(cols).fill(0), counts = new Array(cols).fill(0);
+  grid.cells.forEach((c) => {
+    if (c.colspan === 1 && c.col >= 0 && c.col < cols && c.w > 0) { sums[c.col] += c.w; counts[c.col]++; }
+  });
+  for (let i = 0; i < cols; i++) if (counts[i]) widths[i] = sums[i] / counts[i];
+  let changed = true, guard = 0;
+  while (changed && guard++ < cols * 3 + 6) {
+    changed = false;
+    grid.cells.forEach((c) => {
+      if (c.colspan <= 1 || c.w <= 0 || c.col < 0) return;
+      let sum = 0, unknown = 0;
+      for (let i = 0; i < c.colspan; i++) {
+        const idx = c.col + i;
+        if (idx >= cols) return;
+        if (widths[idx] > 0) sum += widths[idx]; else unknown++;
+      }
+      if (unknown > 0) {
+        const rem = c.w - sum;
+        if (rem > 0) {
+          const each = rem / unknown;
+          for (let i = 0; i < c.colspan; i++) {
+            const idx = c.col + i;
+            if (!(widths[idx] > 0)) widths[idx] = each;
+          }
+          changed = true;
+        }
+      }
+    });
+  }
+  let tableBoxW = 0;
+  try { tableBoxW = localBoxOf(slide, tbl).w; } catch (_) {}
+  if (!(tableBoxW > 0)) tableBoxW = (tbl.offsetWidth || 0) * kTable;
+  const knownSum = widths.reduce((a, b) => a + (b > 0 ? b : 0), 0);
+  const unknownIdx = [];
+  for (let i = 0; i < cols; i++) if (!(widths[i] > 0)) unknownIdx.push(i);
+  if (unknownIdx.length) {
+    const rem = Math.max(0, (tableBoxW > 0 ? tableBoxW : knownSum || 1) - knownSum);
+    const each = (rem > 0 ? rem : (tableBoxW || 1) / cols) / unknownIdx.length;
+    unknownIdx.forEach((i) => { widths[i] = each; });
+  }
+  const total = widths.reduce((a, b) => a + b, 0);
+  if (tableBoxW > 0 && total > 0) {
+    const f = tableBoxW / total;
+    for (let i = 0; i < cols; i++) widths[i] *= f;
+  }
+  return widths;
+}
 function nativeTableToClipboardHtml(tbl, slide) {
   const liveRows = Array.from(tbl.querySelectorAll('tr'));
   if (!liveRows.length) return nativeTableToCleanHtml(tbl);
@@ -4865,25 +5177,8 @@ function nativeTableToClipboardHtml(tbl, slide) {
   const tableFsPx = parseFloat(csT.fontSize) || 24;
   const tableFsPt = lcClipNum(Math.max(6, Math.min(96, tableFsPx * kTable * 0.75)), 1);
   const tableLh = lcClipLineHeightRatio(csT);
-  const colWidths = [];
-  Array.from(tbl.querySelectorAll('col')).forEach((col) => {
-    let w = 0;
-    try { w = parseFloat(getComputedStyle(col).width); } catch (_) {}
-    if (!(w > 0)) {
-      const m = /(?:^|;)\s*width\s*:\s*([\d.]+)px/i.exec(col.getAttribute('style') || '');
-      if (m) w = parseFloat(m[1]);
-    }
-    if (w > 0) colWidths.push(w * kTable);
-  });
-  if (!colWidths.length && liveRows[0]) {
-    Array.from(liveRows[0].children).filter((c) => /^(TD|TH)$/.test(c.tagName)).forEach((cell) => {
-      const span = Math.max(1, parseInt(cell.getAttribute('colspan') || '1', 10) || 1);
-      let w = 0;
-      try { w = localBoxOf(slide, cell).w; } catch (_) {}
-      if (!(w > 0)) w = (cell.offsetWidth || 0) * kTable;
-      if (w > 0) for (let i = 0; i < span; i++) colWidths.push(w / span);
-    });
-  }
+  const grid = lcClipTableGrid(tbl, slide, kTable);
+  const colWidths = lcClipTableColumnWidths(tbl, slide, kTable, grid);
   const colgroup = colWidths.length
     ? `<colgroup>${colWidths.map((w) => `<col style="width:${lcClipNum(w, 2)}px">`).join('')}</colgroup>` : '';
   const rowsHtml = [];
@@ -4925,7 +5220,7 @@ function nativeTableToClipboardHtml(tbl, slide) {
       const rspan = parseInt(liveTd.getAttribute('rowspan') || '1', 10) || 1;
       const attrs = `${span > 1 ? ` colspan="${span}"` : ''}${rspan > 1 ? ` rowspan="${rspan}"` : ''}`;
       const tag = liveTd.tagName === 'TH' ? 'th' : 'td';
-      const inner = cleanInlineCssHtml(liveTd.innerHTML || '', true, false, ck);
+      const inner = nativeRichInlineHtml(liveTd, slide, ck);
       cells.push(`<${tag}${attrs} style="${st}">${inner}</${tag}>`);
     });
     if (cells.length) rowsHtml.push(`<tr style="height:${lcClipNum(trH, 2)}px">${cells.join('')}</tr>`);
@@ -4978,7 +5273,10 @@ function collectSelectionClipboardPayload() {
         // cs.fontFamily on macOS Chrome is `"PingFang SC", "Microsoft YaHei", ...` — raw double
         // quotes would truncate the enclosing style="…" attribute; normalize them to single quotes.
         style = `font-size:${lcClipNum(fsPt, 4)}pt;font-family:${cssFontFamily(cs.fontFamily)};color:${cs.color};font-weight:${cs.fontWeight};font-style:${cs.fontStyle};line-height:${lcClipNum(lhRatio, 4)};text-align:${align};${ws}${ls}`;
-        html = `<div style="${style}">${cleanInlineCssHtml(el.innerHTML, true, false, kToOverlay)}</div>`;
+        const isListRoot = el.tagName === 'UL' || el.tagName === 'OL';
+        const richExtra = lcClipRootExtras(cs, kToOverlay, isListRoot);
+        if (richExtra) style += richExtra + ';';
+        html = `<div style="${style}">${nativeRichInlineHtml(el, slide, kToOverlay)}</div>`;
         plain = (el.innerText || el.textContent || '').trim();
       }
       outItems.push({ kind: 'authored', isImg, src, html, plain, style, x: Math.round(box.x), y: Math.round(box.y), w: Math.max(80, Math.round(box.w)) });
@@ -13197,6 +13495,429 @@ if (new URLSearchParams(location.search).has('selftest')) setTimeout(async () =>
           }
           try { showSlide(ofPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
         } catch (e) { t('clip: object fidelity selftest block', false, String(e && e.stack || e)); }
+
+        // --- object clipboard rich inline + lists + merged-cell table grid ---
+        try {
+          const orSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const orPrevIdx = editIdx;
+          const orStyleMap = (st) => {
+            const o = {};
+            String(st || '').split(';').forEach((d) => { const i = d.indexOf(':'); if (i > 0) o[d.slice(0, i).trim().toLowerCase()] = d.slice(i + 1).trim(); });
+            return o;
+          };
+          const orNum = (v, dp) => { const n = Number(v); if (!isFinite(n)) return '0'; const p = Math.pow(10, dp == null ? 2 : dp); return String(Math.round(n * p) / p); };
+          const orScaledPx = (v, k) => orNum((parseFloat(v) || 0) * k, 2) + 'px';
+          const orTransparent = (v) => !v || /^transparent$/i.test(v) || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)$/i.test(v);
+          const orRadiusScaled = (v, k) => String(v || '').trim().split(/\s+/).map((t) => /%$/.test(t) ? t : (isFinite(parseFloat(t)) ? orNum(parseFloat(t) * k, 2) + 'px' : t)).join(' ');
+          const orRadiusActive = (v) => String(v || '').split(/[\s/]+/).filter(Boolean).some((t) => Math.abs(parseFloat(t) || 0) > .001);
+          const orRichCheck = (parsedEl, liveEl, parentCs, k) => {
+            const fails = [];
+            if (!parsedEl) return ['missing'];
+            const cs = getComputedStyle(liveEl), st = orStyleMap(parsedEl.getAttribute('style'));
+            const chk = (ok, name) => { if (!ok) fails.push(name + ' got=' + (st[name] || '') + ' want=' + cs); };
+            if (cs.color !== parentCs.color && st['color'] !== cs.color) fails.push('color got=' + (st['color'] || '') + ' want=' + cs.color);
+            if (cs.fontWeight !== parentCs.fontWeight && st['font-weight'] !== cs.fontWeight) fails.push('font-weight got=' + (st['font-weight'] || '') + ' want=' + cs.fontWeight);
+            if (cs.fontStyle !== parentCs.fontStyle && st['font-style'] !== cs.fontStyle) fails.push('font-style got=' + (st['font-style'] || '') + ' want=' + cs.fontStyle);
+            if (cs.fontFamily !== parentCs.fontFamily) {
+              const wantFf = String(cs.fontFamily).replace(/["\\]/g, "'").replace(/\s+/g, ' ').trim();
+              if (st['font-family'] !== wantFf) fails.push('font-family got=' + (st['font-family'] || '') + ' want=' + wantFf);
+            }
+            if (cs.fontSize !== parentCs.fontSize && st['font-size'] !== orScaledPx(cs.fontSize, k)) fails.push('font-size got=' + (st['font-size'] || '') + ' want=' + orScaledPx(cs.fontSize, k));
+            if (!orTransparent(cs.backgroundColor) && st['background-color'] !== cs.backgroundColor) fails.push('background-color got=' + (st['background-color'] || '') + ' want=' + cs.backgroundColor);
+            if (cs.backgroundImage && cs.backgroundImage !== 'none' && lcSafeInlineBackground(cs.backgroundImage) && st['background-image'] !== cs.backgroundImage) fails.push('background-image got=' + (st['background-image'] || '') + ' want=' + cs.backgroundImage);
+            if (parseFloat(cs.opacity) < .999 && Math.abs(parseFloat(st['opacity'] || '1') - parseFloat(cs.opacity)) > .002) fails.push('opacity got=' + (st['opacity'] || '') + ' want=' + cs.opacity);
+            if (cs.textDecorationLine && cs.textDecorationLine !== 'none' && st['text-decoration-line'] !== cs.textDecorationLine) fails.push('text-decoration-line got=' + (st['text-decoration-line'] || '') + ' want=' + cs.textDecorationLine);
+            ['top', 'right', 'bottom', 'left'].forEach((side) => {
+              const bw = parseFloat(cs[`border${side[0].toUpperCase() + side.slice(1)}Width`]) || 0;
+              const bs = cs[`border${side[0].toUpperCase() + side.slice(1)}Style`] || 'none';
+              if (bw > 0 && bs !== 'none' && bs !== 'hidden') {
+                const got = st['border-' + side] || '';
+                const bc = cs[`border${side[0].toUpperCase() + side.slice(1)}Color`] || cs.color;
+                const want = `${orNum(bw * k, 2)}px ${bs} ${bc}`;
+                if (got !== want) fails.push('border-' + side + ' got=' + got + ' want=' + want);
+              }
+            });
+            if (orRadiusActive(cs.borderRadius) && st['border-radius'] !== orRadiusScaled(cs.borderRadius, k)) fails.push('border-radius got=' + (st['border-radius'] || '') + ' want=' + orRadiusScaled(cs.borderRadius, k));
+            const pop = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map((v) => parseFloat(v) || 0);
+            if (pop.some((x) => x > .01)) {
+              const wantPad = pop.map((x) => orNum(x * k, 2) + 'px').join(' ');
+              if (st['padding'] !== wantPad) fails.push('padding got=' + (st['padding'] || '') + ' want=' + wantPad);
+            }
+            return fails;
+          };
+          // pick a fresh host slide (slide 1) after previous block reset
+          const orRichSlideIdx = liveSlides().length > 1 ? 1 : 0;
+          showSlide(orRichSlideIdx); await orSleep(420);
+          const orRichSlide = liveSlides()[orRichSlideIdx];
+          const orRichHost = orRichSlide.querySelector('.stage-canvas') || orRichSlide;
+          const orTmp = document.createElement('div');
+          orTmp.dataset.eid = sidOf(orRichSlide) + ':orclip90';
+          orTmp.style.cssText = 'position:absolute;left:20px;top:20px;width:560px;font-size:22px;line-height:1.4;color:rgb(20, 30, 40);font-weight:400;text-align:left;overflow-wrap:anywhere;word-break:break-word;text-transform:uppercase;';
+          const orPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+          orTmp.innerHTML = '<strong id="or-strong" class="x y">粗体词</strong> <em id="or-em">斜体词</em> <code id="or-code">inlineCode()</code> '
+            + '<span class="cite" id="or-cite">[引用来源]</span> <a id="or-a" href="https://example.com/a?x=1&amp;y=2" title="示例链接">链接文字</a> '
+            + '<a id="or-bad-a" href="javascript:alert(1)">坏链</a> <img id="or-img" src="' + orPng + '" alt="点图" style="width:18px;height:12px;vertical-align:middle;border-radius:3px;"> '
+            + '<span id="or-box" style="font-size:14px;line-height:1.6;letter-spacing:1px;text-transform:capitalize;color:rgb(150, 30, 20);text-decoration:underline dotted rgb(200, 0, 0);text-decoration-thickness:2px;text-underline-offset:3px;background:linear-gradient(rgb(200, 0, 0), rgb(0, 0, 255));border:1px solid rgb(10, 20, 30);border-radius:4px;padding:2px 4px;">样式盒</span> '
+            + '<span id="or-hidden" style="display:none">隐藏词</span><script>window.__orBad=1;</script>';
+          orRichHost.appendChild(orTmp);
+          let orRichOk = false, orRichDbg = {};
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orTmp);
+            const orRichK = lcClipOverlayScale(orRichSlide, orTmp);
+            const orRichPay = collectSelectionClipboardPayload();
+            const orRichIt = orRichPay && orRichPay.items && orRichPay.items[0];
+            const orRichOuter = orStyleMap((orRichIt && orRichIt.style) || '');
+            const orRichDoc = new DOMParser().parseFromString((orRichIt && orRichIt.html) || '', 'text/html');
+            const orRootDiv = orRichDoc.body.firstElementChild;
+            const orFindByText = (txt) => Array.from(orRootDiv ? orRootDiv.querySelectorAll('*') : []).find((e) => (e.textContent || '').trim() === txt) || null;
+            const orStrong = orRootDiv && orRootDiv.querySelector('strong');
+            const orEm = orRootDiv && orRootDiv.querySelector('em');
+            const orCode = orRootDiv && orRootDiv.querySelector('code');
+            const orLink = Array.from(orRootDiv ? orRootDiv.querySelectorAll('a') : []).find((a) => (a.textContent || '').trim() === '链接文字') || null;
+            const orBadLink = Array.from(orRootDiv ? orRootDiv.querySelectorAll('a') : []).find((a) => (a.textContent || '').trim() === '坏链') || null;
+            const orCiteLive = orTmp.querySelector('#or-cite');
+            const orCiteParsed = orFindByText('[引用来源]');
+            const orBoxLive = orTmp.querySelector('#or-box');
+            const orBoxParsed = orFindByText('样式盒');
+            const orRootCs = getComputedStyle(orTmp);
+            const orParentOf = (sel) => getComputedStyle(orTmp);
+            const orFails = [];
+            if (!orRichIt) orFails.push('no payload');
+            if (orRichDoc.querySelector('script')) orFails.push('script kept');
+            if ((orRootDiv && orRootDiv.textContent || '').includes('隐藏词')) orFails.push('hidden kept');
+            if (orFails.length === 0) {
+              const orLiveStrong = orTmp.querySelector('#or-strong');
+              const orLiveEm = orTmp.querySelector('#or-em');
+              const orLiveCode = orTmp.querySelector('#or-code');
+              const orLiveLink = orTmp.querySelector('#or-a');
+              const orC1 = orRichCheck(orStrong, orLiveStrong, orRootCs, orRichK);
+              const orC2 = orRichCheck(orEm, orLiveEm, orRootCs, orRichK);
+              const orC3 = orRichCheck(orCode, orLiveCode, orRootCs, orRichK);
+              const orC4 = orRichCheck(orCiteParsed, orCiteLive, orRootCs, orRichK);
+              const orC5 = orRichCheck(orLink, orLiveLink, orRootCs, orRichK);
+              if (orC1.length) orFails.push('strong:' + orC1.join(','));
+              if (orC2.length) orFails.push('em:' + orC2.join(','));
+              if (orC3.length) orFails.push('code:' + orC3.join(','));
+              if (orC4.length) orFails.push('cite:' + orC4.join(','));
+              if (orC5.length) orFails.push('a:' + orC5.join(','));
+              if (!orLink || orLink.getAttribute('href') !== 'https://example.com/a?x=1&y=2' || orLink.getAttribute('title') !== '示例链接') orFails.push('link attrs');
+              if (orBadLink && orBadLink.getAttribute('href')) orFails.push('js href kept');
+              // class/id/data stripped everywhere
+              const orLeaks = Array.from(orRootDiv ? orRootDiv.querySelectorAll('*') : []).filter((e) => e.hasAttribute('class') || e.hasAttribute('id') || Array.from(e.attributes).some((a) => a.name.startsWith('data-'))).map((e) => e.tagName);
+              if (orLeaks.length) orFails.push('attr leak:' + orLeaks.join(','));
+              // inline box style
+              const orBoxSt = orStyleMap(orBoxParsed && orBoxParsed.getAttribute('style'));
+              const orBoxLiveCs = getComputedStyle(orBoxLive);
+              const orBoxChecks = [
+                ['font-size', orScaledPx(orBoxLiveCs.fontSize, orRichK)],
+                ['line-height', String(Math.round(parseFloat(orBoxLiveCs.lineHeight) / parseFloat(orBoxLiveCs.fontSize) * 100) / 100)],
+                ['letter-spacing', orScaledPx(orBoxLiveCs.letterSpacing, orRichK)],
+                ['text-transform', orBoxLiveCs.textTransform],
+                ['text-decoration-line', orBoxLiveCs.textDecorationLine],
+                ['text-decoration-style', orBoxLiveCs.textDecorationStyle],
+                ['text-decoration-color', orBoxLiveCs.textDecorationColor],
+                ['text-decoration-thickness', orScaledPx(orBoxLiveCs.textDecorationThickness, orRichK)],
+                ['text-underline-offset', orScaledPx(orBoxLiveCs.textUnderlineOffset, orRichK)],
+                ['border-top', `${orNum(parseFloat(orBoxLiveCs.borderTopWidth) * orRichK, 2)}px ${orBoxLiveCs.borderTopStyle} ${orBoxLiveCs.borderTopColor}`],
+                ['border-radius', orRadiusScaled(orBoxLiveCs.borderRadius, orRichK)],
+                ['padding', [orBoxLiveCs.paddingTop, orBoxLiveCs.paddingRight, orBoxLiveCs.paddingBottom, orBoxLiveCs.paddingLeft].map((v) => orScaledPx(v, orRichK)).join(' ')],
+              ];
+              orBoxChecks.forEach(([name, want]) => { if (orBoxSt[name] !== want) orFails.push('box.' + name + ' got=' + (orBoxSt[name] || '') + ' want=' + want); });
+              if (!String(orBoxSt['background-image'] || '').includes('linear-gradient')) orFails.push('box gradient missing');
+              // outer wrapper extras (overflow-wrap / word-break / text-transform)
+              if (orRichOuter['overflow-wrap'] !== 'anywhere') orFails.push('outer overflow-wrap');
+              if (orRichOuter['word-break'] !== 'break-word') orFails.push('outer word-break');
+              if (orRichOuter['text-transform'] !== 'uppercase') orFails.push('outer text-transform');
+              // inline img
+              const orImgLive = orTmp.querySelector('#or-img');
+              const orImgParsed = orRootDiv && orRootDiv.querySelector('img');
+              if (!orImgParsed) orFails.push('img missing');
+              else {
+                const orImgSt = orStyleMap(orImgParsed.getAttribute('style'));
+                const orImgK = lcClipOverlayScale(orRichSlide, orImgLive);
+                const orImgBox = localBoxOf(orRichSlide, orImgLive);
+                if (orImgParsed.getAttribute('src') !== orPng) orFails.push('img src');
+                if (orImgParsed.getAttribute('alt') !== '点图') orFails.push('img alt');
+                if (orImgSt['width'] !== orScaledPx(String(orImgBox.w) + 'px', 1)) orFails.push('img w got=' + orImgSt['width'] + ' want=' + orScaledPx(String(orImgBox.w) + 'px', 1));
+                if (orImgSt['height'] !== orScaledPx(String(orImgBox.h) + 'px', 1)) orFails.push('img h got=' + orImgSt['height'] + ' want=' + orScaledPx(String(orImgBox.h) + 'px', 1));
+                if (orImgSt['vertical-align'] !== 'middle') orFails.push('img va got=' + orImgSt['vertical-align']);
+                if (orImgSt['border-radius'] !== orRadiusScaled('3px', orImgK)) orFails.push('img rad got=' + orImgSt['border-radius']);
+              }
+            }
+            orRichOk = orFails.length === 0;
+            orRichDbg = { k: +orRichK.toFixed(3), fails: orFails, html: String((orRichIt && orRichIt.html) || '').slice(0, 420) };
+            t('clip: native rich inline serializer inlines class-driven computed styles (strong/em/code/.cite/a/img) with overlay scale, strips attrs, keeps href/alt, skips hidden/script',
+              orRichOk, JSON.stringify(orRichDbg).slice(0, 620));
+            // root payload sanity: outer style still has legacy font-size/lh/align fields
+            if (orRichIt) {
+              const orOuterOk = !!orRichOuter['font-size'] && !!orRichOuter['line-height'] && orRichOuter['text-align'] === 'left'
+                && /^\d+(?:\.\d+)?pt$/.test(orRichOuter['font-size']);
+              t('clip: rich native text keeps div wrapper legacy style fields (font-size pt/line-height/text-align)', orOuterOk, JSON.stringify(orRichOuter).slice(0, 260));
+            }
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (orTmp.parentNode) orTmp.remove();
+          }
+
+          // --- root list container + nested list marker/indent ---
+          const orList = document.createElement('ul');
+          orList.dataset.eid = sidOf(orRichSlide) + ':orclip91';
+          orList.style.cssText = 'position:absolute;left:30px;top:30px;width:420px;font-size:20px;line-height:1.4;color:rgb(30, 40, 50);';
+          orList.innerHTML = '<li>一级 <strong>粗</strong><ul><li>二级 <span class="cite">[引]</span></li></ul></li><li>另一个</li>';
+          const orOl = document.createElement('ol');
+          orOl.dataset.eid = sidOf(orRichSlide) + ':orclip92';
+          orOl.start = '3';
+          orOl.style.cssText = 'position:absolute;left:30px;top:180px;width:420px;font-size:20px;line-height:1.4;color:rgb(30, 40, 50);';
+          orOl.innerHTML = '<li>有序甲</li><li>有序乙</li>';
+          orRichHost.appendChild(orList); orRichHost.appendChild(orOl);
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orList);
+            const orListK = lcClipOverlayScale(orRichSlide, orList);
+            const orListPay = collectSelectionClipboardPayload();
+            const orListIt = orListPay && orListPay.items && orListPay.items[0];
+            const orListDoc = new DOMParser().parseFromString((orListIt && orListIt.html) || '', 'text/html');
+            const orOuterD = orListDoc.body.firstElementChild;
+            const orUl = orOuterD && orOuterD.querySelector('ul');
+            const orNested = orUl ? orUl.querySelector('ul') : null;
+            const orUls = orOuterD ? Array.from(orOuterD.querySelectorAll('ul')) : [];
+            const orLis = orOuterD ? Array.from(orOuterD.querySelectorAll('li')) : [];
+            const orUlSt = orStyleMap(orUl && orUl.getAttribute('style'));
+            const orNestSt = orStyleMap(orNested && orNested.getAttribute('style'));
+            const orListOuterSt = orStyleMap(orOuterD && orOuterD.getAttribute('style'));
+            const orListCs = getComputedStyle(orList);
+            const orLiCs = getComputedStyle(orList.querySelector('li'));
+            const orListChecks = [];
+            if (!orOuterD || orOuterD.tagName.toLowerCase() !== 'div') orListChecks.push('no outer div');
+            if (orListOuterSt['padding'] || orListOuterSt['border-top']) orListChecks.push('outer list wrapper duplicates list box (padding/border)');
+            if (!orUl || orUl.tagName.toLowerCase() !== 'ul') orListChecks.push('root ul container missing');
+            if (!orNested || orUls.length !== 2) orListChecks.push('nested ul count=' + orUls.length);
+            if (orLis.length !== 3) orListChecks.push('li count=' + orLis.length);
+            if (orUlSt['list-style-type'] !== orListCs.listStyleType) orListChecks.push('ul list-style got=' + orUlSt['list-style-type'] + ' want=' + orListCs.listStyleType);
+            const orExpPad = `0 0 0 ${orNum(parseFloat(orListCs.paddingLeft) * orListK, 2)}px`;
+            if (orUlSt['padding'] !== orExpPad) orListChecks.push('ul padding got=' + orUlSt['padding'] + ' want=' + orExpPad);
+            if (orUlSt['margin'] !== '0') orListChecks.push('ul margin got=' + orUlSt['margin']);
+            if (orNested) {
+              const orNestCs = getComputedStyle(orList.querySelector('ul'));
+              const orExpNest = `0 0 0 ${orNum(parseFloat(orNestCs.paddingLeft) * orListK, 2)}px`;
+              if (orNestSt['padding'] !== orExpNest) orListChecks.push('nested padding got=' + orNestSt['padding'] + ' want=' + orExpNest);
+              if (orNestSt['margin'] !== '0') orListChecks.push('nested margin got=' + orNestSt['margin']);
+              if (orNestSt['list-style-type'] !== orNestCs.listStyleType) orListChecks.push('nested list-style got=' + orNestSt['list-style-type'] + ' want=' + orNestCs.listStyleType);
+            }
+            const orLiParsedSt = orStyleMap(orLis[0] && orLis[0].getAttribute('style'));
+            const orLiMg = [orLiCs.marginTop, orLiCs.marginRight, orLiCs.marginBottom, orLiCs.marginLeft].map((v) => orNum((parseFloat(v) || 0) * orListK, 2) + 'px').join(' ');
+            if (orLiParsedSt['margin'] !== orLiMg) orListChecks.push('li margin got=' + orLiParsedSt['margin'] + ' want=' + orLiMg);
+            t('clip: list root keeps ul/ol container, nested list levels, marker list-style-type, scaled padding-left and margin reset',
+              orListChecks.length === 0, JSON.stringify({ k: +orListK.toFixed(3), checks: orListChecks, ulStyle: orUl && orUl.getAttribute('style'), nested: orNested && orNested.getAttribute('style') }).slice(0, 460));
+            // ordered list start + marker type
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orOl);
+            const orOlK = lcClipOverlayScale(orRichSlide, orOl);
+            const orOlPay = collectSelectionClipboardPayload();
+            const orOlIt = orOlPay && orOlPay.items && orOlPay.items[0];
+            const orOlDoc = new DOMParser().parseFromString((orOlIt && orOlIt.html) || '', 'text/html');
+            const orOlEl = orOlDoc.querySelector('ol');
+            const orOlSt = orStyleMap(orOlEl && orOlEl.getAttribute('style'));
+            const orOlCs = getComputedStyle(orOl);
+            const orOlOk = !!orOlEl && orOlEl.getAttribute('start') === '3' && orOlSt['list-style-type'] === orOlCs.listStyleType
+              && orOlSt['padding'] === `0 0 0 ${orNum(parseFloat(orOlCs.paddingLeft) * orOlK, 2)}px` && orOlSt['margin'] === '0';
+            t('clip: ordered list root keeps <ol start> + computed list-style-type and overlay padding-left',
+              orOlOk, JSON.stringify({ start: orOlEl && orOlEl.getAttribute('start'), style: orOlEl && orOlEl.getAttribute('style') }).slice(0, 300));
+            // list same-deck paste visual + undo
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orList);
+            const orLpPay = collectSelectionClipboardPayload();
+            const orLpStr = copyPayloadStrings(orLpPay);
+            const orLpSid = sidOf(orRichSlide);
+            const orLpB0 = ((slideStoreBySid(orLpSid) || {}).blocks || []).length;
+            const orLpAdded = await doPasteParts({ html: orLpStr.html, plain: orLpStr.plain, payload: orLpPay });
+            await orSleep(120);
+            const orLpBs = (slideStoreBySid(orLpSid) || {}).blocks || [];
+            const orLpM = orLpBs[orLpBs.length - 1];
+            const orLpEl = orLpM ? orRichSlide.querySelector(`.edit-block[data-bid="${orLpM.id}"]`) : null;
+            const orLpRoot = orLpEl ? (orLpEl.querySelector(':scope > .eb-body')?.firstElementChild || orLpEl.querySelector(':scope > .eb-body')) : null;
+            const orLpUl = orLpRoot ? orLpRoot.querySelector('ul') : null;
+            const orLpNested = orLpUl ? orLpUl.querySelector('ul') : null;
+            const orLpUlCs = orLpUl ? getComputedStyle(orLpUl) : null;
+            const orLpNestCs = orLpNested ? getComputedStyle(orLpNested) : null;
+            const orLpUlSc = orLpUl && orLpUl.offsetWidth > 0 ? orLpUl.getBoundingClientRect().width / orLpUl.offsetWidth : 1;
+            const orLpSrcUlSc = orList.offsetWidth > 0 ? orList.getBoundingClientRect().width / orList.offsetWidth : 1;
+            const orLpUlBoxW = localBoxOf(orRichSlide, orLpUl).w, orSrcUlBoxW = localBoxOf(orRichSlide, orList).w;
+            const orLpVisualOk = !!orLpRoot && !!orLpUl && !!orLpNested && orLpAdded === 1
+              && orLpUlCs.listStyleType === orListCs.listStyleType
+              && Math.abs(parseFloat(orLpUlCs.paddingLeft) * orLpUlSc - parseFloat(orListCs.paddingLeft) * orLpSrcUlSc) <= 1.5
+              && Math.abs(orLpUlBoxW / orSrcUlBoxW - 1) <= 0.06
+              && orLpNestCs.listStyleType === getComputedStyle(orList.querySelector('ul')).listStyleType
+              && orLpRoot.querySelectorAll('li').length === 3;
+            t('clip: list same-deck paste preserves marker type, screen indent, nested level and item count',
+              orLpVisualOk,
+              JSON.stringify({ added: orLpAdded, srcType: orListCs.listStyleType, gotType: orLpUlCs && orLpUlCs.listStyleType, srcPad: +(parseFloat(orListCs.paddingLeft) * orLpSrcUlSc).toFixed(2), gotPad: orLpUlCs ? +(parseFloat(orLpUlCs.paddingLeft) * orLpUlSc).toFixed(2) : 0, srcW: +orSrcUlBoxW.toFixed(1), gotW: +orLpUlBoxW.toFixed(1), li: orLpRoot ? orLpRoot.querySelectorAll('li').length : 0 }).slice(0, 360));
+            undo(); await orSleep(100);
+            const orLpUndoOk = ((slideStoreBySid(orLpSid) || {}).blocks || []).length === orLpB0;
+            t('clip: list object paste single undo removes pasted list block', orLpUndoOk, `b0=${orLpB0}`);
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (orList.parentNode) orList.remove();
+            if (orOl.parentNode) orOl.remove();
+          }
+
+          // --- merged-cell table grid: rowspan/colspan, uneven columns, rich cell, borders, undo ---
+          const orTbl = document.createElement('table');
+          orTbl.dataset.eid = sidOf(orRichSlide) + ':orclip93';
+          orTbl.style.cssText = 'position:absolute;left:20px;top:20px;border-collapse:collapse;table-layout:auto;font-size:16px;line-height:1.2;color:rgb(40, 40, 40);';
+          orTbl.innerHTML = '<tbody>'
+            + '<tr style="height:44px"><td colspan="2" rowspan="2" style="width:240px;background:#EEE5F2;border:1px solid rgb(150, 100, 170);border-bottom:2px solid rgb(120, 80, 160);padding:4px 8px;font-size:15px;text-align:left;vertical-align:middle;"><strong>合并重点</strong> <em>斜体</em> <span class="cite">引用</span> <a href="https://example.com/x">链接</a> <img src="' + orPng + '" alt="点" style="width:14px;height:10px;vertical-align:middle;border-radius:2px;"></td>'
+            + '<td colspan="2" style="width:240px;background:rgb(245, 240, 250);border:1px solid rgb(180, 160, 200);padding:4px 8px;text-align:right;">跨两列</td></tr>'
+            + '<tr style="height:40px"><td style="width:80px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">C列</td><td style="width:160px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">D列</td></tr>'
+            + '<tr style="height:42px"><td style="width:100px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">A列</td><td style="width:140px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">B列</td><td style="width:80px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">C二</td><td rowspan="2" style="width:160px;border:1px solid rgb(200, 180, 210);padding:4px 8px;background:rgb(250, 245, 235);">跨两行</td></tr>'
+            + '<tr style="height:38px"><td style="width:100px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">A二</td><td style="width:140px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">B二</td><td style="width:80px;border:1px solid rgb(200, 180, 210);padding:4px 8px;">C三</td></tr>'
+            + '</tbody>';
+          const orColSpanTbl = document.createElement('table');
+          orColSpanTbl.dataset.eid = sidOf(orRichSlide) + ':orclip94';
+          orColSpanTbl.style.cssText = 'position:absolute;left:20px;top:300px;width:240px;border-collapse:collapse;table-layout:fixed;font-size:14px;line-height:1.2;color:rgb(30, 30, 30);';
+          orColSpanTbl.innerHTML = '<colgroup><col span="2" style="width:60px"><col style="width:120px"></colgroup><tbody><tr style="height:30px"><td style="border:1px solid rgb(180, 180, 180);padding:2px 4px;">甲</td><td style="border:1px solid rgb(180, 180, 180);padding:2px 4px;">乙</td><td style="border:1px solid rgb(180, 180, 180);padding:2px 4px;">丙</td></tr></tbody>';
+          orRichHost.appendChild(orTbl); orRichHost.appendChild(orColSpanTbl);
+          try {
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orTbl);
+            await orSleep(80);
+            const orTblK = lcClipOverlayScale(orRichSlide, orTbl);
+            const orTblBox = localBoxOf(orRichSlide, orTbl);
+            const orTblSrcRect = orTbl.getBoundingClientRect();
+            const orTblRows = Array.from(orTbl.querySelectorAll('tr'));
+            const orTblRow3Cells = Array.from(orTblRows[2].children);
+            const orTblSrcW = orTblRow3Cells.map((c) => localBoxOf(orRichSlide, c).w);
+            const orFirstCell = orTbl.querySelector('tr:first-child td');
+            const orFirstCellK = lcClipOverlayScale(orRichSlide, orFirstCell);
+            const orFirstCellRectSrc = orFirstCell.getBoundingClientRect();
+            const orFirstCs = getComputedStyle(orFirstCell);
+            const orSrcImg = orFirstCell.querySelector('img');
+            const orSrcImgRect = orSrcImg.getBoundingClientRect();
+            const orSrcStrongCs = getComputedStyle(orFirstCell.querySelector('strong'));
+            const orTblPay = collectSelectionClipboardPayload();
+            const orTblIt = orTblPay && orTblPay.items && orTblPay.items[0];
+            const orTblDoc = new DOMParser().parseFromString((orTblIt && orTblIt.html) || '', 'text/html');
+            const orTblEl = orTblDoc.querySelector('table');
+            const orTblSt = orStyleMap(orTblEl && orTblEl.getAttribute('style'));
+            const orCols = Array.from(orTblDoc.querySelectorAll('col')).map((c) => parseFloat(((/width\s*:\s*([\d.]+)px/.exec(c.getAttribute('style') || '') || [])[1]) || '0'));
+            const orTblTrs = Array.from(orTblDoc.querySelectorAll('tr'));
+            const orRowChecks = orTblTrs.length === 4 && orTblTrs.every((tr, ri) => {
+              const want = localBoxOf(orRichSlide, orTblRows[ri]).h;
+              const got = parseFloat((orStyleMap(tr.getAttribute('style'))['height'] || '0'));
+              return Math.abs(got - want) <= 0.25;
+            });
+            const orTblGridOk = orCols.length === 4 && orCols.every((w) => w > 0)
+              && orTblSt['table-layout'] === 'fixed' && orTblSt['border-collapse'] === 'collapse' && orTblSt['width'] === '100%'
+              && Math.abs(orCols.reduce((a, b) => a + b, 0) - orTblBox.w) <= orTblBox.w * 0.03
+              && orCols.every((w, i) => orTblSrcW[i] > 0 && Math.abs(w / orTblSrcW[i] - 1) <= 0.05)
+              && orCols[1] > orCols[0] * 1.15 && orCols[3] > orCols[2] * 1.5 && orRowChecks;
+            t('clip: merged table grid derives 4 unequal column widths from live cells (first-row colspan + rowspan rows), normalizes to table width, keeps per-row heights',
+              orTblGridOk,
+              JSON.stringify({ k: +orTblK.toFixed(3), box: +orTblBox.w.toFixed(1), cols: orCols.map((x) => +x.toFixed(1)), srcW: orTblSrcW.map((x) => +x.toFixed(1)), rows: orTblTrs.map((tr) => orStyleMap(tr.getAttribute('style'))['height']), rowChecks: orRowChecks }).slice(0, 420));
+            const orT0 = orTblDoc.querySelector('tr:nth-child(1)');
+            const orT0Cells = orT0 ? Array.from(orT0.querySelectorAll('td,th')) : [];
+            const orMergedA = orT0Cells[0];
+            const orMergedASt = orStyleMap(orMergedA && orMergedA.getAttribute('style'));
+            const orT2 = orTblDoc.querySelector('tr:nth-child(3)');
+            const orT2Cells = orT2 ? Array.from(orT2.querySelectorAll('td,th')) : [];
+            const orT3Cells = orTblDoc.querySelector('tr:nth-child(4)') ? Array.from(orTblDoc.querySelector('tr:nth-child(4)').querySelectorAll('td,th')) : [];
+            const orBorderOk = !!orMergedA && orMergedA.getAttribute('colspan') === '2' && orMergedA.getAttribute('rowspan') === '2'
+              && orMergedASt['border-bottom'] === `${orNum(parseFloat(orFirstCs.borderBottomWidth) * orFirstCellK, 2)}px solid ${orFirstCs.borderBottomColor}`
+              && orMergedASt['border-top'] === `${orNum(parseFloat(orFirstCs.borderTopWidth) * orFirstCellK, 2)}px solid ${orFirstCs.borderTopColor}`
+              && orMergedASt['border-bottom'] !== orMergedASt['border-top']
+              && orT2Cells.length === 4 && orT2Cells[3].getAttribute('rowspan') === '2' && orT3Cells.length === 3;
+            t('clip: merged table payload preserves colspan/rowspan grid, per-cell computed borders (no uniform #c2c8d0), and short row after rowspan',
+              orBorderOk,
+              JSON.stringify({ colspan: orMergedA && orMergedA.getAttribute('colspan'), rowspan: orMergedA && orMergedA.getAttribute('rowspan'), bt: orMergedASt['border-top'], bb: orMergedASt['border-bottom'], ck: +orFirstCellK.toFixed(3), t2: orT2Cells.length, t3: orT3Cells.length }).slice(0, 360));
+            // rich content inside merged cell
+            const orMergedStrong = orMergedA && orMergedA.querySelector('strong');
+            const orMergedEm = orMergedA && orMergedA.querySelector('em');
+            const orMergedAEl = orMergedA && orMergedA.querySelector('a');
+            const orMergedImg = orMergedA && orMergedA.querySelector('img');
+            const orMergedStrongCs = orMergedStrong ? orStyleMap(orMergedStrong.getAttribute('style')) : {};
+            const orMergedEmCs = orMergedEm ? orStyleMap(orMergedEm.getAttribute('style')) : {};
+            const orRichCellOk = !!orMergedStrong && !!orMergedEm && !!orMergedAEl && !!orMergedImg
+              && orMergedAEl.getAttribute('href') === 'https://example.com/x'
+              && (orSrcStrongCs.fontWeight === orFirstCs.fontWeight || orMergedStrongCs['font-weight'] === orSrcStrongCs.fontWeight)
+              && (getComputedStyle(orFirstCell.querySelector('em')).fontStyle === orFirstCs.fontStyle || orMergedEmCs['font-style'] === getComputedStyle(orFirstCell.querySelector('em')).fontStyle)
+              && !orMergedA.querySelector('[class],[id]') && !Array.from(orMergedA.querySelectorAll('*')).some((e) => Array.from(e.attributes).some((a) => a.name.startsWith('data-')))
+              && (!orMergedImg.getAttribute('style') || /width:[\d.]+px/.test(orMergedImg.getAttribute('style')));
+            t('clip: merged table cell uses live rich serializer for strong/em/cite-class/a/img without class/id/data leaks',
+              orRichCellOk,
+              JSON.stringify({ strong: orMergedStrongCs, em: orMergedEmCs, link: orMergedAEl && orMergedAEl.getAttribute('href'), img: orMergedImg && orMergedImg.getAttribute('style') }).slice(0, 360));
+            // paste merged table same deck, check screen geometry / merged cell / rich content / undo
+            const orTblStr = copyPayloadStrings(orTblPay);
+            const orSid = sidOf(orRichSlide);
+            const orB0 = ((slideStoreBySid(orSid) || {}).blocks || []).length;
+            const orAdded = await doPasteParts({ html: orTblStr.html, plain: orTblStr.plain, payload: orTblPay });
+            await orSleep(160);
+            const orBs = (slideStoreBySid(orSid) || {}).blocks || [];
+            const orNewM = orBs[orBs.length - 1];
+            const orNewEl = orNewM ? orRichSlide.querySelector(`.edit-block[data-bid="${orNewM.id}"]`) : null;
+            const orNewRoot = orNewEl ? (orNewEl.querySelector(':scope > .eb-body')?.firstElementChild || orNewEl.querySelector(':scope > .eb-body')) : null;
+            const orNewTbl = orNewRoot && orNewRoot.tagName === 'TABLE' ? orNewRoot : (orNewRoot ? orNewRoot.querySelector('table') : null);
+            const orNewRect = orNewTbl ? orNewTbl.getBoundingClientRect() : { width: 0, height: 0 };
+            const orNewMerged = orNewTbl ? orNewTbl.querySelector('tr:first-child td') : null;
+            const orNewMergedRect = orNewMerged ? orNewMerged.getBoundingClientRect() : { width: 0, height: 0 };
+            const orNewImg = orNewMerged ? orNewMerged.querySelector('img') : null;
+            const orNewImgRect = orNewImg ? orNewImg.getBoundingClientRect() : { width: 0, height: 0 };
+            const orNewRows = orNewTbl ? Array.from(orNewTbl.querySelectorAll('tr')) : [];
+            const orPasteOk = orAdded === 1 && orBs.length === orB0 + 1 && !!orNewTbl && orNewTbl.querySelectorAll('col').length === 4
+              && orNewMerged && orNewMerged.colSpan === 2 && orNewMerged.rowSpan === 2
+              && orNewRows.length === 4 && orNewRows[3].children.length === 3
+              && Math.abs(orNewRect.width / orTblSrcRect.width - 1) <= 0.07
+              && Math.abs(orNewRect.height / orTblSrcRect.height - 1) <= 0.10
+              && Math.abs(orNewMergedRect.width / orFirstCellRectSrc.width - 1) <= 0.08
+              && Math.abs(orNewMergedRect.height / orFirstCellRectSrc.height - 1) <= 0.11
+              && orNewImg && Math.abs(orNewImgRect.width / orSrcImgRect.width - 1) <= 0.12
+              && Math.abs(orNewImgRect.height / orSrcImgRect.height - 1) <= 0.12;
+            t('clip: merged table same-deck paste preserves table/merged-cell geometry, short row grid, inline image size (±10-12%)',
+              orPasteOk,
+              JSON.stringify({ src: { w: +orTblSrcRect.width.toFixed(1), h: +orTblSrcRect.height.toFixed(1), mw: +orFirstCellRectSrc.width.toFixed(1), mh: +orFirstCellRectSrc.height.toFixed(1), iw: +orSrcImgRect.width.toFixed(1), ih: +orSrcImgRect.height.toFixed(1) }, got: { w: +orNewRect.width.toFixed(1), h: +orNewRect.height.toFixed(1), mw: +orNewMergedRect.width.toFixed(1), mh: +orNewMergedRect.height.toFixed(1), iw: +orNewImgRect.width.toFixed(1), ih: +orNewImgRect.height.toFixed(1) }, rows: orNewRows.map((r) => r.children.length), added: orAdded }).slice(0, 420));
+            undo(); await orSleep(120);
+            const orUndoOk = ((slideStoreBySid(orSid) || {}).blocks || []).length === orB0;
+            t('clip: merged table object paste single undo restores blocks', orUndoOk, `b0=${orB0}`);
+            // col[span] expansion
+            clearSelection(true); clearAuthoredSelection(true);
+            selectAuthored(orColSpanTbl);
+            const orCsK = lcClipOverlayScale(orRichSlide, orColSpanTbl);
+            const orCsPay = collectSelectionClipboardPayload();
+            const orCsIt = orCsPay && orCsPay.items && orCsPay.items[0];
+            const orCsDoc = new DOMParser().parseFromString((orCsIt && orCsIt.html) || '', 'text/html');
+            const orCsCols = Array.from(orCsDoc.querySelectorAll('col')).map((c) => parseFloat(((/width\s*:\s*([\d.]+)px/.exec(c.getAttribute('style') || '') || [])[1]) || '0'));
+            const orCsOk = orCsCols.length === 3
+              && Math.abs(orCsCols[0] - 60 * orCsK) <= 0.15 && Math.abs(orCsCols[1] - 60 * orCsK) <= 0.15
+              && Math.abs(orCsCols[2] - 120 * orCsK) <= 0.2 && Math.abs((orCsCols[0] + orCsCols[1] + orCsCols[2]) - 240 * orCsK) <= 0.4;
+            t('clip: table colgroup col[span] expands to a full output colgroup with overlay-scaled widths',
+              orCsOk, JSON.stringify({ k: +orCsK.toFixed(3), cols: orCsCols }).slice(0, 260));
+            // legacy nativeTableToCleanHtml + Office export for the merged table remain legacy
+            const orLegacy = nativeTableToCleanHtml(orTbl);
+            const orLegacyDoc = new DOMParser().parseFromString(orLegacy, 'text/html');
+            const orLegacyTds = Array.from(orLegacyDoc.querySelectorAll('td'));
+            const orLegacyTd = orLegacyTds[0];
+            const orLegacySt = orStyleMap(orLegacyTd && orLegacyTd.getAttribute('style'));
+            const orLegacyAllDefault = orLegacyTds.length > 0 && orLegacyTds.every((td) => {
+              const sm = orStyleMap(td.getAttribute('style'));
+              return sm['border'] === '1px solid #c2c8d0' && sm['padding'] === '5px 9px' && sm['line-height'] === '1.3'
+                && !sm['text-align'] && !/<td[^>]*style="[^"]*background-color:rgb\(238, 229, 242\)/.test(td.outerHTML);
+            });
+            const orLegacyOk = orLegacySt['border'] === '1px solid #c2c8d0' && orLegacySt['padding'] === '5px 9px'
+              && orLegacySt['line-height'] === '1.3' && orLegacyAllDefault;
+            const orOffice = buildOfficeSlideHtml(orRichSlide) || '';
+            const orOfficeDoc = new DOMParser().parseFromString(orOffice, 'text/html');
+            const orOfficeTd = orOfficeDoc.querySelector('td');
+            const orOfficeSt = orStyleMap(orOfficeTd && orOfficeTd.getAttribute('style'));
+            const orOfficeOk = !orOfficeDoc.querySelector('table') || (orOfficeSt['border'] === '1px solid #c2c8d0' && orOfficeSt['padding'] === '5px 9px' && orOfficeSt['line-height'] === '1.3');
+            t('clip: legacy nativeTableToCleanHtml + Office export stay byte-compatible for merged/rich tables (default #c2c8d0/5px 9px/1.3)',
+              orLegacyOk && orOfficeOk, JSON.stringify({ legacyTd: orLegacySt, officeTd: orOfficeSt, legacyOk: orLegacyOk, officeOk: orOfficeOk, tdCount: orLegacyTds.length }).slice(0, 320));
+          } finally {
+            try { clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+            if (orTbl.parentNode) orTbl.remove();
+            if (orColSpanTbl.parentNode) orColSpanTbl.remove();
+          }
+          try { showSlide(orPrevIdx); clearSelection(true); clearAuthoredSelection(true); } catch (_) {}
+        } catch (e) { t('clip: object rich/merged selftest block', false, String(e && e.stack || e)); }
 
         // --- chooser keyboard / anti-stacking (DOM level, normal + PPTX paths) ---
         {
